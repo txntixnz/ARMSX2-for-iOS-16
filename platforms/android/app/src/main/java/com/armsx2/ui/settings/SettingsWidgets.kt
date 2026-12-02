@@ -367,6 +367,21 @@ internal object SettingsControllerNav {
      *  make. */
     fun selectFirstInLayer(sfx: Boolean = false): Boolean = selectEdgeOfLayer(first = true, sfx = sfx)
 
+    /** Highlight the first item of the active layer whose top is in view between [top] and [bottom]
+     *  (root coordinates), else the first item. Stepping into a scrolled pane lands on what is
+     *  already on screen: its first row would scroll the page back up to it, losing the place the
+     *  pane was left at. */
+    fun selectFirstVisibleInLayer(top: Float, bottom: Float, sfx: Boolean = false): Boolean {
+        val ids = orderedIds()
+        val index = ids.indexOfFirst { id -> positions[id]?.first?.let { it >= top && it < bottom } == true }
+        if (index < 0) return selectEdgeOfLayer(first = true, sfx = sfx)
+        val changed = selectedId.value != ids[index]
+        selectedId.value = ids[index]
+        selectedIndex.intValue = index
+        if (changed && sfx) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
+        return true
+    }
+
     /** True when a registered item in the active layer is currently highlighted —
      *  i.e. the registry "lane" owns D-pad focus (used by the home screen to split
      *  input between the cover grid and the toolbar/recents lane). */
@@ -595,7 +610,21 @@ internal fun Modifier.controllerFocusable(
     // False for a stop that should not draw the selection ring, such as the paragraphs of an
     // opened release on the news board, where the card itself carries it
     ring: Boolean = true,
+    // What the button is called in PS2 Mode's lists, for a button whose id is not its label's key.
+    ps2Label: String? = null,
 ): Modifier = composed {
+    // In PS2 Mode (a settings tab composed for its lists, see Ps2Collector), a button is an item
+    // that does what the button does, named as the button is: by its id, which for most buttons is
+    // its label's key. One that is not named so is left out of the list.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { collector ->
+        val label = ps2Label ?: controllerId?.let { com.armsx2.i18n.I18n.find(it) }
+        if (label == null || onConfirm == null) return@composed Modifier
+        val id = remember { Any() }
+        val node = com.armsx2.ui.ps2.Ps2Node.Action("c$controllerId", label) { onConfirm() }
+        SideEffect { collector.put(id, node) }
+        DisposableEffect(collector) { onDispose { collector.remove(id) } }
+        return@composed Modifier.onGloballyPositioned { collector.place(id, it.positionInRoot().y) }
+    }
     // Which layer this control belongs to is decided by WHERE IT SITS, not by an argument the
     // call site has to remember to pass. That is what lets an unmodified ToggleRow or slider be
     // dropped inside a modal and layer correctly with no plumbing at all.
@@ -685,10 +714,22 @@ internal fun Modifier.controllerFocusable(
         .focusable()
 }
 
+/**
+ * Settings that only change how the regular UI looks (its themes, backgrounds and library layout).
+ * PS2 Mode draws the console's own screens, so it leaves these out of its lists; they keep their
+ * values and apply again in the regular UI.
+ */
+@Composable
+fun RegularUiOnly(content: @Composable () -> Unit) {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
+    content()
+}
+
 /** Thin horizontal divider with left-anchored fade. Mirrors InGameOverlay's
  *  MenuDivider so settings rows tie visually into the existing overlay. */
 @Composable
 fun SettingsDivider() {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
     Box(
         Modifier
             .fillMaxWidth()
@@ -720,6 +761,11 @@ fun CollapsibleSection(
     initiallyExpanded: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    // In PS2 Mode: a list of its own, holding the section's rows.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2CollectedSection(c, "c${androidx.compose.runtime.currentCompositeKeyHash}", title, content = content)
+        return
+    }
     var expanded by androidx.compose.runtime.saveable.rememberSaveable(title) {
         mutableStateOf(initiallyExpanded)
     }
@@ -766,6 +812,7 @@ fun CollapsibleSection(
 
 @Composable
 fun HelpText(text: String, modifier: Modifier = Modifier) {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
     Text(
         text = text,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -788,6 +835,22 @@ fun ToggleRow(
     onChange: (Boolean) -> Unit,
 ) {
     val tint = rowTint(field)
+    // In PS2 Mode: a setting with On and Off.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+                title = label,
+                // PS2 Mode plays its own sounds.
+                editor = com.armsx2.ui.ps2.Ps2Editor.Toggle({ value }, onChange),
+                value = { if (value) c.on else c.off },
+                description = description,
+                mark = tint.mark.ps2(),
+            ),
+        )
+        return
+    }
     // Menu SFX: a distinct on/off blip on every flip. Touch, the switch, and the controller's A
     // all route through this, so one wrapper covers every input path.
     val emit: (Boolean) -> Unit = {
@@ -863,6 +926,29 @@ fun IntSliderRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    // In PS2 Mode: a value moved with Left and Right.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+                title = label,
+                editor = com.armsx2.ui.ps2.Ps2Editor.Range(
+                    min = min.toFloat(),
+                    max = max.toFloat(),
+                    step = com.armsx2.ui.ps2.ps2IntStep(min, max),
+                    get = { value.toFloat() },
+                    set = { v -> onChange(Math.round(v).coerceIn(min, max)) },
+                    format = { v -> valueFormatter(Math.round(v).coerceIn(min, max)) },
+                ),
+                value = { valueFormatter(value) },
+                description = description,
+                mark = tint.mark.ps2(),
+                options = onReset?.let { listOf(com.armsx2.ui.ps2.Ps2Option(com.armsx2.i18n.I18n.get("action.reset")) { it() }) }.orEmpty(),
+            ),
+        )
+        return
+    }
     // Include the call-site composite-key hash so two sliders that happen to share a
     // label (e.g. the OSD-scale and border-scale rows both labelled "UI Size") get
     // DISTINCT registry ids — otherwise one overwrites the other and the controller
@@ -1321,6 +1407,10 @@ fun SegmentedRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        ps2Choice(c, label, options, selectedIndex, description, tint, onChange)
+        return
+    }
     // Menu SFX: a select blip when the chosen option changes — covers the chip tap and the
     // controller's confirm/left/right, which all route through onChange.
     val emit: (Int) -> Unit = { com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.SELECT); onChange(it) }
@@ -1416,6 +1506,10 @@ fun SegmentedGridRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        ps2Choice(c, label, options, selectedIndex, description, tint, onChange)
+        return
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -1503,6 +1597,37 @@ fun SegmentedGridRow(
 
 private fun Int.floorMod(modulus: Int): Int =
     if (modulus <= 0) 0 else ((this % modulus) + modulus) % modulus
+
+/** A row of choices, in PS2 Mode: a setting whose value steps through them. */
+@Composable
+private fun ps2Choice(
+    c: com.armsx2.ui.ps2.Ps2Collector,
+    label: String,
+    options: List<String>,
+    selectedIndex: Int,
+    description: String?,
+    tint: RowTint,
+    onChange: (Int) -> Unit,
+) {
+    com.armsx2.ui.ps2.Ps2Collected(
+        c,
+        com.armsx2.ui.ps2.Ps2Node.Setting(
+            key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+            title = label,
+            editor = com.armsx2.ui.ps2.Ps2Editor.Choice(options, { selectedIndex }, onChange),
+            value = { options.getOrNull(selectedIndex).orEmpty() },
+            description = description,
+            mark = tint.mark.ps2(),
+        ),
+    )
+}
+
+/** An override mark as PS2 Mode carries it: 0 none, 1 the game database's, 2 the player's. */
+internal fun OverrideMark.ps2(): Int = when (this) {
+    OverrideMark.None -> 0
+    OverrideMark.GameDb -> 1
+    OverrideMark.User -> 2
+}
 
 @Composable
 internal fun InfoHint(title: String, message: String) {

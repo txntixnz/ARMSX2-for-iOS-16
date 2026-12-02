@@ -367,6 +367,7 @@ public class NativeApp {
 	public static native String getGameSerial();
 	public static native String getGameCRC();
 	public static native float getFPS();
+	public static native float getInternalFPS();
 	/** Current game's nominal emulated refresh (~59.94 NTSC / 50 PAL), or 0 without a VM. */
 	public static native float getNominalFrameRate();
 
@@ -1124,6 +1125,10 @@ public class NativeApp {
 	 *  fileType (File only): 1=8MB, 2=16MB, 3=32MB, 4=64MB. Returns success. */
 	public static native boolean createMemoryCard(String name, int type, int fileType);
 	public static native boolean isMemoryCard(String name);
+	/** An 8 MB file memory card as a folder card at [folder] (not there yet); false when it can't be read. */
+	public static native boolean memcardFileToFolder(String file, String folder);
+	/** A folder card as an 8 MB file memory card written to [file]. */
+	public static native boolean memcardFolderToFile(String folder, String file);
 
 	public static native void onNativeSurfaceCreated();
 	public static native void onNativeSurfaceChanged(Surface surface, int w, int h);

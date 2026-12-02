@@ -126,6 +126,8 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
 
     fun openControlsManager() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Controls)
 
+    fun openControllerPreview() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.ControllerPreview)
+
     fun openTextures() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Textures)
 
     fun openSkins() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Skins)
@@ -378,7 +380,10 @@ object EmulationMenuInputController {
     private fun enterContent() {
         inContent.value = true
         nav.clearSelection()
-        nav.selectFirstInLayer(sfx = true) // highlight the first content control
+        // The first control already in view, so the pane stays where it was left (and where it
+        // reopens): its first row would scroll it back to the top.
+        val view = SessionOrder.viewport
+        if (view != null) nav.selectFirstVisibleInLayer(view.top, view.bottom, sfx = true) else nav.selectFirstInLayer(sfx = true)
         notePlace()
     }
 

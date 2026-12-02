@@ -74,6 +74,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.contentDescription
@@ -273,8 +274,11 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
         androidx.compose.runtime.SideEffect {
             EmulationMenuInputController.tabsHorizontal.value = compact
         }
+        // Shader Parameters open over the game: the menu and its shade stand aside so the game is in
+        // full view beside the editor, and come back as it closes, where they were.
+        val editorUp = com.armsx2.ui.common.ShaderParamsEditor.request.value != null
         AnimatedVisibility(
-            visible = shown && !peeking,
+            visible = shown && !peeking && !editorUp,
             enter = fadeIn(tween(190, easing = EaseOut)),
             exit = fadeOut(tween(190, easing = EaseIn)),
         ) {
@@ -308,7 +312,9 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
             visible = shown,
             enter = slideInHorizontally(tween(320, easing = EaseOut), slideFrom),
             exit = slideOutHorizontally(tween(220, easing = EaseIn), slideFrom),
-            modifier = Modifier.align(if (menuLeft) Alignment.CenterStart else Alignment.CenterEnd),
+            modifier = Modifier
+                .align(if (menuLeft) Alignment.CenterStart else Alignment.CenterEnd)
+                .graphicsLayer { alpha = if (editorUp) 0f else 1f },
         ) {
             if (compact) {
                 if (!peeking) Surface(
@@ -929,7 +935,7 @@ private fun SessionPane(state: EmulationMenuUiState, viewModel: EmulationMenuVie
         MenuAction(str("renderer.gsDump.label"), str("gsdump.quick.detail"), "⧉", null, key = "gsDump") {
             com.armsx2.ui.bugreport.askGsDumpChoice {
                 runCatching { kr.co.iefriends.pcsx2.NativeApp.captureGsDump(1) }
-                android.widget.Toast.makeText(context, gsDumpQueued, android.widget.Toast.LENGTH_LONG).show()
+                com.armsx2.ui.ps2.ps2Toast(context, gsDumpQueued, long = true)
                 viewModel.resume()
             }
         },
@@ -1807,6 +1813,9 @@ private fun ControlsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     }
     CompactAction(str("pad.controllerMapping"), "⌁", Modifier.fillMaxWidth(), viewModel::openControlsManager)
     Spacer(Modifier.height(6.dp))
+    // Only the preview, full-screen like Controller mapping: holding B (Circle) comes back here.
+    CompactAction(str("pad.preview.title"), "◉", Modifier.fillMaxWidth(), viewModel::openControllerPreview)
+    Spacer(Modifier.height(6.dp))
     CompactAction(str("pad.editTouchLayout"), "✥", Modifier.fillMaxWidth(), viewModel::editTouchControls)
     Spacer(Modifier.height(6.dp))
     // Sits with the touch layout because it's the same job: what the on-screen pad LOOKS
@@ -2092,6 +2101,14 @@ private data class MenuAction(
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun ActionGrid(actions: List<MenuAction>) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        actions.forEach { a ->
+            androidx.compose.runtime.key(a.key) {
+                com.armsx2.ui.ps2.Ps2Collected(c, com.armsx2.ui.ps2.Ps2Node.Action("pause.action.${a.key}", a.title, sub = a.detail.takeIf { it.length <= 32 }, description = a.detail) { a.action() })
+            }
+        }
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         actions.forEach { item -> androidx.compose.runtime.key(item.key) {
             // By key, not position: the player can reorder this tab.
@@ -2367,6 +2384,11 @@ internal fun SectionCard(
     onTitleLongPress: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    // PS2 Mode: the card's rows join the list they are in.
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) {
+        Column { content() }
+        return
+    }
     val tint = com.armsx2.ui.settings.rowTint(field, fillAlpha = 0.42f, outlineAlpha = 0.34f)
     val latestLongPress by androidx.compose.runtime.rememberUpdatedState(onTitleLongPress)
     Surface(
@@ -2403,6 +2425,18 @@ private fun <T> HorizontalOptions(
     onSelect: (T) -> Unit,
     field: String? = null,
 ) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        val labels = options.map { it.second }
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                "pause.options.$title", title,
+                com.armsx2.ui.ps2.Ps2Editor.Choice(labels, { options.indexOfFirst { it.first == selected }.coerceAtLeast(0) }) { i -> options.getOrNull(i)?.let { onSelect(it.first) } },
+                { options.firstOrNull { it.first == selected }?.second.orEmpty() },
+            ),
+        )
+        return
+    }
     SectionCard(title, field) {
         HorizontalOptionRow(options, selected, keyPrefix = title, onSelect = onSelect)
     }
@@ -2414,6 +2448,18 @@ private fun <T> HorizontalOptions(
 // recoverable; every other stop is whole Hz for easy targets (72/90/120).
 @Composable
 private fun FramerateSlider(title: String, value: Float, onValue: (Float) -> Unit, field: String? = null) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        val fmt = { v: Float -> if (v % 1f == 0f) "${v.toInt()} Hz" else "%.2f Hz".format(v) }
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                "pause.framerate.$title", title,
+                com.armsx2.ui.ps2.Ps2Editor.Range(20f, 120f, 1f, { value }, { v -> onValue(canonicalFramerate(Math.round(v))) }) { fmt(canonicalFramerate(Math.round(it))) },
+                { fmt(value) },
+            ),
+        )
+        return
+    }
     SectionCard(title, field) {
         Column(
             Modifier.fillMaxWidth().controllerFocusable(
@@ -2464,6 +2510,18 @@ private fun <T> HorizontalOptionRow(
     keyPrefix: String,
     onSelect: (T) -> Unit,
 ) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        val labels = options.map { it.second }
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                "pause.row.$keyPrefix", keyPrefix,
+                com.armsx2.ui.ps2.Ps2Editor.Choice(labels, { options.indexOfFirst { it.first == selected }.coerceAtLeast(0) }) { i -> options.getOrNull(i)?.let { onSelect(it.first) } },
+                { options.firstOrNull { it.first == selected }?.second.orEmpty() },
+            ),
+        )
+        return
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -2511,6 +2569,19 @@ private fun MenuSwitchRow(
     field: String? = null,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        val (on, off) = com.armsx2.ui.ps2.ps2OnOff()
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                "pause.switch.$title", title,
+                com.armsx2.ui.ps2.Ps2Editor.Toggle({ checked }) { if (enabled) onCheckedChange(it) },
+                { if (checked) on else off },
+                description = description,
+            ),
+        )
+        return
+    }
     val tint = com.armsx2.ui.settings.rowTint(field, fillAlpha = if (enabled) 0.42f else 0.24f, outlineAlpha = 0.34f)
     Surface(
         onClick = { if (enabled) onCheckedChange(!checked) },
@@ -2562,6 +2633,17 @@ private fun MenuCycleRow(
     field: String? = null,
     onStep: (Int) -> Unit,
 ) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        // The value read as it is now, not as it was when the row was handed over: PS2 Mode keeps
+        // the node a step began on while the row is being stepped, and showed its first value
+        // until Cross closed it.
+        val latest = androidx.compose.runtime.rememberUpdatedState(valueLabel)
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting("pause.cycle.$title", title, com.armsx2.ui.ps2.Ps2Editor.Step(onStep), { latest.value }),
+        )
+        return
+    }
     val tint = com.armsx2.ui.settings.rowTint(field, fillAlpha = 0.42f, outlineAlpha = 0.34f)
     Surface(
         onClick = { onStep(1) },
@@ -2600,6 +2682,10 @@ private fun MenuCycleRow(
 
 @Composable
 private fun CompactAction(title: String, glyph: String, modifier: Modifier, onClick: () -> Unit) {
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(c, com.armsx2.ui.ps2.Ps2Node.Action("pause.compact.$title", title) { onClick() })
+        return
+    }
     Surface(
         onClick = onClick,
         modifier = modifier.controllerFocusable("pause.compact.$title", onConfirm = onClick),
@@ -2632,3 +2718,30 @@ private fun Modifier.bleedHorizontal(edge: androidx.compose.ui.unit.Dp): Modifie
         placeable.placeRelative(-edgePx, 0)
     }
 }
+
+/**
+ * One of the quick menu's tabs, for PS2 Mode's in-game menu: composed out of sight while its list is
+ * open, its rows handed over (see com.armsx2.ui.ps2.Ps2Collector), so it does what this menu does.
+ */
+@Composable
+internal fun Ps2PauseTab(tab: EmulationMenuTab, viewModel: EmulationMenuViewModel) {
+    val state = viewModel.state.value
+    Column {
+        when (tab) {
+            EmulationMenuTab.Session -> {
+                OnScreenCard(state, viewModel)
+            }
+            EmulationMenuTab.Graphics -> GraphicsPane(state, viewModel)
+            EmulationMenuTab.Fixes -> com.armsx2.ui.settings.FixesTab(InGameOverlay.settingsState)
+            EmulationMenuTab.Performance -> PerformancePane(state, viewModel)
+            EmulationMenuTab.Controls -> ControlsPane(state, viewModel)
+            EmulationMenuTab.Options -> OptionsPane(state, viewModel)
+            EmulationMenuTab.Achievements -> AchievementsPane(state, viewModel)
+        }
+    }
+}
+
+/** The arcade cabinet's buttons (coins, Service, Test) as PS2 Mode items, for an arcade game. */
+@Composable
+internal fun ps2ArcadeActions(viewModel: EmulationMenuViewModel): List<com.armsx2.ui.ps2.Ps2Node> =
+    arcadeActions(viewModel).map { a -> com.armsx2.ui.ps2.Ps2Node.Action("pause.action.${a.key}", a.title, description = a.detail) { a.action() } }
