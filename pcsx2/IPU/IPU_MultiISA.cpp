@@ -528,8 +528,25 @@ __ri static void IDCT_Add(const int last, s16* block, s16* dest, const int strid
 	into 1st slot is copied to the 2nd slot. Which will later be copied
 	back to the 1st slot when 128bits have been read.
 */
-static const DCTtab * tab;
-static int mbaCount = 0;
+
+// While a block waits for input between a coefficient's VLC code and the bits after it, ipu_cmd.pos[5]
+// holds what the code decoded to, so a save state carries it: DCT_PENDING_ESCAPE for an escape code,
+// otherwise DCT_PENDING with the level from bit 8 up. 0 means no coefficient is pending.
+static constexpr int DCT_PENDING = 1;
+static constexpr int DCT_PENDING_ESCAPE = 2;
+
+__fi static int dct_pending(const DCTtab* tab)
+{
+	return (tab->run == 65) ? DCT_PENDING_ESCAPE : (DCT_PENDING | (tab->level << 8));
+}
+
+// A state saved by an older build has DCT_PENDING alone: its entry was not saved. Every level in the
+// tables is at least 1, so that value cannot come from this build; it is resumed as level 1.
+__fi static void dct_pending_from_older_state()
+{
+	if (ipu_cmd.pos[5] == DCT_PENDING)
+		ipu_cmd.pos[5] = DCT_PENDING | (1 << 8);
+}
 
 __ri static int BitstreamInit ()
 {
@@ -764,11 +781,15 @@ __ri static bool get_intra_block()
 	int quantizer_scale = decoder.quantizer_scale;
 	s16 * dest = decoder.DCTblock;
 	u16 code;
+	const DCTtab * tab;
+
+	dct_pending_from_older_state();
 
 	/* decode AC coefficients */
   for (int i=1 + ipu_cmd.pos[4]; ; i++)
   {
-	  switch (ipu_cmd.pos[5])
+	  int pending = ipu_cmd.pos[5];
+	  switch (pending)
 	  {
 	  case 0:
 		if (!GETWORD())
@@ -851,21 +872,22 @@ __ri static bool get_intra_block()
 			ipu_cmd.pos[4] = 0;
 			return true;
 		}
+		pending = dct_pending(tab);
 		[[fallthrough]];
 
-	  case 1:
+	  default:
 	  {
 			if (!GETWORD())
 			{
 				ipu_cmd.pos[4] = i - 1;
-				ipu_cmd.pos[5] = 1;
+				ipu_cmd.pos[5] = pending;
 				return false;
 			}
 
 			uint j = scan[i];
 			int val;
 
-			if (tab->run==65) /* escape */
+			if (pending == DCT_PENDING_ESCAPE)
 			{
 				if(!decoder.mpeg1)
 				{
@@ -888,7 +910,7 @@ __ri static bool get_intra_block()
 			}
 			else
 			{
-				val = (tab->level * quantizer_scale * quant_matrix[i]) >> 4;
+				val = ((pending >> 8) * quantizer_scale * quant_matrix[i]) >> 4;
 				if(decoder.mpeg1)
 				{
 					/* oddification */
@@ -922,11 +944,15 @@ __ri static bool get_non_intra_block(int * last)
 	int quantizer_scale = decoder.quantizer_scale;
 	s16 * dest = decoder.DCTblock;
 	u16 code;
+	const DCTtab * tab;
+
+	dct_pending_from_older_state();
 
 	/* decode AC coefficients */
 	for (i= ipu_cmd.pos[4] ; ; i++)
 	{
-		switch (ipu_cmd.pos[5])
+		int pending = ipu_cmd.pos[5];
+		switch (pending)
 		{
 		case 0:
 			if (!GETWORD())
@@ -1004,19 +1030,20 @@ __ri static bool get_non_intra_block(int * last)
 				ipu_cmd.pos[4] = 0;
 				return true;
 			}
+			pending = dct_pending(tab);
 			[[fallthrough]];
 
-		case 1:
+		default:
 			if (!GETWORD())
 			{
 			  ipu_cmd.pos[4] = i;
-			  ipu_cmd.pos[5] = 1;
+			  ipu_cmd.pos[5] = pending;
 			  return false;
 			}
 
 			j = scan[i];
 
-			if (tab->run==65) /* escape */
+			if (pending == DCT_PENDING_ESCAPE)
 			{
 				if (!decoder.mpeg1)
 				{
@@ -1040,7 +1067,7 @@ __ri static bool get_non_intra_block(int * last)
 			else
 			{
 				int bit1 = SBITS(1);
-				val = ((2 * tab->level + 1) * quantizer_scale * quant_matrix[i]) >> 5;
+				val = ((2 * (pending >> 8) + 1) * quantizer_scale * quant_matrix[i]) >> 5;
 				val = (val ^ bit1) - bit1;
 				DUMPBITS(1);
 			}
@@ -1107,7 +1134,6 @@ __fi static void finishmpeg2sliceIDEC()
 __ri static bool mpeg2sliceIDEC()
 {
 	u16 code;
-	static bool ready_to_decode = true;
 	switch (ipu_cmd.pos[0])
 	{
 	case 0:
@@ -1241,19 +1267,16 @@ __ri static bool mpeg2sliceIDEC()
 					ipu_dither(rgb32, rgb16, decoder.dte);
 					decoder.SetOutputTo(rgb16);
 				}
+
+				// Wait as long as the decode takes, then send the macroblock.
+				IPUCoreStatus.WaitingOnIPUFrom = false;
+				IPUCoreStatus.WaitingOnIPUTo = false;
+				IPU_INT_PROCESS( 64); // Should probably be much higher, but myst 3 doesn't like it right now.
 				ipu_cmd.pos[1] = 2;
-				[[fallthrough]];
+				return false;
+
 			case 2:
 			{
-				if (ready_to_decode == true)
-				{
-					ready_to_decode = false;
-					IPUCoreStatus.WaitingOnIPUFrom = false;
-					IPUCoreStatus.WaitingOnIPUTo = false;
-					IPU_INT_PROCESS( 64); // Should probably be much higher, but myst 3 doesn't like it right now.
-					ipu_cmd.pos[1] = 2;
-					return false;
-				}
 				pxAssert(decoder.ipu0_data > 0);
 				uint read = ipu_fifo.out.write((u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data);
 				decoder.AdvanceIpuDataBy(read);
@@ -1266,7 +1289,6 @@ __ri static bool mpeg2sliceIDEC()
 					return false;
 				}
 
-				mbaCount = 0;
 				if (read)
 				{
 					IPUCoreStatus.WaitingOnIPUFrom = true;
@@ -1276,8 +1298,8 @@ __ri static bool mpeg2sliceIDEC()
 			}
 				[[fallthrough]];
 
+			// pos[3] is 0 after the six blocks. Here it adds up the macroblock_escape codes read so far.
 			case 3:
-				ready_to_decode = true;
 				while (1)
 				{
 					if (!GETWORD())
@@ -1300,7 +1322,7 @@ __ri static bool mpeg2sliceIDEC()
 					else switch (UBITS(11))
 					{
 						case 8:		/* macroblock_escape */
-							mbaCount += 33;
+							ipu_cmd.pos[3] += 33;
 							[[fallthrough]];
 
 						case 15:	/* macroblock_stuffing (MPEG1 only) */
@@ -1315,14 +1337,14 @@ __ri static bool mpeg2sliceIDEC()
 				}
 
 				DUMPBITS(mba->len);
-				mbaCount += mba->mba;
 
-				if (mbaCount)
+				if (ipu_cmd.pos[3] + mba->mba)
 				{
 					decoder.dc_dct_pred[0] =
 					decoder.dc_dct_pred[1] =
 					decoder.dc_dct_pred[2] = 128 << decoder.intra_dc_precision;
 				}
+				ipu_cmd.pos[3] = 0;
 				[[fallthrough]];
 
 			case 4:
@@ -1402,7 +1424,6 @@ finish_idec:
 __fi static bool mpeg2_slice()
 {
 	int DCT_offset, DCT_stride;
-	static bool ready_to_decode = true;
 
 	macroblock_8& mb8 = decoder.mb8;
 	macroblock_16& mb16 = decoder.mb16;
@@ -1656,19 +1677,16 @@ __fi static bool mpeg2_slice()
 		coded_block_pattern = decoder.coded_block_pattern;
 
 		decoder.SetOutputTo(mb16);
-		[[fallthrough]];
+
+		// Wait as long as the decode takes, then send the macroblock.
+		IPUCoreStatus.WaitingOnIPUFrom = false;
+		IPUCoreStatus.WaitingOnIPUTo = false;
+		IPU_INT_PROCESS( 64); // Should probably be much higher, but myst 3 doesn't like it right now.
+		ipu_cmd.pos[0] = 3;
+		return false;
+
 	case 3:
 	{
-		if (ready_to_decode == true)
-		{
-			ipu_cmd.pos[0] = 3;
-			ready_to_decode = false;
-			IPUCoreStatus.WaitingOnIPUFrom = false;
-			IPUCoreStatus.WaitingOnIPUTo = false;
-			IPU_INT_PROCESS( 64); // Should probably be much higher, but myst 3 doesn't like it right now.
-			return false;
-		}
-
 		pxAssert(decoder.ipu0_data > 0);
 		uint read = ipu_fifo.out.write((u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data);
 		decoder.AdvanceIpuDataBy(read);
@@ -1681,7 +1699,6 @@ __fi static bool mpeg2_slice()
 			return false;
 		}
 
-		mbaCount = 0;
 		if (read)
 		{
 			IPUCoreStatus.WaitingOnIPUFrom = true;
@@ -1741,7 +1758,6 @@ __fi static bool mpeg2_slice()
 		break;
 	}
 
-	ready_to_decode = true;
 	return true;
 }
 
