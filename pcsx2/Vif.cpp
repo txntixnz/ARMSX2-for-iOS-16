@@ -53,6 +53,8 @@ void vif1MtvuChanged(bool was_mtvu)
 	{
 		vu1Thread.WaitVU();
 		vif1.MaskRow = vu1Thread.vif.MaskRow;
+		// Without MTVU nothing else takes in the VU thread's program ends.
+		vu1Thread.ReadVU1Ends();
 	}
 }
 
@@ -67,6 +69,8 @@ bool SaveStateBase::vif0Freeze()
 
 	Freeze(nVif[0].bSize);
 	FreezeMem(nVif[0].buffer, nVif[0].bSize);
+	if (IsLoading())
+		nVif[0].slow = 1; // not saved; the unpack under way, if any, takes the path that handles every case
 
 	return IsOkay();
 }
@@ -85,6 +89,8 @@ bool SaveStateBase::vif1Freeze()
 
 	Freeze(nVif[1].bSize);
 	FreezeMem(nVif[1].buffer, nVif[1].bSize);
+	if (IsLoading())
+		nVif[1].slow = 1; // not saved; the unpack under way, if any, takes the path that handles every case
 
 	return IsOkay();
 }
@@ -153,6 +159,9 @@ __fi void vif0FBRST(u32 value)
 		vif0.MaskCol._u64[1] = SaveCol._u64[1];
 		vif0.MaskRow._u64[0] = SaveRow._u64[0];
 		vif0.MaskRow._u64[1] = SaveRow._u64[1];
+		// An UNPACK, STROW or STCOL waiting for the rest of its data is
+		// abandoned with the data that had arrived.
+		nVif[0].bSize = 0;
 		vif0ch.qwc = 0; //?
 		cpuRegs.interrupt &= ~1; //Stop all vif0 DMA's
 		psHu64(VIF0_FIFO) = 0;
@@ -164,7 +173,8 @@ __fi void vif0FBRST(u32 value)
 		vif0.done = true;
 		vif0ch.chcr.STR = false;
 		vif0Regs.err.reset();
-		vif0Regs.stat.clear_flags(VIF0_STAT_FQC | VIF0_STAT_INT | VIF0_STAT_VSS | VIF0_STAT_VIS | VIF0_STAT_VFS | VIF0_STAT_VPS); // FQC=0
+		// The console's reset clears MRK too.
+		vif0Regs.stat.clear_flags(VIF0_STAT_FQC | VIF0_STAT_INT | VIF0_STAT_VSS | VIF0_STAT_VIS | VIF0_STAT_VFS | VIF0_STAT_VPS | VIF0_STAT_MRK); // FQC=0
 	}
 }
 
@@ -251,6 +261,9 @@ __fi void vif1FBRST(u32 value)
 		vif1.MaskCol._u64[1] = SaveCol._u64[1];
 		vif1.MaskRow._u64[0] = SaveRow._u64[0];
 		vif1.MaskRow._u64[1] = SaveRow._u64[1];
+		// An UNPACK, STROW or STCOL waiting for the rest of its data is
+		// abandoned with the data that had arrived.
+		nVif[1].bSize = 0;
 
 
 		GUNIT_WARN(Color_Red, "VIF FBRST Reset MSK = %x", vif1Regs.mskpath3);

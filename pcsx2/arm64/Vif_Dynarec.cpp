@@ -127,6 +127,7 @@ VifUnpackNEON_Dynarec::VifUnpackNEON_Dynarec(const nVifStruct& vif_, const nVifB
 	usn = (vB.upkType >> 5) & 1;
 	doMask = (vB.upkType >> 4) & 1;
 	doMode = vB.mode & 3;
+	protSetsRow = doMode == 3;
 	IsAligned = vB.aligned;
 	vCL = 0;
 }
@@ -191,49 +192,40 @@ void VifUnpackNEON_Dynarec::doMaskWrite(const vixl::aarch64::VRegister& regX) co
 		mVUmergeRegs(regX, armQRegister(xmmCol0.GetCode() + cc), m3);
 	}
 
-	if (doMode)
+	// Lanes written with the value (neither row, column nor protected), and the
+	// lanes whose row the value sets: the data lanes in modes 2 and 3, and in
+	// mode 3 the protected lanes too.
+	const u32 m5 = doMask ? (~(m2 | m3 | m4) & 0xf) : 0xf;
+	const u32 setRow = ((doMode >= 2) ? m5 : 0) | ((doMask && protSetsRow) ? m4 : 0);
+
+	if (doMode == 1 || doMode == 2)
 	{
-		u32 m5 = ~(m2 | m3 | m4) & 0xf;
-
-		if (!doMask)
-			m5 = 0xf;
-
-		if (m5 < 0xf)
+		if (m5 == 0xf)
+		{
+			armAsm->Add(regX.V4S(), regX.V4S(), xmmRow.V4S());
+		}
+		else if (m5)
 		{
 			armAsm->Movi(xmmTemp.V4S(), 0);
-			if (doMode == 3)
-			{
-				mVUmergeRegs(xmmRow, regX, m5);
-			}
-			else
-			{
-				mVUmergeRegs(xmmTemp, xmmRow, m5);
-				armAsm->Add(regX.V4S(), regX.V4S(), xmmTemp.V4S());
-				if (doMode == 2)
-					mVUmergeRegs(xmmRow, regX, m5);
-			}
-		}
-		else
-		{
-			if (doMode == 3)
-			{
-				armAsm->Mov(xmmRow, regX);
-			}
-			else
-			{
-				armAsm->Add(regX.V4S(), regX.V4S(), xmmRow.V4S());
-				if (doMode == 2)
-				{
-					armAsm->Mov(xmmRow, regX);
-				}
-			}
+			mVUmergeRegs(xmmTemp, xmmRow, m5);
+			armAsm->Add(regX.V4S(), regX.V4S(), xmmTemp.V4S());
 		}
 	}
 
+	if (setRow == 0xf)
+		armAsm->Mov(xmmRow, regX);
+	else if (setRow)
+		mVUmergeRegs(xmmRow, regX, setRow);
+
 	if (doMask && m4)
-		maskedVecWrite(regX, dstIndirect, m4 ^ 0xf);
+	{
+		if (m4 != 0xf)
+			maskedVecWrite(regX, dstIndirect, m4 ^ 0xf);
+	}
 	else
+	{
 		armAsm->Str(regX, dstIndirect);
+	}
 }
 
 void VifUnpackNEON_Dynarec::writeBackRow() const
@@ -268,26 +260,6 @@ void VifUnpackNEON_Dynarec::ModUnpack(int upknum, bool PostOp)
 			}
 			break;
 
-		case 8:
-			if (PostOp)
-			{
-				UnpkLoopIteration++;
-				UnpkLoopIteration = UnpkLoopIteration & 0x1;
-			}
-			break;
-		case 9:
-			if (!PostOp)
-			{
-				UnpkLoopIteration++;
-			}
-			break;
-		case 10:
-			if (!PostOp)
-			{
-				UnpkLoopIteration++;
-			}
-			break;
-
 		case 12:
 			break;
 		case 13:
@@ -318,18 +290,21 @@ void VifUnpackNEON_Dynarec::ProcessMasks()
 	const int cc = std::min(vCL, 3);
 	const u32 full_mask = (vB.mask >> (cc * 8)) & 0xff;
 	const u32 rowcol_mask = ((full_mask >> 1) | full_mask) & 0x55; // Rows or Cols being written instead of data, or protected.
+	const u32 prot_mask = (full_mask >> 1) & full_mask & 0x55;
 
-	// Every channel is write protected for this cycle, no need to process anything.
-	skipProcessing = full_mask == 0xff;
+	// Every channel is write protected for this cycle, no need to process
+	// anything, unless mode 3 sets the protected rows.
+	skipProcessing = full_mask == 0xff && !protSetsRow;
 
-	// All channels are masked, no reason to process anything here.
-	inputMasked = rowcol_mask == 0x55;
+	// No channel takes the data, no reason to unpack it. In mode 3 a protected
+	// channel takes it into its row.
+	inputMasked = rowcol_mask == 0x55 && !(protSetsRow && prot_mask);
 }
 
 // The rows of a straight copy, in the order CompileRoutine collected them.
 // Adjacent rows that step one quadword in both operands go out as a pair; a
-// fill's repeated source and a skip's gap break the run and leave the rows
-// either side of it on the single form. The pair form's offset field reaches
+// skip's gap, or the filling writes between the rows (which are not copies),
+// break the run and leave the rows either side of it on the single form. The pair form's offset field reaches
 // 1008 bytes off the base, an eighth of what a 256-row unpack spans, so a base
 // that has run out of reach is stepped on. Nothing reads the two bases after
 // the routine's `ret`, and a straight copy is the whole of the routine.
@@ -384,7 +359,10 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 	const int skipSize = blockSize - cycleSize;
 
 	uint vNum = vB.num ? vB.num : 256;
-	doMode = (upkNum == 0xf) ? 0 : doMode; // V4_5 has no mode feature.
+	// V4-5 never adds the row: mode 1 acts as mode 0, and modes 2 and 3 both
+	// set the row to the value, as mode 3 does.
+	if (upkNum == 0xf)
+		doMode = (doMode >= 2) ? 3 : 0;
 	UnpkNoOfIterations = 0;
 	VIF_LOG("Compiling new block, unpack number %x, mode %x, masking %x, vNum %x", upkNum, doMode, doMask, vNum);
 
@@ -426,13 +404,8 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 		}
 		else if (isFill)
 		{
-			if (straight_copy)
-				copy_rows.emplace_back(dstIndirect.GetOffset(), srcIndirect.GetOffset());
-			else
-			{
-				xUnpack(upkNum);
-				xMovDest();
-			}
+			xFill(upkNum);
+			xMovDest();
 
 			// dstIndirect += 16;
 			dstIndirect = armOffsetMemOperand(dstIndirect, 16);
@@ -511,7 +484,8 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 	VIFregisters& vifRegs = MTVU_VifXRegs;
 
 	const u8 upkType = (vif.cmd & 0x1f) | (vif.usn << 5);
-	const int doMask = isFill ? 1 : (vif.cmd & 0x10);
+	// MASK applies only with the UNPACK m bit set, fills included.
+	const int doMask = vif.cmd & 0x10;
 
 	nVifBlock block;
 
@@ -523,9 +497,9 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 	// Warning the order of data in hash_key/key0/key1 depends on the nVifBlock struct
 	u32 hash_key = (u32)(upkType & 0xFF) << 8 | (vifRegs.num & 0xFF);
 
-	u32 key1 = ((u32)vifRegs.cycle.wl << 24) | ((u32)vifRegs.cycle.cl << 16) | ((u32)(vif.start_aligned & 0xFF) << 8) | ((u32)vifRegs.mode & 0xFF);
-	if ((upkType & 0xf) != 9)
-		key1 &= 0xFFFF01FF;
+	// Only the data's position in its 64-bit unit (start_aligned's low bit)
+	// changes the code.
+	u32 key1 = ((u32)vifRegs.cycle.wl << 24) | ((u32)vifRegs.cycle.cl << 16) | ((u32)(vif.start_aligned & 1) << 8) | ((u32)vifRegs.mode & 0xFF);
 
 	// Zero out the mask parameter if it's unused -- games leave random junk
 	// values here which cause false recblock cache misses.
@@ -542,6 +516,14 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 	//);
 
 	// Seach in cache before trying to compile the block
+#ifdef PCSX2_RECOMPILER_TESTS
+	if (g_vif_test_c_unpack)
+	{
+		_nVifUnpack(idx, data, vifRegs.mode, isFill);
+		return;
+	}
+#endif
+
 	nVifBlock* b = v.vifBlocks.find(block);
 	if (!b) [[unlikely]]
 	{

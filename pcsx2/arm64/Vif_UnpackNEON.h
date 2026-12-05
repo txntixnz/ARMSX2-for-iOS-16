@@ -48,6 +48,7 @@ public:
 	virtual ~VifUnpackNEON_Base() = default;
 
 	virtual void xUnpack(int upktype) const;
+	void xFill(int upktype) const;
 	virtual bool IsWriteProtectedOp() const = 0;
 	virtual bool IsInputMasked() const = 0;
 	virtual bool IsUnmaskedOp() const = 0;
@@ -76,28 +77,12 @@ protected:
 	virtual void xUPK_V4_16() const;
 	virtual void xUPK_V4_8() const;
 	virtual void xUPK_V4_5() const;
-};
 
-// --------------------------------------------------------------------------------------
-//  VifUnpackSSE_Simple
-// --------------------------------------------------------------------------------------
-class VifUnpackNEON_Simple : public VifUnpackNEON_Base
-{
-	typedef VifUnpackNEON_Base _parent;
+	// Whether V3's W lane takes the field after an element of cs-byte components.
+	bool V3KeepsW(int cs) const;
 
-public:
-	int curCycle;
-
-public:
-	VifUnpackNEON_Simple(bool usn_, bool domask_, int curCycle_);
-	virtual ~VifUnpackNEON_Simple() = default;
-
-	virtual bool IsWriteProtectedOp() const { return false; }
-	virtual bool IsInputMasked() const { return false; }
-	virtual bool IsUnmaskedOp() const { return !doMask; }
-
-protected:
-	virtual void doMaskWrite(const vixl::aarch64::VRegister& regX) const;
+	// Byte position in its 64-bit unit of the stream of the source operand.
+	int SrcUnitPos() const { return ((IsAligned & 1) * 4 + static_cast<int>(srcIndirect.GetOffset())) & 7; }
 };
 
 // --------------------------------------------------------------------------------------
@@ -110,6 +95,12 @@ class VifUnpackNEON_Dynarec : public VifUnpackNEON_Base
 public:
 	bool isFill;
 	int doMode; // two bit value representing difference mode
+	// Mode 3: a write-protected lane still sets its row to the value (implies
+	// doMode 3). Captured for every format with one protected lane. For V4-5
+	// with a row or column lane next to the protected one the console set the
+	// row to 0 instead, and with X row-masked wrote 0 to Y; no rule was found
+	// for those and this does not follow them.
+	bool protSetsRow;
 	bool skipProcessing;
 	bool inputMasked;
 
@@ -127,6 +118,7 @@ public:
 	{
 		isFill = src.isFill;
 		vCL = src.vCL;
+		protSetsRow = src.protSetsRow;
 	}
 
 	virtual ~VifUnpackNEON_Dynarec() = default;
@@ -149,12 +141,4 @@ protected:
 	virtual void doMaskWrite(const vixl::aarch64::VRegister& regX) const;
 	void SetMasks(int cS) const;
 	void writeBackRow() const;
-
-	static VifUnpackNEON_Dynarec FillingWrite(const VifUnpackNEON_Dynarec& src)
-	{
-		VifUnpackNEON_Dynarec fillingWrite(src);
-		fillingWrite.doMask = true;
-		fillingWrite.doMode = 0;
-		return fillingWrite;
-	}
 };

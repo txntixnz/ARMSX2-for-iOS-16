@@ -60,13 +60,17 @@ add_pcsx2_test(recompiler_tests
 	ee_rec_superblock_tests.cpp
 	ee_rec_branch_in_delay_tests.cpp
 	ee_rec_callret_tests.cpp
+	ee_rec_call_return_shapes_tests.cpp
 	ee_rec_cond_veneer_tests.cpp
 	ee_rec_cop0_tests.cpp
 	ee_event_gate_tests.cpp
 	ee_event_test_quiet_path_tests.cpp
 	mtvu_savestate_load_tests.cpp
+	vif_console_tests.cpp
 	vif_row_tests.cpp
 	mtvu_notify_tests.cpp
+	mtvu_ring_tests.cpp
+	mtvu_end_tests.cpp
 	ee_rec_cycle_rate_tests.cpp
 	ee_rec_delay_slot_bracket_tests.cpp
 	ee_rec_divide_charge_tests.cpp
@@ -107,6 +111,7 @@ add_pcsx2_test(recompiler_tests
 	ee_timer_count_read_race_tests.cpp
 	vtlb_get_guest_address_tests.cpp
 	vif_unpack_dynarec_tests.cpp
+	vif_unpack_sweep_tests.cpp
 	ee_vu0_cop2_maxmini_conv_tests.cpp
 	ee_vu0_cop2_madd_clamp_tests.cpp
 	ee_vu0_cop2_sub_mul_clamp_tests.cpp
@@ -146,6 +151,8 @@ add_pcsx2_test(recompiler_tests
 	ee_vu0_qmfc2_qmtc2_tests.cpp
 	ee_vu0_noninterlocked_sync_tests.cpp
 	ee_vu0_parked_sync_tests.cpp
+	ee_vu0_finish_clock_tests.cpp
+	vu0_start_status_flag_tests.cpp
 	ee_vu0_cop2_transfer_residency_tests.cpp
 	ee_vu0_cop2_clamp_residency_tests.cpp
 	ee_vu0_cop2_macro_tests.cpp

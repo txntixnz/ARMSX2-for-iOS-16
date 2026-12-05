@@ -1280,16 +1280,28 @@ open class MainActivityRuntime : ComponentActivity() {
                 pendingLaunch.value = uri to info
                 return
             }
-            currentGame.value = info
+            // A playlist boots its first disc, and stays the current game for Swap Disc.
+            val (bootPath, game) = playlistLaunch(uri, info) ?: run {
+                // Its discs cannot be reached: say how to reach them, rather than boot the playlist itself.
+                println("@@ANDROID_LAUNCH_REJECT@@ reason=playlist_unreachable uri=${uri.take(200)}")
+                instance?.let { act ->
+                    act.runOnUiThread {
+                        com.armsx2.ui.ps2.ps2Toast(act, com.armsx2.i18n.I18n.get("games.toast.playlistUnreachable"), long = true)
+                    }
+                }
+                return
+            }
+            currentGame.value = game
             launchedExternally = external
             // Counted in the console's play history, as the console counts each disc it boots
             // (PS2 Mode's startup builds its towers from it).
-            runCatching { com.armsx2.ui.ps2.Ps2History.record(info?.serial) }
+            runCatching { com.armsx2.ui.ps2.Ps2History.record(game?.serial) }
             // Arm a one-shot auto-load of the autosave state for this boot (fired by
             // onVmRunning once the game's CRC is set). Set here — not in start() — so
             // a manual Reset Game (which re-enters start() directly) doesn't re-load.
             pendingAutoLoadOnBoot = prefs.getBoolean("autoLoadOnBoot", false)
-            m_szGamefile = uri
+            // The core opens paths and documents, not file:// links, which another app may send.
+            m_szGamefile = com.armsx2.DiscIdentity.nativePath(bootPath.toUri())
             synchronized(vmLifecycleLock) {
                 if (eState.value != EmuState.STOPPED || vmStopInProgress || vmRunLoopActive) {
                     vmRestartAfterStop = true
@@ -1299,6 +1311,50 @@ open class MainActivityRuntime : ComponentActivity() {
                 start()
             else
                 stop(restartAfterStop = true)
+        }
+
+        /**
+         * What a launch boots, and the game it runs as. A playlist (.m3u, see M3uPlaylist) boots
+         * its first disc: a library entry carries its discs from the scan, and a playlist opened on
+         * its own (the file picker, another app) is read here: by its path when the app may read it
+         * (All files access), else through a games folder the app was given that holds it.
+         * Anything else boots as it is. Null when neither reaches the playlist's discs: without
+         * All files access, a playlist outside every games folder, as Android gives the app that
+         * one file and not the discs beside it.
+         */
+        private fun playlistLaunch(uri: String, info: GameInfo?): Pair<String, GameInfo?>? {
+            val playlists = com.armsx2.data.library.M3uPlaylist
+            info?.discs?.firstOrNull()?.let { first ->
+                println("@@ANDROID_PLAYLIST@@ boot discs=${info.discs.size} first=${first.toString().take(200)}")
+                return playlists.launchPath(first) to info
+            }
+            if (!playlists.isPlaylistName(uri)) return uri to info
+            val file = playlists.devicePath(uri)?.let(::File)?.takeIf { it.isFile && it.canRead() }
+            val byPath = file?.let(playlists::rawDiscs)?.map(Uri::fromFile)?.takeIf { it.isNotEmpty() }
+            val inFolder = if (byPath == null) instance?.let { playlists.grantedDiscs(it, uri) } else null
+            val discs = byPath ?: inFolder?.map { it.uri }.orEmpty()
+            val first = discs.firstOrNull()
+            if (first == null) {
+                // Reached but naming no disc that exists, it boots as it is, as before. Reached means a
+                // games folder holds it, or its folder can be listed by path: a readable path alone is
+                // not enough, since without All files access a .m3u can be read as media while the
+                // discs beside it cannot.
+                val listsByPath = file != null &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || android.os.Environment.isExternalStorageManager())
+                val reached = inFolder != null || listsByPath
+                println("@@ANDROID_PLAYLIST@@ unread uri=${uri.take(200)} reached=$reached")
+                return if (reached) uri to info else null
+            }
+            val bootPath = playlists.launchPath(first)
+            println("@@ANDROID_PLAYLIST@@ boot discs=${discs.size} first=${bootPath.take(200)} (opened on its own)")
+            val name = uri.toUri().lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':').orEmpty()
+            val game = (externalGameInfo(bootPath) ?: GameInfo(uri = first, title = "", serial = null)).copy(
+                uri = info?.uri ?: file?.let(Uri::fromFile) ?: uri.toUri(),
+                title = name.substringBeforeLast('.'),
+                extension = playlists.EXTENSION.uppercase(),
+                discs = discs,
+            )
+            return bootPath to game
         }
 
         private fun launchPendingExternalGameIfReady() {

@@ -7,14 +7,12 @@
 #include "MTVU.h"
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
+#include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 
 #include <thread>
 
 VU_Thread vu1Thread;
-
-#define MTVU_ALWAYS_KICK 0
-#define MTVU_SYNC_MODE 0
 
 // Rounds up a size in bytes for size in u32's
 static __fi u32 size_u32(u32 x) { return (x + 3) >> 2; }
@@ -26,6 +24,7 @@ enum MTVU_EVENT
 	MTVU_VU_WRITE_DATA,  // Write to VU data-mem
 	MTVU_VIF_WRITE_COL,  // Write to Vif col reg
 	MTVU_VIF_WRITE_ROW,  // Write to Vif row reg
+	MTVU_VIF_WRITE_ROW_PAIR, // Write two words of the Vif row reg
 	MTVU_VIF_UNPACK,     // Execute Vif Unpack
 	MTVU_NULL_PACKET,    // Go back to beginning of buffer
 	MTVU_RESET
@@ -59,7 +58,7 @@ bool SaveStateBase::mtvuFreeze()
 		//
 		// The registers were already restored (vuMicroFreeze), the microVU caches were
 		// cleared before the load began (PreLoadPrep), and the VU thread sees all of it once
-		// the next ring write publishes its position with release ordering.
+		// the next notify publishes the write position with release ordering.
 		vu1Thread.Reset();
 		vu1Thread.vif.MaskRow = vif1.MaskRow;
 		vu1Thread.vif.MaskCol = vif1.MaskCol;
@@ -70,9 +69,19 @@ bool SaveStateBase::mtvuFreeze()
 		Freeze(v);
 	}
 
+	// The word holds the E bit when an end is pending that the EE has not taken in, as it did
+	// when E-bit ends were flagged in it. An end is pending only while VPU_STAT's VU1 half is
+	// set; with it clear the next look would have taken the end in with no effect.
 	u32 gsInterrupts = vu1Thread.mtvuInterrupts.load();
+	if (IsSaving() && (VU0.VI[REG_VPU_STAT].UL & 0xFF00) && vu1Thread.m_ato_ends.load() != vu1Thread.m_ends_seen)
+		gsInterrupts |= VU_Thread::InterruptFlagVUEBit;
 	Freeze(gsInterrupts);
-	vu1Thread.mtvuInterrupts.store(gsInterrupts);
+	if (!IsSaving())
+	{
+		if (gsInterrupts & VU_Thread::InterruptFlagVUEBit)
+			vu1Thread.m_ends_seen = vu1Thread.m_ato_ends.load() - 1;
+		vu1Thread.mtvuInterrupts.store(gsInterrupts & ~VU_Thread::InterruptFlagVUEBit);
+	}
 	u64 gsSignal = vu1Thread.gsSignal.load();
 	Freeze(gsSignal);
 	vu1Thread.gsSignal.store(gsSignal);
@@ -121,6 +130,7 @@ void VU_Thread::Reset()
 	vuCycleIdx = 0;
 	m_ato_write_pos = 0;
 	m_write_pos = 0;
+	m_cached_read_pos = 0;
 	m_notify_pending = false;
 	m_ato_read_pos = 0;
 	m_read_pos = 0;
@@ -129,6 +139,8 @@ void VU_Thread::Reset()
 	for (size_t i = 0; i < 4; ++i)
 		vu1Thread.vuCycles[i] = 0;
 	vu1Thread.mtvuInterrupts = 0;
+	m_ato_ends = 0;
+	m_ends_seen = 0;
 }
 
 void VU_Thread::ExecuteRingBuffer()
@@ -142,13 +154,18 @@ void VU_Thread::ExecuteRingBuffer()
 		if (m_shutdown_flag.load(std::memory_order_acquire))
 			break;
 
-		while (m_ato_read_pos.load(std::memory_order_relaxed) != GetWritePos())
+		// The read position is published in batches, not per item: before a program runs (it can
+		// wait on the GS thread), at the wrap, every 256 KB, and when the ring is drained.
+		s32 committed = m_read_pos;
+		while (m_read_pos != GetWritePos())
 		{
 			u32 tag = Read();
 			switch (tag)
 			{
 				case MTVU_VU_EXECUTE:
 				{
+					CommitReadPos();
+					committed = m_read_pos;
 					VU1.cycle = 0;
 					s32 addr = Read();
 					vifRegs.top = Read();
@@ -185,6 +202,13 @@ void VU_Thread::ExecuteRingBuffer()
 				case MTVU_VIF_WRITE_ROW:
 					Read(&vif.MaskRow, sizeof(vif.MaskRow));
 					break;
+				case MTVU_VIF_WRITE_ROW_PAIR:
+				{
+					const u32 lane = Read() & 2;
+					vif.MaskRow._u32[lane] = Read();
+					vif.MaskRow._u32[lane + 1] = Read();
+					break;
+				}
 				case MTVU_VIF_UNPACK:
 				{
 					u32 vif_copy_size = static_cast<u32>((uptr)&vif.StructEnd - (uptr)&vif.tag);
@@ -197,12 +221,19 @@ void VU_Thread::ExecuteRingBuffer()
 				}
 				case MTVU_NULL_PACKET:
 					m_read_pos = 0;
+					CommitReadPos();
+					committed = 0;
 					break;
 					jNO_DEFAULT;
 			}
 
-			CommitReadPos();
+			if (m_read_pos - committed > static_cast<s32>(_256kb / sizeof(u32)))
+			{
+				CommitReadPos();
+				committed = m_read_pos;
+			}
 		}
+		CommitReadPos();
 	}
 
 	semaEvent.Kill();
@@ -215,10 +246,19 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 	// Hit on every VIF1 push, and almost always answered by one of the two breaks below,
 	// so the clock is not read until the first yield actually happens.
 	u64 wait_begin = 0;
+	bool fresh = false;
 
 	for (;;)
 	{
-		s32 readPos = GetReadPos();
+		// Load the shared read position only when the last copy shows too little room. A copy
+		// taken in an earlier lap can look like one in the current lap, so "the reader only moves
+		// forward" is not enough. What keeps a stale copy safe: the writer reloads it before it
+		// comes within size + 4096 words of it, and two lap ends differ by less than one item (a
+		// lap ends when the next item does not fit), so with no item over 4096 words (asserted in
+		// ReserveSpace) the writer always reloads before it can carry the copy into a new lap.
+		s32 readPos = m_cached_read_pos;
+		if (fresh)
+			readPos = m_cached_read_pos = GetReadPos();
 		// A reader still at 0 hasn't started this lap; once the writer wraps to 0 it would look caught up.
 		if (readPos <= m_write_pos && (readPos != 0 || !before_wrap))
 			break; // MTVU is reading in back of write_pos
@@ -229,6 +269,11 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 		// Note: a wait lock instead of a yield also helps to avoid the bug.
 		if (readPos > m_write_pos + size + _4kb)
 			break; // Enough free front space
+		if (!fresh)
+		{
+			fresh = true;
+			continue;
+		}
 		{          // Let MTVU run to free up buffer space
 			if (wait_begin == 0)
 				wait_begin = EECycleRateSampler::BeginWait();
@@ -250,6 +295,7 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 void VU_Thread::ReserveSpace(s32 size)
 {
 	pxAssert(m_write_pos < buffer_size);
+	pxAssert(size <= _4kb); // WaitOnSize's cached read position needs items within its margin.
 	pxAssert(size < buffer_size);
 	pxAssert(size > 0);
 
@@ -287,11 +333,6 @@ __fi u32* VU_Thread::GetWritePtr()
 __fi void VU_Thread::CommitWritePos()
 {
 	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
-
-	if (MTVU_ALWAYS_KICK)
-		KickStart();
-	if (MTVU_SYNC_MODE)
-		WaitVU();
 }
 
 __fi void VU_Thread::CommitReadPos()
@@ -410,17 +451,11 @@ void VU_Thread::Apply_MTVUChanges(u32 interrupts)
 		const u32 labelData = (u32)label;
 		GSSIGLBLID.LBLID = (GSSIGLBLID.LBLID & ~labelMsk) | (labelData & labelMsk);
 	}
-	if (interrupts & InterruptFlagVUEBit)
-	{
-		mtvuInterrupts.fetch_and(~InterruptFlagVUEBit, std::memory_order_relaxed);
-
-		if(INSTANT_VU1)
-			VU0.VI[REG_VPU_STAT].UL &= ~0xFF00;
-		//DevCon.Warning("E-Bit registered %x", VU0.VI[REG_VPU_STAT].UL);
-	}
 	if (interrupts & InterruptFlagVUTBit)
 	{
 		mtvuInterrupts.fetch_and(~InterruptFlagVUTBit, std::memory_order_relaxed);
+		// Ends counted so far come before the stop, so they do not clear it.
+		ReadVU1Ends();
 		VU0.VI[REG_VPU_STAT].UL &= ~0xFF00;
 		VU0.VI[REG_VPU_STAT].UL |= 0x0400;
 		//DevCon.Warning("T-Bit registered %x", VU0.VI[REG_VPU_STAT].UL);
@@ -428,15 +463,28 @@ void VU_Thread::Apply_MTVUChanges(u32 interrupts)
 	}
 }
 
+void VU_Thread::ReadVU1Ends()
+{
+	const u32 ends = m_ato_ends.load(std::memory_order_acquire);
+	if (ends == m_ends_seen)
+		return;
+	m_ends_seen = ends;
+	if (INSTANT_VU1)
+		VU0.VI[REG_VPU_STAT].UL &= ~0xFF00;
+}
+
 void VU_Thread::KickStart()
 {
+	// Data items publish the write position here, with the notify, not one by one.
+	CommitWritePos();
 	m_notify_pending = false;
 	semaEvent.NotifyOfWork();
 }
 
 bool VU_Thread::IsDone()
 {
-	return GetReadPos() == GetWritePos();
+	// Against the EE's own write position: items written but not yet published are not done.
+	return GetReadPos() == m_write_pos;
 }
 
 void VU_Thread::WaitVU()
@@ -460,17 +508,27 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	Write(vif_top);
 	Write(vif_itop);
 	Write(fbrst);
+	// Published before the GS packet hand-off so a VU thread still reading the ring takes the
+	// launch without leaving its loop; KickStart publishes the same position again and notifies.
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
-	u32 cycles = std::max(Get_vuCycles(), 4u);
-	u32 skip_cycles = std::min(cycles, 3000u);
-	cpuRegs.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
-	VU0.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
+	// The VU thread's cycle counts are read only when they are used: by the cycle skip, and with
+	// Instant VU1 off, to schedule the end.
+	u32 cycles = 0;
+	if (EmuConfig.Speedhacks.EECycleSkip || !INSTANT_VU1) [[unlikely]]
+	{
+		cycles = std::max(Get_vuCycles(), 4u);
+		const u32 skip_cycles = std::min(cycles, 3000u);
+		cpuRegs.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
+		VU0.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
+	}
 	Get_MTVUChanges();
 
 	if (!INSTANT_VU1)
 	{
+		// Setting busy: take in the ends so far, as the look above would have with VPU_STAT set.
+		ReadVU1Ends();
 		VU0.VI[REG_VPU_STAT].UL |= 0x100;
 		CPU_INT(VU_MTVU_BUSY, cycles);
 	}
@@ -486,7 +544,23 @@ void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* dat
 	WriteRegs(&_vifRegs);
 	Write(size);
 	Write(data, size);
-	CommitWritePos();
+	m_notify_pending = true;
+}
+
+void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size, u32 tail0, u32 tail1)
+{
+	MTVU_LOG("MTVU - VifUnpack!");
+	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size) + 2);
+	Write(MTVU_VIF_UNPACK);
+	Write(&_vif.tag, vif_copy_size);
+	WriteRegs(&_vifRegs);
+	Write(size + 8);
+	Write(data, size);
+	u32* const tail = GetWritePtr();
+	tail[0] = tail0;
+	tail[1] = tail1;
+	m_write_pos += 2;
 	m_notify_pending = true;
 }
 
@@ -498,7 +572,6 @@ void VU_Thread::WriteMicroMem(u32 vu_micro_addr, const void* data, u32 size)
 	Write(vu_micro_addr);
 	Write(size);
 	Write(data, size);
-	CommitWritePos();
 	m_notify_pending = true;
 }
 
@@ -510,7 +583,6 @@ void VU_Thread::WriteDataMem(u32 vu_data_addr, const void* data, u32 size)
 	Write(vu_data_addr);
 	Write(size);
 	Write(data, size);
-	CommitWritePos();
 	m_notify_pending = true;
 }
 
@@ -520,7 +592,6 @@ void VU_Thread::WriteCol(vifStruct& _vif)
 	ReserveSpace(1 + size_u32(sizeof(_vif.MaskCol)));
 	Write(MTVU_VIF_WRITE_COL);
 	Write(&_vif.MaskCol, sizeof(_vif.MaskCol));
-	CommitWritePos();
 	m_notify_pending = true;
 }
 
@@ -530,6 +601,16 @@ void VU_Thread::WriteRow(vifStruct& _vif)
 	ReserveSpace(1 + size_u32(sizeof(_vif.MaskRow)));
 	Write(MTVU_VIF_WRITE_ROW);
 	Write(&_vif.MaskRow, sizeof(_vif.MaskRow));
-	CommitWritePos();
+	m_notify_pending = true;
+}
+
+void VU_Thread::WriteRowPair(u32 lane, u32 w0, u32 w1)
+{
+	MTVU_LOG("MTVU - WriteRowPair!");
+	ReserveSpace(4);
+	Write(MTVU_VIF_WRITE_ROW_PAIR);
+	Write(lane);
+	Write(w0);
+	Write(w1);
 	m_notify_pending = true;
 }
