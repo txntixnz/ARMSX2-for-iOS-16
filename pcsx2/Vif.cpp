@@ -30,6 +30,32 @@ void vif1Reset()
 	resetNewVif(1);
 }
 
+// Under MTVU, UNPACK runs on the VU1 thread, and in modes 2 and 3 it advances the row registers
+// in that thread's copy of VIF1 only. This brings vif1's rows up to date.
+static void vif1RowsFromVU1Thread()
+{
+	if (!THREAD_VU1)
+		return;
+	vu1Thread.WaitVU();
+	vif1.MaskRow = vu1Thread.vif.MaskRow;
+}
+
+void vif1MtvuChanged(bool was_mtvu)
+{
+	if (was_mtvu == THREAD_VU1)
+		return;
+	if (THREAD_VU1)
+	{
+		// The ring orders this before the first unpack on the VU1 thread.
+		vu1Thread.WriteRow(vif1);
+	}
+	else
+	{
+		vu1Thread.WaitVU();
+		vif1.MaskRow = vu1Thread.vif.MaskRow;
+	}
+}
+
 bool SaveStateBase::vif0Freeze()
 {
 	if (!FreezeTag("VIF0dma"))
@@ -52,6 +78,9 @@ bool SaveStateBase::vif1Freeze()
 
 	Freeze(g_vif1Cycles);
 
+	// Load puts vif1's rows back on the VU1 thread (mtvuFreeze), so save has to take them from there.
+	if (IsSaving())
+		vif1RowsFromVU1Thread();
 	Freeze(vif1);
 
 	Freeze(nVif[1].bSize);
@@ -343,8 +372,6 @@ _vifT __fi u32 vifRead32(u32 mem)
 // returns TRUE if the caller should writeback the value to the eeHw register map.
 _vifT __fi bool vifWrite32(u32 mem, u32 value)
 {
-	vifStruct& vif = GetVifX;
-
 	switch (mem)
 	{
 		case caseVif(MARK):
@@ -368,42 +395,26 @@ _vifT __fi bool vifWrite32(u32 mem, u32 value)
 			return false;
 
 		case caseVif(ERR):
-		case caseVif(MODE):
 			// standard register writes -- handled by caller.
 			break;
 
-		case caseVif(ROW0):
-			vif.MaskRow._u32[0] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
-		case caseVif(ROW1):
-			vif.MaskRow._u32[1] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
-		case caseVif(ROW2):
-			vif.MaskRow._u32[2] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
-		case caseVif(ROW3):
-			vif.MaskRow._u32[3] = value;
-			vu1Thread.WriteRow(vif);
+		// The console ignores EE stores to MODE, CYCLE and MASK. Only STMOD,
+		// STCYCL and STMASK set them.
+		case caseVif(MODE):
+		case caseVif(CYCLE):
+		case caseVif(MASK):
 			return false;
 
+		// The console ignores EE stores to the row and column registers. Only
+		// STROW, STCOL and UNPACK in modes 2 and 3 change them.
+		case caseVif(ROW0):
+		case caseVif(ROW1):
+		case caseVif(ROW2):
+		case caseVif(ROW3):
 		case caseVif(COL0):
-			vif.MaskCol._u32[0] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL1):
-			vif.MaskCol._u32[1] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL2):
-			vif.MaskCol._u32[2] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL3):
-			vif.MaskCol._u32[3] = value;
-			vu1Thread.WriteCol(vif);
 			return false;
 	}
 
