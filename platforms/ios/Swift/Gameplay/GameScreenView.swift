@@ -59,7 +59,7 @@ struct GameScreenView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // The window. A keyboard shrinks the safe region until iPad portrait reads wide.
+            // The window.
             let screen = CGSize(
                 width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
                 height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
@@ -69,6 +69,13 @@ struct GameScreenView: View {
             Group {
                 if isLandscape {
                     let padInsets = landscapePadInsets(geo, screen: screen)
+                    let pad = effectiveVirtualPadVisible ? landscapePad(
+                        geo,
+                        screen: screen,
+                        layout: effectivePadLayoutSnapshot ?? PadLayoutStore.shared.snapshot(),
+                        skin: effectivePadSkinDescriptor,
+                        analogStickScale: settings.controller.analogStickScale
+                    ) : nil
                     // Landscape: full-screen layout so pad coordinates match the layout editor.
                     ZStack {
                         PhoneGameSurface()
@@ -79,21 +86,24 @@ struct GameScreenView: View {
                             .accessibilityHint(Text("VoiceOver image recognition can read on-screen text."))
                             .overlay { menuRevealTapCatcher }
                         AccessibilityHUDMirror()
-                        if effectiveVirtualPadVisible {
+                        if let pad {
                             VirtualControllerView(
                                 isLandscape: true,
-                                layoutSnapshot: appState.hingePresent && usesLargeLayout(windowSize: screen)
-                                    ? (effectivePadLayoutSnapshot ?? PadLayoutStore.shared.snapshot()).inBook() : effectivePadLayoutSnapshot,
+                                layoutSnapshot: pad.layout,
                                 skinDescriptor: effectivePadSkinDescriptor,
                                 touchActionSession: touchActionSession,
-                                largeLayout: usesLargeLayout(windowSize: screen)
+                                largeLayout: usesLargeLayout(windowSize: screen),
+                                fitScale: pad.scale
                             )
                             .padding(padInsets)
                             .id(padRebuildToken)
                             .gameplayLaunchChrome(visible: session.gameplayLaunchControlsVisible)
                         }
                         dynamicCrosshairOverlay
-                        menuButtonOverlay(isLandscape: true)
+                        menuButtonOverlay(noJITBelow: pad?.layout.reachesNoJITLabel(
+                            size: CGSize(width: screen.width - padInsets.leading - padInsets.trailing, height: screen.height),
+                            analogStickScale: CGFloat(settings.controller.analogStickScale)
+                        ) == true)
                             .padding(padInsets)
                             .gameplayLaunchChrome(visible: session.gameplayLaunchControlsVisible)
                     }
@@ -105,12 +115,13 @@ struct GameScreenView: View {
                         let deckHeight = screen.height - geo.safeAreaInsets.top
                         // Tabletop only: a fold running down a portrait window leaves the layout alone.
                         let fold = geo.activeFold(book: false)
-                        let (gameHeight, fittedSnapshot, fit) = portraitGameSplit(
-                            geo,
+                        let (gameHeight, pad, _) = portraitGameSplit(
+                            width: geo.size.width,
                             deckHeight: deckHeight,
+                            bottomInset: geo.safeAreaInsets.bottom,
                             fold: fold,
-                            refitting: appState.hingePresent && effectiveVirtualPadVisible
-                                ? effectivePadLayoutSnapshot ?? PadLayoutStore.shared.snapshot() : nil,
+                            layout: effectiveVirtualPadVisible ? effectivePadLayoutSnapshot ?? PadLayoutStore.shared.snapshot() : nil,
+                            skin: effectivePadSkinDescriptor,
                             analogStickScale: settings.controller.analogStickScale
                         )
                         PhoneGameSurface()
@@ -132,15 +143,15 @@ struct GameScreenView: View {
                             Color.black.frame(height: fold.height)
                         }
 
-                        if effectiveVirtualPadVisible {
+                        if let pad {
                             ZStack {
                                 Color.black
                                 VirtualControllerView(
-                                    layoutSnapshot: fittedSnapshot ?? effectivePadLayoutSnapshot,
+                                    layoutSnapshot: pad.layout,
                                     skinDescriptor: effectivePadSkinDescriptor,
                                     touchActionSession: touchActionSession,
                                     largeLayout: usesLargeLayout(windowSize: screen),
-                                    fitScale: fittedSnapshot == nil ? nil : fit?.scale ?? 1
+                                    fitScale: pad.scale
                                 )
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .gameplayLaunchChrome(visible: session.gameplayLaunchControlsVisible)
@@ -157,8 +168,7 @@ struct GameScreenView: View {
                                 .gameplayLaunchChrome(visible: session.gameplayLaunchControlsVisible)
                         }
                     }
-                    // `.keyboard` too: gameplay must not move when an overlay raises one.
-                    .ignoresSafeArea([.container, .keyboard], edges: .bottom)
+                    .ignoresSafeArea(.container, edges: .bottom)
                     // Black fills the top safe area the game stays out of. The root is black only after a boot.
                     .background(Color.black.ignoresSafeArea())
                 }
@@ -167,6 +177,8 @@ struct GameScreenView: View {
             // Off the safe region, not the preference: the status bar moves one, not the other.
             .onChange(of: geo.size) { _, _ in syncFullscreenStateFromWindow() }
         }
+        // Gameplay must not move when an overlay raises a keyboard.
+        .ignoresSafeArea(.keyboard)
         // An overlay owns focus; the pad and menu button under it stay out of reach.
         .accessibilityHidden(overlay.overlayRoute != .hidden)
         .onPreferenceChange(GameScreenSizePreferenceKey.self) { size in
@@ -334,15 +346,21 @@ struct GameScreenView: View {
     }
 
     @ViewBuilder
-    private func menuButtonOverlay(isLandscape: Bool) -> some View {
+    private func menuButtonOverlay(noJITBelow: Bool) -> some View {
         if !menuButtonHidden || menuButtonRevealed {
             VStack {
                 HStack {
                     Spacer()
-                    menuButtonCluster()
+                    if noJITBelow {
+                        VStack(alignment: .trailing, spacing: 0) {
+                            menuButton()
+                            noJITLabel
+                        }
+                    } else {
+                        menuButtonCluster()
+                    }
                 }
-                .padding(.top, isLandscape ? 8 : 4)
-                .padding(.trailing, isLandscape ? 8 : 4)
+                .padding([.top, .trailing], 8)
                 Spacer()
             }
         }
@@ -364,16 +382,22 @@ struct GameScreenView: View {
 
     private func menuButtonCluster() -> some View {
         HStack(spacing: 6) {
-            if noJITFallbackActive {
-                Text(settings.localized("No JIT"))
-                    .font(.caption.weight(.semibold))
-                    .uiCriticalForegroundStyle()
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.40), in: Capsule())
-                    .accessibilityLabel(settings.localized("No JIT mode"))
-            }
+            noJITLabel
             menuButton()
+        }
+    }
+
+    @ViewBuilder
+    private var noJITLabel: some View {
+        if noJITFallbackActive {
+            Text(settings.localized("No JIT"))
+                .font(.caption.weight(.semibold))
+                .uiCriticalForegroundStyle()
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.40), in: Capsule())
+                .allowsHitTesting(false)
+                .accessibilityLabel(settings.localized("No JIT mode"))
         }
     }
 
