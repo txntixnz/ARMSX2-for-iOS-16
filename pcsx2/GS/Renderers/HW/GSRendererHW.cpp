@@ -5340,7 +5340,9 @@ void GSRendererHW::Draw()
 					return false;
 				}
 			}
-			else
+			// With the frame at the same address and no depth target there, ds is null here. The depth target
+			// is looked up again, or made, after the colour target, and this check runs there.
+			else if (ds)
 			{
 				// If it failed to check depth test earlier, we can now check the top bits from the alpha to get a bit more accurate picture.
 				if (((zm && m_cached_ctx.TEST.ZTST > ZTST_ALWAYS) || (m_vt.m_eq.z && m_cached_ctx.TEST.ZTST == ZTST_GEQUAL)) && GSLocalMemory::m_psm[m_cached_ctx.ZBUF.PSM].trbpp == 32)
@@ -5972,7 +5974,7 @@ void GSRendererHW::Draw()
 
 			ds = g_texture_cache->LookupDrawTarget(ZBUF_TEX0, t_size, target_scale, GSTextureCache::DepthStencil,
 				m_cached_ctx.DepthWrite(), 0, force_preload, preserve_depth, preserve_depth, unclamped_draw_rect, IsPossibleChannelShuffle(), is_possible_mem_clear && ZBUF_TEX0.TBP0 != m_cached_ctx.FRAME.Block(), false,
-				src, nullptr, -1);
+				src, rt, -1);
 
 			ZBUF_TEX0.TBW = m_channel_shuffle ? src->m_from_target_TEX0.TBW : m_cached_ctx.FRAME.FBW;
 

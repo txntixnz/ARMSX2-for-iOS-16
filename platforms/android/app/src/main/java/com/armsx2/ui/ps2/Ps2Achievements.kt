@@ -51,9 +51,8 @@ internal fun ps2AchievementsNode(controller: Ps2Controller, home: HomeViewModel)
             onDismiss = { vm.cancelToggleHardcore() },
         )
     }
-    // 0 every achievement, 1 unlocked, 2 locked, 3 missable; and the subset shown.
+    // 0 every achievement, 1 unlocked, 2 locked, 3 missable.
     var filter by remember { mutableIntStateOf(0) }
-    var subset by remember { mutableIntStateOf(0) }
     val (on, off) = ps2OnOff()
     val title = str("ra.title")
     val signIn = str("ralogin.signIn")
@@ -134,6 +133,7 @@ internal fun ps2AchievementsNode(controller: Ps2Controller, home: HomeViewModel)
             add(toggle("ra.encore", I18n.get("ra.options.encoreMode"), I18n.get("ra.options.encoreMode.desc"), { vm.state.value.encoreMode }) { vm.setOption("encoreMode", it) })
             add(toggle("ra.spectator", I18n.get("ra.options.spectatorMode"), I18n.get("ra.options.spectatorMode.desc"), { vm.state.value.spectatorMode }) { vm.setOption("spectatorMode", it) })
             add(toggle("ra.unofficial", I18n.get("ra.options.unofficialTestMode"), I18n.get("ra.options.unofficialTestMode.desc"), { vm.state.value.unofficialTestMode }) { vm.setOption("unofficialTestMode", it) })
+            add(toggle("ra.bonusSets", I18n.get("ra.options.bonusSets"), I18n.get("ra.options.bonusSets.desc"), { vm.state.value.bonusSets }) { vm.setOption("bonusSets", it) })
         }
     }
 
@@ -164,18 +164,16 @@ internal fun ps2AchievementsNode(controller: Ps2Controller, home: HomeViewModel)
         else -> items
     }
 
-    fun achievements(title: String = listTitle): Ps2Node.Folder = Ps2Node.Folder(
-        "ra.list", title, layout = Ps2Layout.GRID, live = true,
-        tools = buildList {
-            filters.forEachIndexed { i, name -> add(Ps2Option(name) { filter = i }) }
-            vm.state.value.subsets.takeIf { it.size > 1 }?.forEach { sub -> add(Ps2Option(sub.title) { subset = sub.id }) }
-        },
+    /**
+     * The game's achievements; with bonus sets loaded beside the game's own (RetroAchievements'
+     * subsets), [set]'s alone: each set is its own list, as RetroAchievements lists them.
+     */
+    fun achievements(title: String = listTitle, set: Int? = null): Ps2Node.Folder = Ps2Node.Folder(
+        if (set == null) "ra.list" else "ra.list:$set", title, layout = Ps2Layout.GRID, live = true,
+        tools = filters.mapIndexed { i, name -> Ps2Option(name) { filter = i } },
     ) {
         val s = vm.state.value
-        val subs = s.subsets
-        val chosenSubset = subs.firstOrNull { it.id == subset }?.id ?: subs.firstOrNull()?.id ?: 0
-        val bySubset = if (subs.size > 1) s.items.filter { it.subsetId == chosenSubset } else s.items
-        filtered(bySubset).map { achievementPage(it) }
+        filtered(if (set == null) s.items else s.items.filter { it.subsetId == set }).map { achievementPage(it) }
     }
 
     /** "12/40", or "10/40 HC +2 SC" with hardcore unlocks: the library's count, in PS2 Mode's letters. */
@@ -185,15 +183,43 @@ internal fun ps2AchievementsNode(controller: Ps2Controller, home: HomeViewModel)
         else -> "${p.hardcore}/${p.total} HC"
     }
 
-    /** A library game's whole set, fetched from RetroAchievements as its list opens. */
+    /**
+     * A library game's whole set, fetched from RetroAchievements as its list opens. With Bonus Sets
+     * on and its bonus sets fetched, the game's own set first and then each bonus set by its name,
+     * each its own list, as a running game's are.
+     */
     fun librarySet(game: GameInfo, progress: PlayTime.Progress): Ps2Node.Folder {
         val serial = game.serial.orEmpty()
+        val title = game.displayTitle(EnglishTitles.enabled.value)
+        val refresh = Ps2Option(I18n.get("games.card.refresh")) { RaLibrary.loadGameSet(game, vm.state.value.bonusSets, force = true) }
+        val open = { RaLibrary.loadGameSet(game, vm.state.value.bonusSets) }
+        val loaded = RaLibrary.gameSets[serial] as? RaLibrary.GameSet.Loaded
+        val sets = loaded?.bonus?.subsets.orEmpty()
+        val withBonus = loaded?.withBonus?.takeIf { vm.state.value.bonusSets }
+        if (withBonus != null) {
+            return Ps2Node.Folder(
+                "ra.libset:$serial", title, sub = progressText(progress), art = Ps2Art.Game(game),
+                layout = Ps2Layout.ROWS, live = true, tools = listOf(refresh), onOpen = open,
+            ) {
+                sets.mapIndexed { k, sub ->
+                    val set = withBonus.filter { it.subsetId == sub.id }
+                    val name = if (k == 0) listTitle else sub.title.ifBlank { listTitle }
+                    Ps2Node.Folder(
+                        "ra.libset:$serial:${sub.id}", "$name (${set.count { it.unlocked }}/${set.size})",
+                        layout = Ps2Layout.GRID, live = true,
+                        tools = filters.mapIndexed { i, filterName -> Ps2Option(filterName) { filter = i } },
+                    ) {
+                        filtered(set).map { achievementPage(it) }
+                            .ifEmpty { listOf(Ps2Node.Line("ra.libset.note", noAchievements, Ps2LineStyle.DIM)) }
+                    }
+                }
+            }
+        }
         return Ps2Node.Folder(
-            "ra.libset:$serial", game.displayTitle(EnglishTitles.enabled.value), sub = progressText(progress),
+            "ra.libset:$serial", title, sub = progressText(progress),
             art = Ps2Art.Game(game), layout = Ps2Layout.GRID, live = true,
-            tools = filters.mapIndexed { i, name -> Ps2Option(name) { filter = i } } +
-                Ps2Option(I18n.get("games.card.refresh")) { RaLibrary.loadGameSet(game, force = true) },
-            onOpen = { RaLibrary.loadGameSet(game) },
+            tools = filters.mapIndexed { i, name -> Ps2Option(name) { filter = i } } + refresh,
+            onOpen = open,
         ) {
             // Anything but the set is a note, which the grid shows where the badges would be.
             fun note(text: String) = listOf(Ps2Node.Line("ra.libset.note", text, Ps2LineStyle.DIM))
@@ -267,7 +293,16 @@ internal fun ps2AchievementsNode(controller: Ps2Controller, home: HomeViewModel)
                 add(Ps2Node.Action("ra.account", s.userName, sub = points) {})
                 if (s.richPresence.isNotBlank()) add(Ps2Node.Line("ra.presence", s.richPresence, Ps2LineStyle.DIM))
                 if (s.gameLoaded) {
-                    add(achievements("$listTitle (${s.items.count { it.unlocked }}/${s.items.size})"))
+                    if (s.subsets.size > 1) {
+                        // The game's own set first, then each bonus set by its name, each its own list.
+                        for ((k, sub) in s.subsets.withIndex()) {
+                            val set = s.items.filter { it.subsetId == sub.id }
+                            val name = if (k == 0) listTitle else sub.title.ifBlank { listTitle }
+                            add(achievements("$name (${set.count { it.unlocked }}/${set.size})", sub.id))
+                        }
+                    } else {
+                        add(achievements("$listTitle (${s.items.count { it.unlocked }}/${s.items.size})"))
+                    }
                     if (s.items.isEmpty()) add(Ps2Node.Line("ra.none", noAchievements, Ps2LineStyle.DIM))
                 } else {
                     add(libraryGames())

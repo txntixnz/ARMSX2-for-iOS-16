@@ -79,6 +79,7 @@ private enum class LsfgReason {
     NO_DLL,
     DLL_UNREADABLE,
     INIT_FAILED,
+    DEVICE_LOST,
     ;
 
     companion object {
@@ -95,6 +96,7 @@ private fun LsfgReason.message(): String = when (this) {
     LsfgReason.NO_DLL -> str("perf.lsfg.unavailable.noDll")
     LsfgReason.DLL_UNREADABLE -> str("perf.lsfg.unavailable.badDll")
     LsfgReason.INIT_FAILED -> str("perf.lsfg.unavailable.initFailed")
+    LsfgReason.DEVICE_LOST -> str("perf.lsfg.unavailable.deviceLost")
 }
 
 /** Where an imported Lossless.dll lives. Copied out of the SAF pick rather than referenced
@@ -264,6 +266,8 @@ fun LsfgSection(
             onDismiss = { showRequirements = false },
             onAccept = {
                 showRequirements = false
+                // Switching it back on is how the user asks to try again on a GPU it made fail.
+                NativeApp.lsfgRetry()
                 onChange(true, multiplier, path, performance, flowScale, targetRate, fp16)
                 // Straight into the picker when there is nothing to run against — the first
                 // thing the dialog just asked for is the file, so asking for it is the next
