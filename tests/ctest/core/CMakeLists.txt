@@ -3,6 +3,8 @@ add_pcsx2_test(core_test
 	gif_tag_analyze_tests.cpp
 	soundtouch_crosscorr_tests.cpp
 	gif_path_buffer_tests.cpp
+	mtvu_path1_tests.cpp
+	gif_room_wait_tests.cpp
 	ee_clamp_mode_tests.cpp
 	vu_clamp_mode_tests.cpp
 	vuaot_setting_tests.cpp
@@ -18,6 +20,12 @@ add_pcsx2_test(core_test
 	iop_thread_mode_tests.cpp
 	iop_thread_gamedb_tests.cpp
 	iop_thread_placement_tests.cpp
+	placement_planner_tests.cpp
+	placement_applier_tests.cpp
+	placement_store_tests.cpp
+	placement_controller_tests.cpp
+	placement_turn_tests.cpp
+	placement_demand_tests.cpp
 	iop_thread_metrics_tests.cpp
 	iop_thread_channels_tests.cpp
 	iop_lag_control_tests.cpp
@@ -35,6 +43,8 @@ add_pcsx2_test(core_test
 	iop_thread_seccomp_tests.cpp
 	pad_input_tests.cpp
 	pad_script_tests.cpp
+	placement_host_view_tests.cpp
+	placement_wait_policy_tests.cpp
 	trigger_rest_deadzone_tests.cpp
 	shared_word_tests.cpp
 	audio_stream_tests.cpp
@@ -46,7 +56,6 @@ add_pcsx2_test(core_test
 	savestate_legacy_tests.cpp
 	settings_precedence_tests.cpp
 	settings_migration_tests.cpp
-	gsrunner_affinity_tests.cpp
 	headless_shot_tests.cpp
 	onscreen_keyboard_tests.cpp
 	onscreen_keyboard_ui_tests.cpp
@@ -64,16 +73,13 @@ add_pcsx2_test(core_test
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
 
+# The path-1 tests open the GS thread with the null renderer, which loads its fonts from the source tree.
+set_source_files_properties(mtvu_path1_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
+
 # The embedded-resources test compares the renderer's shader text with the file in the source tree.
 set_source_files_properties(embedded_resources_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_SOURCE_CONVERT_GLSL=\"${CMAKE_SOURCE_DIR}/bin/resources/shaders/vulkan/convert.glsl\"")
-
-# gsrunner_affinity_tests.cpp includes the runner's own -affinity parse header; the flag
-# decides which cores a measurement round runs on, so it is worth a test even though the
-# runner itself has no test binary.
-target_include_directories(core_test PRIVATE
-	${CMAKE_CURRENT_SOURCE_DIR}/../../../pcsx2-gsrunner
-)
 
 if(ARCH_ARM64)
 	# Phase 0.6: ARM64 JIT toolchain smoke test (emit + execute ARM64 code).

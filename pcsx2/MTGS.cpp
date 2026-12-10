@@ -8,12 +8,14 @@
 #include "MTVU.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
-#include "PerformanceMetrics.h"
+#include "Placement/ThreadObserver.h"
+#include "Placement/WaitPolicy.h"
 #include "VMManager.h"
 
 #include "common/FPControl.h"
 #include "common/HostSys.h"
 #include "common/ScopedGuard.h"
+#include "common/SpinTime.h"
 #include "common/StringUtil.h"
 #include "common/WrappedMemCopy.h"
 
@@ -85,7 +87,6 @@ namespace MTGS
 	static std::atomic<int> s_QueuedFrameCount;
 	static std::atomic<bool> s_VsyncSignalListener;
 
-	static std::mutex s_mtx_RingBufferBusy2; // Gets released on semaXGkick waiting...
 	static Threading::WorkSema s_sem_event;
 	static Threading::UserspaceSemaphore s_sem_OnRingReset;
 	static Threading::UserspaceSemaphore s_sem_Vsync;
@@ -149,7 +150,7 @@ void MTGS::ShutdownThread()
 void MTGS::ThreadEntryPoint()
 {
 	Threading::SetNameOfCurrentThread("GS");
-	PerformanceMetrics::AdpfRegisterCallingThread(); // ADPF: hint the GS thread's core (Android)
+	ThreadObserver::ScopedThread observed(ThreadObserver::Role::GSFront);
 
 	// GS can hit SMC write traps when executing InitAndReadFIFO
 	// As racey as it sounds, it should be safe, since InitAndReadFIFO is requested and immediately waited for,
@@ -365,16 +366,25 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	// both sides turned every read into two kernel wake-ups. Bounded and learnt (ReadSpinLearner).
 	SetEvent();
 	const u64 wait_begin = EECycleRateSampler::BeginWait();
-	if (s_ee_read_spin.ShouldSpin())
+	const bool spins = Placement::WaitSpins(Placement::WaitGroup::EEOnGS);
+	if (spins && s_ee_read_spin.ShouldSpin())
 	{
+		Placement::SpinIn group(Placement::WaitGroup::EEOnGS);
 		const u64 spin_begin = GetCPUTicks();
-		if (!s_sem_event.WaitForEmptyWithSpin())
+		bool caught = false;
+		if (!s_sem_event.WaitForEmptyWithSpin(&caught))
 			pxFailRel("MTGS Thread Died");
 		s_ee_read_spin.Record(GetCPUTicks() - spin_begin);
+		if (caught)
+			Placement::NoteCaught(Placement::WaitGroup::EEOnGS);
 	}
-	else if (!s_sem_event.WaitForEmpty())
+	else
 	{
-		pxFailRel("MTGS Thread Died");
+		// The learnt rule's own sleeps, in a spinning group, are not the group's sleep.
+		u64 late = 0;
+		if (!s_sem_event.WaitForEmpty(spins ? nullptr : &late))
+			pxFailRel("MTGS Thread Died");
+		Placement::NoteOversleep(Placement::WaitGroup::EEOnGS, late);
 	}
 	EECycleRateSampler::EndGSWait(wait_begin);
 }
@@ -403,8 +413,6 @@ void MTGS::MainLoop()
 	PacketTagType prevCmd;
 #endif
 
-	std::unique_lock mtvu_lock(s_mtx_RingBufferBusy2);
-
 	while (true)
 	{
 		if (s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running && GSHasDisplayWindow())
@@ -417,22 +425,27 @@ void MTGS::MainLoop()
 		}
 		else
 		{
-			mtvu_lock.unlock();
 			// After serving a GS-to-EE read the next request of a burst is usually tens of
 			// microseconds away: spin for it before sleeping (see InitAndReadFIFO).
-			if (s_read_fifo_served && s_gs_read_spin.ShouldSpin())
+			if (s_read_fifo_served && Placement::WaitSpins(Placement::WaitGroup::GSForWork) && s_gs_read_spin.ShouldSpin())
 			{
 				s_read_fifo_served = false;
+				Placement::SpinIn group(Placement::WaitGroup::GSForWork);
 				const u64 spin_begin = GetCPUTicks();
-				s_sem_event.WaitForWorkWithSpin();
+				const bool caught = s_sem_event.WaitForWorkWithSpin();
 				s_gs_read_spin.Record(GetCPUTicks() - spin_begin);
+				if (caught)
+					Placement::NoteCaught(Placement::WaitGroup::GSForWork);
 			}
 			else
 			{
+				// Only a wait the group's sleep took from the spin is the sleep's: one after a served read.
+				const bool group_sleep = s_read_fifo_served && !Placement::WaitSpins(Placement::WaitGroup::GSForWork);
 				s_read_fifo_served = false;
-				s_sem_event.WaitForWork();
+				const u64 late = s_sem_event.WaitForWork();
+				if (group_sleep)
+					Placement::NoteOversleep(Placement::WaitGroup::GSForWork, late);
 			}
-			mtvu_lock.lock();
 		}
 
 		if (!s_open_flag.load(std::memory_order_acquire))
@@ -558,17 +571,23 @@ void MTGS::MainLoop()
 					MTVU_LOG("MTGS - Waiting on semaXGkick!");
 					if (!vu1Thread.semaXGkick.TryWait())
 					{
-						mtvu_lock.unlock();
 						// Wait for MTVU to complete vu1 program
-						vu1Thread.semaXGkick.WaitWithSpin();
-						mtvu_lock.lock();
+						if (Placement::WaitSpins(Placement::WaitGroup::GSForWork))
+						{
+							Placement::SpinIn group(Placement::WaitGroup::GSForWork);
+							if (vu1Thread.semaXGkick.WaitWithSpin())
+								Placement::NoteCaught(Placement::WaitGroup::GSForWork);
+						}
+						else
+							Placement::NoteOversleep(Placement::WaitGroup::GSForWork, vu1Thread.semaXGkick.Wait());
 					}
 					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
 					GS_Packet gsPack = path.GetGSPacketMTVU(); // Get vu1 program's xgkick packet(s)
 					if (gsPack.size)
 						GSgifTransfer((u8*)&path.buffer[gsPack.offset], gsPack.size / 16);
-					path.readAmount.fetch_sub(gsPack.size + gsPack.readAmount, std::memory_order_acq_rel);
-					path.PopGSPacketMTVU(); // Should be done last, for proper Gif_MTGS_Wait()
+					const s32 read = gsPack.size + gsPack.readAmount;
+					path.mtvu.roomWait.NotifyRead(path.readAmount.fetch_sub(read, std::memory_order_seq_cst) - read);
+					path.PopGSPacketMTVU();
 					break;
 				}
 
@@ -718,62 +737,31 @@ void MTGS::MainLoop()
 
 // Waits for the GS to empty out the entire ring buffer contents.
 // If syncRegs, then writes pcsx2's gs regs to MTGS's internal copy
-// If weakWait, then this function is allowed to exit after MTGS finished a path1 packet
-// If isMTVU, then this implies this function is being called from the MTVU thread...
-void MTGS::WaitGS(bool syncRegs, bool weakWait, bool isMTVU)
+void MTGS::WaitGS(bool syncRegs)
 {
 	pxAssertMsg(IsOpen(), "MTGS Warning!  WaitGS issued on a closed thread.");
 	if (!IsOpen()) [[unlikely]]
 		return;
 
-	Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
-
-	// Both m_ReadPos and m_WritePos can be relaxed as we only want to test if the queue is empty but
-	// we don't want to access the content of the queue
-
 	SetEvent();
 
-	// Both branches block (the MTVU weak wait spins on the ring-busy mutex, the ordinary one
-	// sleeps until the ring drains), so both are timed. BeginWait() returns nothing on the MTVU
-	// thread, which is where the weak wait comes from.
+	// Sleeps until the ring drains, so it is timed.
 	const u64 wait_begin = EECycleRateSampler::BeginWait();
-
-	if (weakWait && isMTVU)
-	{
-		// On weakWait we will stop waiting on the MTGS thread if the
-		// MTGS thread has processed a vu1 xgkick packet, or is pending on
-		// its final vu1 xgkick packet (!curP1Packs)...
-		// Note: m_WritePos doesn't seem to have proper atomic write
-		// code, so reading it from the MTVU thread might be dangerous;
-		// hence it has been avoided...
-		u32 startP1Packs = path.GetPendingGSPackets();
-		if (startP1Packs)
-		{
-			while (true)
-			{
-				// m_mtx_RingBufferBusy2.Wait();
-				s_mtx_RingBufferBusy2.lock();
-				s_mtx_RingBufferBusy2.unlock();
-				if (path.GetPendingGSPackets() != startP1Packs)
-					break;
-			}
-		}
-	}
-	else
-	{
-		if (!s_sem_event.WaitForEmpty())
-			pxFailRel("MTGS Thread Died");
-	}
-
+	if (!s_sem_event.WaitForEmpty())
+		pxFailRel("MTGS Thread Died");
 	EECycleRateSampler::EndGSWait(wait_begin);
-
-	pxAssert(!(weakWait && syncRegs) && "No synchronization for this!");
 
 	if (syncRegs)
 	{
 		// Completely synchronize GS and MTGS register states.
 		memcpy(RingBuffer.Regs, PS2MEM_GS, sizeof(RingBuffer.Regs));
 	}
+}
+
+void MTGS::NotifyOfVU1Work()
+{
+	// Not SetEvent(): s_CopyDataTally belongs to the EE thread.
+	s_sem_event.NotifyOfWork();
 }
 
 // Sets the gsEvent flag and releases a timeslice.
@@ -864,10 +852,13 @@ void MTGS::GenericStall(uint size)
 
 		// FMV Optimization: FMVs typically send *very* little data to the GS, in some cases
 		// every other frame is nothing more than a page swap.  Sleeping the EEcore is a
-		// waste of time, and we get better results using a spinwait.
+		// waste of time, and we get better results using a spinwait. Unless this wait's
+		// group sleeps (Placement::WaitGroup::EEOnGS).
 
-		if (somedone > 0x80)
+		if (somedone > 0x80 || !Placement::WaitSpins(Placement::WaitGroup::EEOnGS))
 		{
+			// A wait for a large stretch of ring sleeps whatever the group does: only a small one is the group's sleep.
+			const bool group_sleep = somedone <= 0x80;
 			pxAssertMsg(s_SignalRingEnable == 0, "MTGS Thread Synchronization Error");
 			s_SignalRingPosition.store(somedone, std::memory_order_release);
 
@@ -877,7 +868,9 @@ void MTGS::GenericStall(uint size)
 			{
 				s_SignalRingEnable.store(true, std::memory_order_release);
 				SetEvent();
-				s_sem_OnRingReset.Wait();
+				const u64 late = s_sem_OnRingReset.Wait();
+				if (group_sleep)
+					Placement::NoteOversleep(Placement::WaitGroup::EEOnGS, late);
 				readpos = s_ReadPos.load(std::memory_order_acquire);
 				//Console.WriteLn( Color_Blue, "(EEcore Awake) Report!\tringpos=0x%06x", readpos );
 
@@ -896,9 +889,12 @@ void MTGS::GenericStall(uint size)
 		{
 			//Console.WriteLn( Color_StrongGray, "(EEcore Spin) PrepDataPacket!" );
 			SetEvent();
+			Placement::SpinIn group(Placement::WaitGroup::EEOnGS);
+			Threading::SpinTimer spin;
 			while (true)
 			{
 				Threading::SpinWait();
+				spin.Check();
 				readpos = s_ReadPos.load(std::memory_order_acquire);
 
 				if (writepos < readpos)
@@ -909,6 +905,8 @@ void MTGS::GenericStall(uint size)
 				if (freeroom > size)
 					break;
 			}
+			Threading::AddSpinTime(spin.End());
+			Placement::NoteCaught(Placement::WaitGroup::EEOnGS);
 		}
 
 		EECycleRateSampler::EndGSWait(wait_begin);
@@ -1092,7 +1090,7 @@ void MTGS::ApplySettings()
 	// reads local memory from the EE thread, because otherwise we might potentially read in
 	// the middle of the GS renderer being reopened.
 	if (IsHardwareDownloadEEThreadRead(EmuConfig.GS.HWDownloadMode))
-		WaitGS(false, false, false);
+		WaitGS(false);
 }
 
 void MTGS::ResizeDisplayWindow(u32 width, u32 height, float scale)
@@ -1153,7 +1151,7 @@ void MTGS::SetSoftwareRendering(bool software, GSInterlaceMode interlace, bool d
 
 	// See note in ApplySettings() for reasoning here.
 	if (IsHardwareDownloadEEThreadRead(EmuConfig.GS.HWDownloadMode))
-		WaitGS(false, false, false);
+		WaitGS(false);
 }
 
 void MTGS::ToggleSoftwareRendering()
@@ -1169,7 +1167,7 @@ bool MTGS::SaveMemorySnapshot(u32 window_width, u32 window_height, bool apply_as
 	RunOnGSThread([window_width, window_height, apply_aspect, crop_borders, width, height, pixels, &result]() {
 		result = GSSaveSnapshotToMemory(window_width, window_height, apply_aspect, crop_borders, width, height, pixels);
 	});
-	WaitGS(false, false, false);
+	WaitGS(false);
 	return result;
 }
 
@@ -1223,7 +1221,7 @@ void Gif_AddBlankGSPacket(u32 size, GIF_PATH path)
 	MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, ~0u, size, path);
 }
 
-void Gif_MTGS_Wait(bool isMTVU)
+void Gif_MTGS_Wait()
 {
-	MTGS::WaitGS(false, true, isMTVU);
+	MTGS::WaitGS(false);
 }

@@ -161,6 +161,10 @@ namespace EECycleRateSampler
 		u64 cpu_time_delta = 0;
 		u64 cpu_time_frequency = 0;
 
+		// The wall time the window took, in the frame ticks' domain: its speed is the frames' target time over this.
+		// 0 when not known.
+		u64 wall_ticks = 0;
+
 		// A frame inside this window was not measurable - the limiter went unlimited or
 		// host-vsync paced, or execution was interrupted. The window is reported invalid
 		// rather than repaired, since a partial window is a different measurement.
@@ -182,8 +186,7 @@ namespace EECycleRateSampler
 	// a clock, and a call that finds the ring or the queue with room must not reach it.
 
 	// Opens a wait. Returns 0 - and touches no clock - when the governor and its trace are
-	// both off, or when the caller is not the CPU thread: MTVU reaches MTGS::WaitGS and the
-	// ring-full stall from its own thread, and the per-frame counters belong to the EE.
+	// both off, or when the caller is not the CPU thread: the per-frame counters belong to the EE.
 	//
 	// Zero is the "not timing" sentinel, so a tick value of exactly zero costs one unmeasured
 	// wait. GetCPUTicks() counts from host boot, so that does not happen in practice.
@@ -208,10 +211,14 @@ namespace EECycleRateSampler
 
 	// Anything that makes the accumulated evidence a statement about a machine that no
 	// longer exists: VM reset, save-state load, settings apply, limiter-mode change,
-	// pause and resume, frame advance. Restores the configured selector - which is also
+	// frame advance. Restores the configured selector - which is also
 	// how an eligibility loss that stops Throttle() from sampling at all still gets its
 	// baseline back - and starts the window and the controller over.
 	void OnLifecycleReset(const char* reason);
+
+	// The VM paused or resumed: as OnLifecycleReset, except that the controller keeps its backoff
+	// (EECycleRateController::Restart).
+	void OnPauseChanged(bool paused);
 
 	// One paced segment of a frame, from VMManager::Internal::Throttle() before the
 	// limiter sleeps. The limiter waits twice per frame, so a frame is two segments: the
@@ -275,8 +282,15 @@ namespace EECycleRateSampler
 	//
 	// CPU thread only.
 
-	// Starts or stops counting for the tally. Idempotent.
-	void RequestTally(bool wanted);
+	// Who asks for the tally. Each asks and lets go on its own; the totals are kept while any of them asks.
+	enum class TallyClient : u8
+	{
+		AutoTune = 1 << 0,
+		Placement = 1 << 1, // the thread placement controller, which runs whether auto-tune is on or not
+	};
+
+	// Starts or stops counting for the tally on behalf of `client`. Idempotent per client.
+	void RequestTally(TallyClient client, bool wanted);
 
 	// The totals so far, since the VM started or since counting began, whichever is later. False
 	// when no tally is requested: the totals are not being kept and would read as zero waits.

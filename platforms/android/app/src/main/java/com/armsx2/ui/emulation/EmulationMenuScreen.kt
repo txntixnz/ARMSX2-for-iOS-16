@@ -1205,18 +1205,6 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
             viewModel.updateSettings { it.copy(display = it.display.copy(useAngleOpenGL = on)) }
         }
     }
-    // GS Multi-threading (GV7 front/back split). Restart-required like the renderer /
-    // driver above, so it lives in the same group — hit Apply & Restart below to apply.
-    // Off (0) = single-threaded; on (any other value, written as 1) = GS rendering on a
-    // second thread.
-    MenuSwitchRow(
-        str("renderer.gsBackThread.label"),
-        settings.display.gsBackThreadMode != 0,
-        description = str("renderer.gsBackThread.description"),
-        field = "gsBackThreadMode",
-    ) { on ->
-        viewModel.updateSettings { it.copy(display = it.display.copy(gsBackThreadMode = if (on) 1 else 0)) }
-    }
     // Coalesce Render Passes is deliberately NOT here. It only helps Dirge of Cerberus, and the
     // game database already turns it on for Dirge, so it lives in All Settings > Renderer >
     // advanced and nowhere a player tuning performance would reach for it.
@@ -1261,6 +1249,16 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
             field = "textureUpscale",
         )
     }
+    // GS Multi-threading (the GS front/back split): Auto, On or Off. It applies while the game runs (the renderer
+    // reopens), so it sits with the live settings, below Apply & Restart.
+    HorizontalOptions(
+        title = str("renderer.gsBackThread.label"),
+        options = com.armsx2.ui.settings.threadChoiceOptions().mapIndexed { index, label -> index to label },
+        selected = settings.display.gsSplitChoice,
+        onSelect = { value -> viewModel.updateSettings { it.copy(display = it.display.copy(gsSplitChoice = value)) } },
+        field = "gsSplitChoice",
+        description = str("renderer.gsSplit.description"),
+    )
     // FSR sits with the resolution controls rather than the effects, because that is what it
     // is: the two rows above choose how big the frame is RENDERED, and this chooses how it
     // gets to the screen. In full settings it lives under Display Effects next to CAS, which
@@ -1362,30 +1360,39 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
         },
         field = "orientation",
     )
-    // Overlay artwork, switchable from in-game — trying bezels means seeing them ON the game, and
-    // having to leave for All Settings each time made that unusable. Import still lives in the
-    // settings tab (it opens a file picker); this is the picker for what is already imported.
+    // Overlay artwork, all of it from in-game: trying bezels means seeing them ON the game, so
+    // picking, getting more (libretro's list, files, a folder) and the opacity are all here rather
+    // than in All Settings (#1146). Which overlay and how strongly are settings, saved like every row
+    // here: for this game, or global when the menu edits global. PS2 Mode shows the same rows as
+    // items.
     run {
-        val overlayCtx = androidx.compose.ui.platform.LocalContext.current
-        val entries = remember { com.armsx2.OverlayRepo.list(overlayCtx) }
-        // Shown even with nothing imported. Hiding it when the list was empty is why this looked
-        // absent from the in-game menu entirely — with no overlays there was no row to find, and
-        // no hint that the feature existed or where to add one.
+        val get = com.armsx2.ui.common.rememberOverlayGet()
+        val entries = remember(get.refresh.intValue) { get.entries() }
+        // Shown even with nothing imported, so the way to get one is always in sight.
         HorizontalOptions(
             title = str("renderer.overlayArt.label"),
             options = listOf("" to str("renderer.overlayArt.none")) +
                 entries.map { it.imagePath to it.name },
-            selected = com.armsx2.OverlayRepo.activePath.value,
-            onSelect = { com.armsx2.OverlayRepo.setActive(it) },
+            selected = settings.graphics.overlayArt,
+            onSelect = { path -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(overlayArt = path)) } },
+            field = "overlayArt",
         )
-        if (entries.isEmpty()) {
-            Text(
-                str("renderer.overlayArt.emptyHint"),
-                color = Color(0xFF9AA0A6),
-                fontSize = 12.sp,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        if (settings.graphics.overlayArt.isNotBlank()) {
+            com.armsx2.ui.settings.IntSliderRow(
+                label = str("renderer.overlayArt.opacity"),
+                value = settings.graphics.overlayOpacity.coerceIn(5, 100),
+                min = 5,
+                max = 100,
+                description = str("renderer.overlayArt.opacity.description"),
+                valueFormatter = { "$it%" },
+                field = "overlayOpacity",
+                onReset = { viewModel.updateSettings { it.copy(graphics = it.graphics.copy(overlayOpacity = 100)) } },
+                onChange = { v -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(overlayOpacity = v)) } },
             )
         }
+        val ps2 = com.armsx2.ui.ps2.LocalPs2Collector.current
+        if (ps2 != null) com.armsx2.ui.common.Ps2OverlayGetItems(get, ps2)
+        else SectionCard(str("renderer.overlayArt.get")) { com.armsx2.ui.settings.OverlayGetRows(get) }
     }
     HorizontalOptions(
         title = str("renderer.blendingAccuracy.label"),
@@ -1638,12 +1645,22 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
         onSelect = { value -> viewModel.updateSettings { it.copy(emuCore = it.emuCore.copy(eeFpuRoundMode = value)) } },
         field = "eeFpuRoundMode",
     )
-    MenuSwitchRow(str("perf.hack.mtvu"), settings.cpu.mtvu, field = "mtvu") {
-        viewModel.updateSettings { current -> current.copy(cpu = current.cpu.copy(mtvu = it)) }
-    }
-    MenuSwitchRow(str("perf.hack.iopThread"), settings.cpu.iopThread, field = "iopThread") {
-        viewModel.updateSettings { current -> current.copy(cpu = current.cpu.copy(iopThread = it)) }
-    }
+    HorizontalOptions(
+        title = str("perf.hack.vu1Thread"),
+        options = com.armsx2.ui.settings.threadChoiceOptions().mapIndexed { index, label -> index to label },
+        selected = settings.cpu.vu1ThreadChoice,
+        onSelect = { value -> viewModel.updateSettings { it.copy(cpu = it.cpu.copy(vu1ThreadChoice = value)) } },
+        field = "vu1ThreadChoice",
+        description = str("perf.hack.vu1Thread.desc"),
+    )
+    HorizontalOptions(
+        title = str("perf.hack.iopThread"),
+        options = com.armsx2.ui.settings.threadChoiceOptions().mapIndexed { index, label -> index to label },
+        selected = settings.cpu.iopThreadChoice,
+        onSelect = { value -> viewModel.updateSettings { it.copy(cpu = it.cpu.copy(iopThreadChoice = value)) } },
+        field = "iopThreadChoice",
+        description = str("perf.hack.iopThreadChoice.desc"),
+    )
     MenuSwitchRow(str("perf.hack.vuAot"), settings.cpu.vuAot, description = str("perf.hack.vuAot.desc"), field = "vuAot") {
         viewModel.updateSettings { current -> current.copy(cpu = current.cpu.copy(vuAot = it)) }
     }
@@ -2446,6 +2463,7 @@ private fun <T> HorizontalOptions(
     selected: T,
     onSelect: (T) -> Unit,
     field: String? = null,
+    description: String? = null,
 ) {
     com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
         val labels = options.map { it.second }
@@ -2461,6 +2479,15 @@ private fun <T> HorizontalOptions(
     }
     SectionCard(title, field) {
         HorizontalOptionRow(options, selected, keyPrefix = title, onSelect = onSelect)
+        if (description != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+            )
+        }
     }
 }
 
