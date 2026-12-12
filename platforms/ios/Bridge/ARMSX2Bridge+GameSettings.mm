@@ -5,9 +5,7 @@
 
 #include "Config.h"
 #include "VMManager.h"
-#include "PerGameOverrides.h"
 #include "pcsx2/INISettingsInterface.h"
-#include "common/Error.h"
 
 #include "IOSRuntime.h"
 
@@ -30,8 +28,6 @@ static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult()
     int globalTextureOffsetY = 0;
     int globalSkipDrawStart = 0;
     int globalSkipDrawEnd = 0;
-    bool globalEnableCheats = false;
-    bool globalEnablePatches = true;
     bool globalEnableGameFixes = true;
     bool globalEnableGameDBHardwareFixes = true;
     int globalEECoreType = 2;
@@ -56,8 +52,6 @@ static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult()
         globalTextureOffsetY = si.GetIntValue("EmuCore/GS", "UserHacks_TCOffsetY", 0);
         globalSkipDrawStart = si.GetIntValue("EmuCore/GS", "UserHacks_SkipDraw_Start", 0);
         globalSkipDrawEnd = si.GetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", 0);
-        globalEnableCheats = si.GetBoolValue("EmuCore", "EnableCheats", false);
-        globalEnablePatches = si.GetBoolValue("EmuCore", "EnablePatches", true);
         globalEnableGameFixes = si.GetBoolValue("EmuCore", "EnableGameFixes", true);
         globalEnableGameDBHardwareFixes = !si.GetBoolValue("EmuCore/GS", "UserHacks", false);
         globalEECoreType = si.GetBoolValue("EmuCore/CPU/Recompiler", "EnableEE", true) ? 2 : 1;
@@ -69,7 +63,6 @@ static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult()
             ARMSX2DefaultAudioVolumePercent);
     });
     return [@{
-        ARMSX2PerGameKeyEnabled: @NO,
         ARMSX2PerGameKeyPath: @"",
         ARMSX2PerGameKeySerial: @"",
         ARMSX2PerGameKeyCrc: @"",
@@ -106,8 +99,6 @@ static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult()
         ARMSX2PerGameKeyHasSkipDrawStartOverride: @NO,
         ARMSX2PerGameKeySkipDrawEnd: @(ARMSX2ClampInt(globalSkipDrawEnd, 0, 5000)),
         ARMSX2PerGameKeyHasSkipDrawEndOverride: @NO,
-        ARMSX2PerGameKeyEnableCheats: @(globalEnableCheats),
-        ARMSX2PerGameKeyEnablePatches: @(globalEnablePatches),
         ARMSX2PerGameKeyEnableGameFixes: @(globalEnableGameFixes),
         ARMSX2PerGameKeyEnableGameDBHardwareFixes: @(globalEnableGameDBHardwareFixes),
         ARMSX2PerGameKeyEeCoreType: @(globalEECoreType),
@@ -131,7 +122,7 @@ static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult()
 // while the VM is actively reading the same disc).
 static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, id>* result, const std::string& serial, u32 crc)
 {
-    const std::string settingsPath = VMManager::GetGameSettingsPath(serial, crc);
+    const std::string settingsPath = ARMSX2PerGameSettingsPath(serial, crc);
     result[ARMSX2PerGameKeyPath] = ARMSX2NSStringFromStdString(settingsPath);
     result[ARMSX2PerGameKeySerial] = ARMSX2NSStringFromStdString(serial);
     result[ARMSX2PerGameKeyCrc] = [NSString stringWithFormat:@"%08X", crc];
@@ -185,6 +176,10 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
         {"EmuCore/GS", "SyncToHostRefreshRate"},
         {"Achievements", "Enabled"},
         {"Achievements", "ChallengeMode"},
+        {"ARMSX2iOS/UI", "InvertLeftStickX"},
+        {"ARMSX2iOS/UI", "InvertLeftStickY"},
+        {"ARMSX2iOS/UI", "InvertRightStickX"},
+        {"ARMSX2iOS/UI", "InvertRightStickY"},
     };
     static constexpr const char* kIntSnapshotKeys[][2] = {
         {"EmuCore/Speedhacks", "EECycleSkip"},
@@ -210,6 +205,7 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
     static constexpr const char* kFloatSnapshotKeys[][2] = {
         {"Framerate", "NominalScalar"},
         {"ARMSX2iOS/FramePacing", "TargetFPS"},
+        {"Pad1", "PressureModifier"},
     };
 
     for (const auto& entry : kBoolSnapshotKeys)
@@ -220,54 +216,6 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
         snapshotFloat(entry[0], entry[1]);
     snapshotString("EmuCore/GS", "ShaderChainPresetRef");
 
-    // Older saves froze the global claim mask into this file, where it went stale.
-    const u32 derivedClaims = ARMSX2DerivePerGameHackClaims(si);
-    const u32 storedClaims = static_cast<u32>(si.GetIntValue("EmuCore/GS", "UserHackOverrides", 0));
-    if (storedClaims != derivedClaims) {
-        ARMSX2StoreDerivedPerGameHackClaims(si);
-        si.RemoveEmptySections();
-        Error claimError;
-        const bool saved = si.Save(&claimError);
-        std::fprintf(stderr, "@@IOS_PERGAME_CLAIM_REPAIR@@ file=\"%s\" stored=%u derived=%u saved=%d\n",
-            settingsPath.c_str(), storedClaims, derivedClaims, saved ? 1 : 0);
-        std::fflush(stderr);
-    }
-
-    const bool hasKnownOverride =
-        si.GetBoolValue("ARMSX2iOS/PerGame", "Enabled", false) ||
-        si.ContainsValue("EmuCore/GS", "upscale_multiplier") ||
-        si.ContainsValue("EmuCore/GS", "AspectRatio") ||
-        si.ContainsValue("EmuCore/GS", "filter") ||
-        si.ContainsValue("EmuCore/GS", "hw_mipmap") ||
-        si.ContainsValue("EmuCore/GS", "accurate_blending_unit") ||
-        si.ContainsValue("EmuCore/GS", "deinterlace_mode") ||
-        si.ContainsValue("EmuCore/GS", "TriFilter") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_HalfPixelOffset") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_round_sprite_offset") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_align_sprite_X") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_merge_pp_sprite") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_ForceEvenSpritePosition") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_DisableDepthSupport") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_TCOffsetX") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_TCOffsetY") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_SkipDraw_Start") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks_SkipDraw_End") ||
-        si.ContainsValue("EmuCore", "EnableCheats") ||
-        si.ContainsValue("EmuCore", "EnablePatches") ||
-        si.ContainsValue("EmuCore", "EnableGameFixes") ||
-        si.ContainsValue("EmuCore/GS", "UserHacks") ||
-        si.ContainsValue("EmuCore/CPU/Recompiler", "EnableEE") ||
-        si.ContainsValue("EmuCore/Speedhacks", "EECycleRate") ||
-        si.ContainsValue("EmuCore", "EnableFastBoot") ||
-        si.ContainsValue("SPU2/Output", "StandardVolume") ||
-        si.ContainsValue("SPU2/Output", "FastForwardVolume") ||
-        si.ContainsValue("ARMSX2iOS/UI", "InvertLeftStickX") ||
-        si.ContainsValue("ARMSX2iOS/UI", "InvertLeftStickY") ||
-        si.ContainsValue("ARMSX2iOS/UI", "InvertRightStickX") ||
-        si.ContainsValue("ARMSX2iOS/UI", "InvertRightStickY") ||
-        si.ContainsValue("Pad1", "PressureModifier");
-
-    result[ARMSX2PerGameKeyEnabled] = @(hasKnownOverride);
     // StandardVolume only. Falling back to FastForwardVolume made the main slider show an
     // override nobody set.
     const bool hasVolumeOverride = si.ContainsValue("SPU2/Output", "StandardVolume");
@@ -310,10 +258,11 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
     result[ARMSX2PerGameKeySkipDrawStart] = @(ARMSX2ClampInt(si.GetIntValue("EmuCore/GS", "UserHacks_SkipDraw_Start", [result[ARMSX2PerGameKeySkipDrawStart] intValue]), 0, 5000));
     result[ARMSX2PerGameKeyHasSkipDrawEndOverride] = @(si.ContainsValue("EmuCore/GS", "UserHacks_SkipDraw_End"));
     result[ARMSX2PerGameKeySkipDrawEnd] = @(ARMSX2ClampInt(si.GetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", [result[ARMSX2PerGameKeySkipDrawEnd] intValue]), 0, 5000));
-    result[ARMSX2PerGameKeyEnableCheats] = @(si.GetBoolValue("EmuCore", "EnableCheats", [result[ARMSX2PerGameKeyEnableCheats] boolValue]));
-    result[ARMSX2PerGameKeyEnablePatches] = @(si.GetBoolValue("EmuCore", "EnablePatches", [result[ARMSX2PerGameKeyEnablePatches] boolValue]));
+    result[ARMSX2PerGameKeyHasEnableGameFixesOverride] = @(si.ContainsValue("EmuCore", "EnableGameFixes"));
     result[ARMSX2PerGameKeyEnableGameFixes] = @(si.GetBoolValue("EmuCore", "EnableGameFixes", [result[ARMSX2PerGameKeyEnableGameFixes] boolValue]));
+    result[ARMSX2PerGameKeyHasEnableGameDBHardwareFixesOverride] = @(si.ContainsValue("EmuCore/GS", "UserHacks"));
     result[ARMSX2PerGameKeyEnableGameDBHardwareFixes] = @(!si.GetBoolValue("EmuCore/GS", "UserHacks", ![result[ARMSX2PerGameKeyEnableGameDBHardwareFixes] boolValue]));
+    result[ARMSX2PerGameKeyHasEeCoreTypeOverride] = @(si.ContainsValue("EmuCore/CPU/Recompiler", "EnableEE"));
     result[ARMSX2PerGameKeyEeCoreType] = @(si.GetBoolValue("EmuCore/CPU/Recompiler", "EnableEE", [result[ARMSX2PerGameKeyEeCoreType] intValue] != 1) ? 2 : 1);
     result[ARMSX2PerGameKeyHasEECycleRateOverride] = @(si.ContainsValue("EmuCore/Speedhacks", "EECycleRate"));
     result[ARMSX2PerGameKeyEeCycleRate] = @(ARMSX2ClampInt(si.GetIntValue("EmuCore/Speedhacks", "EECycleRate", [result[ARMSX2PerGameKeyEeCycleRate] intValue]), -3, 3));
@@ -344,6 +293,9 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
         const bool hasPerGameAAT = si.ContainsValue("EmuCore/GS", "HWAccurateAlphaTest");
         result[ARMSX2PerGameKeyHasPerGameAAT] = @(hasPerGameAAT);
         result[ARMSX2PerGameKeyPerGameAAT] = @((hasPerGameAAT && si.GetBoolValue("EmuCore/GS", "HWAccurateAlphaTest", false)) ? 1 : 0);
+        const bool hasPerGameAA1 = si.ContainsValue("EmuCore/GS", "HWAA1");
+        result[ARMSX2PerGameKeyHasPerGameAA1] = @(hasPerGameAA1);
+        result[ARMSX2PerGameKeyPerGameAA1] = @((hasPerGameAA1 && si.GetBoolValue("EmuCore/GS", "HWAA1", false)) ? 1 : 0);
 
         const bool hasPerGameTextureInsideRt = si.ContainsValue("EmuCore/GS", "UserHacks_TextureInsideRt");
         result[ARMSX2PerGameKeyHasPerGameTextureInsideRt] = @(hasPerGameTextureInsideRt);
@@ -379,6 +331,9 @@ static void ARMSX2ApplyPerGameSettingsOverrides(NSMutableDictionary<NSString*, i
         const bool hasPerGameUpscaler = si.ContainsValue("EmuCore/GS", "Upscaler");
         result[ARMSX2PerGameKeyHasPerGameUpscaler] = @(hasPerGameUpscaler);
         result[ARMSX2PerGameKeyPerGameUpscaler] = @(hasPerGameUpscaler ? si.GetIntValue("EmuCore/GS", "Upscaler", 0) : 0);
+        const bool hasPerGameMetalFXQuality = si.ContainsValue("EmuCore/GS", "MetalFXQuality");
+        result[ARMSX2PerGameKeyHasPerGameMetalFXQuality] = @(hasPerGameMetalFXQuality);
+        result[ARMSX2PerGameKeyPerGameMetalFXQuality] = @(hasPerGameMetalFXQuality ? si.GetIntValue("EmuCore/GS", "MetalFXQuality", 1) : 1);
 
         const bool hasPerGameMaxAnisotropy = si.ContainsValue("EmuCore/GS", "MaxAnisotropy");
         result[ARMSX2PerGameKeyHasPerGameMaxAnisotropy] = @(hasPerGameMaxAnisotropy);

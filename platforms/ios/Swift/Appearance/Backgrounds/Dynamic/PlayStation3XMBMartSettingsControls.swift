@@ -35,7 +35,7 @@ struct PlayStation3XMBMartSettingsControls: View {
                         selection: gradientPresetBinding
                     ) {
                         ForEach(PlayStation3XMBGradientPreset.allCases) { preset in
-                            Text(preset.title).tag(preset)
+                            Text(SettingsStore.shared.localized(preset.title)).tag(preset)
                         }
                     }
                     .pickerStyle(.menu)
@@ -535,7 +535,7 @@ struct PlayStation3XMBMartSettingsControls: View {
             }
             .padding(.top, 10)
         } label: {
-            Text(title)
+            Text(SettingsStore.shared.localized(title))
                 .font(.subheadline.weight(.semibold))
         }
     }

@@ -7,6 +7,7 @@ struct TexturePack: Identifiable, Equatable, Sendable {
     let serial: String
     let folder: URL
     let bytes: Int64
+    let catalogIDs: [String]
 
     var id: String { serial }
 }
@@ -22,30 +23,46 @@ enum TexturePackLibrary {
             guard fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
                 return nil
             }
-            return TexturePack(serial: serialFolder.lastPathComponent, folder: folder, bytes: size(of: folder))
+            return TexturePack(serial: serialFolder.lastPathComponent, folder: folder, bytes: size(of: folder),
+                               catalogIDs: markedLines(in: folder).map(packID))
         }
     }
 
     // Dumps live next to the pack, so the serial folder only goes once nothing else is in it.
-    static func remove(_ pack: TexturePack) throws {
+    static func remove(_ folder: URL) throws {
         let fileManager = FileManager.default
-        try fileManager.removeItem(at: pack.folder)
-        let serialFolder = pack.folder.deletingLastPathComponent()
+        try fileManager.removeItem(at: folder)
+        let serialFolder = folder.deletingLastPathComponent()
         if (try? fileManager.contentsOfDirectory(atPath: serialFolder.path))?.isEmpty == true {
             try? fileManager.removeItem(at: serialFolder)
         }
     }
 
-    static func catalogIDs(in root: URL) -> Set<String> {
+    // A game keeps one merged folder, so uninstalling a pack takes everything else in it too.
+    static func folders(holding id: String, in root: URL) -> (folders: [URL], shared: Bool) {
         let serialFolders = (try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return Set(serialFolders.flatMap { markedIDs(in: $0.appendingPathComponent("replacements", isDirectory: true)) })
+        let folders = serialFolders.map { $0.appendingPathComponent("replacements", isDirectory: true) }
+            .filter { markedLines(in: $0).contains { packID($0) == id } }
+        let shared = folders.contains { folder in
+            markedLines(in: folder).contains { packID($0) != id }
+                || FileManager.default.fileExists(atPath: folder.appendingPathComponent(importMarker).path)
+        }
+        return (folders, shared)
+    }
+
+    static func catalogMarks(in root: URL) -> [String: String] {
+        let serialFolders = (try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        let lines = serialFolders.flatMap { markedLines(in: $0.appendingPathComponent("replacements", isDirectory: true)) }
+        return Dictionary(lines.map { (packID($0), $0) }) { revision(of: $0) >= revision(of: $1) ? $0 : $1 }
     }
 
     // Catalog packs can be downloaded again, so they stay out of iCloud backup. An import can't, and
     // a folder that ever took one stays in backup, whichever came first.
-    static func markCatalogPack(_ id: String, in folder: URL) throws {
-        try Set(markedIDs(in: folder) + [id]).sorted().joined(separator: "\n")
+    static func markCatalogPack(_ id: String, revision: Int, sha256: String, in folder: URL) throws {
+        try (markedLines(in: folder).filter { packID($0) != id } + ["\(id) \(revision) \(sha256)"]).sorted()
+            .joined(separator: "\n")
             .write(to: folder.appendingPathComponent(catalogMarker), atomically: true, encoding: .utf8)
         try setExcludedFromBackup(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(importMarker).path), folder)
     }
@@ -88,9 +105,19 @@ enum TexturePackLibrary {
     private static let catalogMarker = ".armsx2-catalog"
     private static let importMarker = ".armsx2-import"
 
-    private static func markedIDs(in folder: URL) -> [String] {
+    private static func markedLines(in folder: URL) -> [String] {
         let text = (try? String(contentsOf: folder.appendingPathComponent(catalogMarker), encoding: .utf8)) ?? ""
         return text.split(separator: "\n").map(String.init)
+    }
+
+    private static func packID(_ line: String) -> String {
+        String(line.prefix { $0 != " " })
+    }
+
+    // A multi-region pack can sit in two serial folders; the newer copy wins, and a bare id counts as current.
+    private static func revision(of line: String) -> Int {
+        let fields = line.split(separator: " ")
+        return fields.count >= 3 ? Int(fields[1]) ?? .max : .max
     }
 
     private static func size(of folder: URL) -> Int64 {

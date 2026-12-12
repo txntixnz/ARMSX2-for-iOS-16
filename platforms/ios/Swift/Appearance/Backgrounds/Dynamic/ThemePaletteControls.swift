@@ -96,7 +96,7 @@ struct ThemePaletteControls: View {
                                 )
                             }
 
-                        Text(palette.title)
+                        Text(SettingsStore.shared.localized(palette.title))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.86))
                             .lineLimit(1)
@@ -345,7 +345,7 @@ struct ThemePaletteControls: View {
             .disabled(darkGradientIsInert)
             .opacity(darkGradientIsInert ? 0.45 : 1)
             if let reason = darkGradientInertReason {
-                Text(reason)
+                Text(SettingsStore.shared.localized(reason))
                     .font(.caption)
                     .foregroundStyle(.orange)
             }

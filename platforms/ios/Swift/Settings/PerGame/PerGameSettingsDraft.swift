@@ -9,15 +9,12 @@ final class PerGameSettingsDraft {
     private static let useGlobalSentinel = -1
     private static let upscaleUseGlobalSentinel: Float = -1.0
     private static let aspectUseGlobalSentinel = ""
-    static let trilinearUseGlobalSentinel = Int(Int32.min)
-    static let eeCycleRateUseGlobalSentinel = Int(Int32.min)
-    static let fastBootUseGlobalSentinel = -1
-    static let fastBootOff = 0
-    static let fastBootOn = 1
+    /// For settings where -1 is a real value.
+    static let signedUseGlobalSentinel = Int(Int32.min)
 
     /// A single snapshot of the game's INI. Its presence, including an empty
     /// dictionary, means the bridge already resolved the serial/CRC and loaded
-    /// the file. Missing keys therefore mean "Use Global" and must not fall
+    /// the file. Missing keys therefore mean "Same" and must not fall
     /// back to another ISO scan.
     private struct PerGameINISnapshot {
         let values: [String: Any]
@@ -41,9 +38,10 @@ final class PerGameSettingsDraft {
 
     let game: ISOEntry
     let savesToRunningGame: Bool
+    /// Nil goes through the running game, which never scans its disc again.
+    let targetISO: String?
     let settings = SettingsStore.shared
 
-    var enabled: Bool
     var upscaleMultiplier: Float
     var aspectRatio: String
     var textureFiltering: Int
@@ -57,39 +55,29 @@ final class PerGameSettingsDraft {
     var alignSprite: Int
     var mergeSprite: Int
     var wildArmsOffset: Int
-    var textureOffsetXOverride: Bool
     var textureOffsetX: Int
-    var textureOffsetYOverride: Bool
     var textureOffsetY: Int
-    var skipDrawStartOverride: Bool
     var skipDrawStart: Int
-    var skipDrawEndOverride: Bool
     var skipDrawEnd: Int
-    let globalVolumePercent: Int
-    var volumeOverride: Bool
     var volumePercent: Int
     var padLayoutIdentity: PadLayoutGameIdentity?
     var eeCoreType: Int
-    let globalEECycleRate: Int
     var eeCycleRate: Int
-    let globalEECycleSkip: Int
     var eeCycleSkip: Int
-    let globalFastBoot: Bool
     var fastBoot: Int
     var hasGameSettingsIdentity: Bool
-    var enableCheats: Bool
-    var enablePatches: Bool
-    var enableGameFixes: Bool
-    var enableGameDBHardwareFixes: Bool
-    // Per-game compatibility overrides (-1 = use global). Driven by the generic
-    // per-game INI helper; -1 clears the per-game key so the global value applies.
+    var enableGameFixes: Int
+    var enableGameDBHardwareFixes: Int
+    // -1 is the same as all games.
     var perGameFixes: [String: Int]
     var perGameAAT: Int
+    var perGameAA1: Int
     var perGameTextureInsideRt: Int
     var perGameDisableDepth: Int
     var perGameRenderer: Int
     var perGameFXAA: Int
     var perGameUpscaler: Int
+    var perGameMetalFXQuality: Int
     var perGameShadeBoost: Int
     var perGameTVShader: Int
     var perGameCASMode: Int
@@ -114,7 +102,7 @@ final class PerGameSettingsDraft {
     var perGameIOP: Int
     var perGameVU0: Int
     var perGameVU1: Int
-    // Thread choices: -1 use global, else SettingsOptions.threadChoice.
+    // -1 same as all games, else SettingsOptions.threadChoice.
     var perGameVU1Thread: Int
     var perGameGSSplit: Int
     var perGameEEFpuRound: Int
@@ -122,11 +110,6 @@ final class PerGameSettingsDraft {
     var perGameVU1Round: Int
     var perGameEEClamp: Int
     var perGameVUClamp: Int
-    let globalEEFpuRound: Int
-    let globalVU0Round: Int
-    let globalVU1Round: Int
-    let globalEEClamp: Int
-    let globalVUClamp: Int
     var perGameHWDownloadMode: Int
     var perGameCPUCLUT: Int
     var perGameGPUTargetCLUT: Int
@@ -137,37 +120,36 @@ final class PerGameSettingsDraft {
     var perGameSyncToHostRefresh: Int
     var perGameBufferMS: Int
     var perGameOutputLatencyMS: Int
-    // Frame Pacing per-game overrides (-1 = use global). Limiter state remains
-    // in Framerate/NominalScalar while presentation cadence has its own key.
     var perGameFramePacingPreset: Int
     var perGameFrameLimiter: Int
     var perGameTargetFPS: Float
     var statusMessage: String?
-    var savedFingerprint = 0
+    var savedFingerprint: Int = 0
     var shaderParameterPreviewSequence: UInt64 = 0
+    let globalRAEnabled: Bool
+    let globalRAHardcore: Bool
     var raEnabledOverride: Int
     var raHardcoreOverride: Int
+    // The Virtual Pad page writes these at once, so Save leaves them alone.
+    var stickInversion: [String: Int]
+    var pressureModifierPercent: Int
+    /// What the file was last given, and every setting that differed from it since the panel
+    /// opened. A preview puts the old file back, so Save writes all of those again.
+    var lastWrittenValues: [String: AnyHashable] = [:]
+    var touchedOverrides: Set<String> = []
 
     init(
         game: ISOEntry,
         preloadedSettings: [ARMSX2PerGameKey: Any]?,
-        savesToRunningGame: Bool,
-        initiallySelectsGameController: Bool,
-        initiallySelectsShaders: Bool
+        savesToRunningGame: Bool
     ) {
         self.game = game
         self.savesToRunningGame = savesToRunningGame
+        targetISO = savesToRunningGame ? nil : game.bootName
         // In game the caller passes settings loaded through a VM-safe path, so this never re-scans the disc.
         let info = preloadedSettings ?? ARMSX2Bridge.gameSettings(forISO: game.bootName)
         let iniSnapshot = PerGameINISnapshot(info)
-        enabled = initiallySelectsGameController
-                || initiallySelectsShaders
-                || Self.boolValue(info[.enabled], defaultValue: false)
-        let inheritedVolume = SettingsStore.clampedEmulatorVolumePercent(Self.intValue(info[.globalVolumePercent], defaultValue: SettingsStore.defaultEmulatorVolumePercent))
-        let loadedVolume = SettingsStore.clampedEmulatorVolumePercent(Self.intValue(info[.volumePercent], defaultValue: inheritedVolume))
-        globalVolumePercent = inheritedVolume
-        volumeOverride = Self.boolValue(info[.hasVolumeOverride], defaultValue: false)
-        volumePercent = loadedVolume
+        volumePercent = Self.boolValue(info[.hasVolumeOverride], defaultValue: false) ? SettingsStore.clampedEmulatorVolumePercent(Self.intValue(info[.volumePercent], defaultValue: SettingsStore.defaultEmulatorVolumePercent)) : Self.useGlobalSentinel
         padLayoutIdentity = PadLayoutGameIdentity(
             serial: (info[.serial] as? String) ?? game.metadata[.serial],
             crc: (info[.crc] as? String) ?? game.metadata[.crc]
@@ -181,42 +163,22 @@ final class PerGameSettingsDraft {
         hardwareMipmapping = Self.boolValue(info[.hasHardwareMipmappingOverride], defaultValue: false) ? (Self.boolValue(info[.hardwareMipmapping], defaultValue: true) ? 1 : 0) : Self.useGlobalSentinel
         blendingAccuracy = Self.boolValue(info[.hasBlendingAccuracyOverride], defaultValue: false) ? Self.intValue(info[.blendingAccuracy], defaultValue: 1) : Self.useGlobalSentinel
         interlaceMode = Self.boolValue(info[.hasInterlaceModeOverride], defaultValue: false) ? Self.intValue(info[.interlaceMode], defaultValue: 0) : Self.useGlobalSentinel
-        trilinearFiltering = Self.boolValue(info[.hasTrilinearFilteringOverride], defaultValue: false) ? Self.intValue(info[.trilinearFiltering], defaultValue: -1) : Self.trilinearUseGlobalSentinel
+        trilinearFiltering = Self.boolValue(info[.hasTrilinearFilteringOverride], defaultValue: false) ? Self.intValue(info[.trilinearFiltering], defaultValue: -1) : Self.signedUseGlobalSentinel
         halfPixelOffset = Self.boolValue(info[.hasHalfPixelOffsetOverride], defaultValue: false) ? Self.intValue(info[.halfPixelOffset], defaultValue: 0) : Self.useGlobalSentinel
         roundSprite = Self.boolValue(info[.hasRoundSpriteOverride], defaultValue: false) ? Self.intValue(info[.roundSprite], defaultValue: 0) : Self.useGlobalSentinel
         alignSprite = Self.boolValue(info[.hasAlignSpriteOverride], defaultValue: false) ? (Self.boolValue(info[.alignSprite], defaultValue: false) ? 1 : 0) : Self.useGlobalSentinel
         mergeSprite = Self.boolValue(info[.hasMergeSpriteOverride], defaultValue: false) ? (Self.boolValue(info[.mergeSprite], defaultValue: false) ? 1 : 0) : Self.useGlobalSentinel
         wildArmsOffset = Self.boolValue(info[.hasWildArmsOffsetOverride], defaultValue: false) ? (Self.boolValue(info[.wildArmsOffset], defaultValue: false) ? 1 : 0) : Self.useGlobalSentinel
-        textureOffsetXOverride = Self.boolValue(info[.hasTextureOffsetXOverride], defaultValue: false)
-        textureOffsetX = SettingsStore.clampedTextureOffset(Self.intValue(info[.textureOffsetX], defaultValue: 0))
-        textureOffsetYOverride = Self.boolValue(info[.hasTextureOffsetYOverride], defaultValue: false)
-        textureOffsetY = SettingsStore.clampedTextureOffset(Self.intValue(info[.textureOffsetY], defaultValue: 0))
-        let hasSkipDrawStartOverride = Self.boolValue(info[.hasSkipDrawStartOverride], defaultValue: false)
-        let hasSkipDrawEndOverride = Self.boolValue(info[.hasSkipDrawEndOverride], defaultValue: false)
-        let initialSkipDrawStart = SettingsStore.clampedSkipDraw(Self.intValue(info[.skipDrawStart], defaultValue: 0))
-        let initialSkipDrawEnd = SettingsStore.normalizedSkipDrawEnd(
-            start: initialSkipDrawStart,
-            end: Self.intValue(info[.skipDrawEnd], defaultValue: 0),
-            startOverride: hasSkipDrawStartOverride,
-            endOverride: hasSkipDrawEndOverride
-        )
-        skipDrawStartOverride = hasSkipDrawStartOverride
-        skipDrawStart = initialSkipDrawStart
-        skipDrawEndOverride = hasSkipDrawEndOverride
-        skipDrawEnd = initialSkipDrawEnd
-        eeCoreType = Self.intValue(info[.eeCoreType], defaultValue: 2)
-        let inheritedEECycleRate = SettingsStore.clampedEECycleRate(Self.intValue(info[.globalEECycleRate], defaultValue: 0))
-        globalEECycleRate = inheritedEECycleRate
-        eeCycleRate = Self.boolValue(info[.hasEECycleRateOverride], defaultValue: false) ? SettingsStore.clampedEECycleRate(Self.intValue(info[.eeCycleRate], defaultValue: inheritedEECycleRate)) : Self.eeCycleRateUseGlobalSentinel
-        let inheritedEECycleSkip = SettingsStore.clamped(Int(ARMSX2Bridge.getINIInt("EmuCore/Speedhacks", key: "EECycleSkip", defaultValue: 0)), to: 0...3)
-        globalEECycleSkip = inheritedEECycleSkip
-        let inheritedFastBoot = Self.boolValue(info[.globalFastBoot], defaultValue: false)
-        globalFastBoot = inheritedFastBoot
-        fastBoot = Self.boolValue(info[.hasFastBootOverride], defaultValue: false) ? (Self.boolValue(info[.fastBoot], defaultValue: inheritedFastBoot) ? Self.fastBootOn : Self.fastBootOff) : Self.fastBootUseGlobalSentinel
-        enableCheats = Self.boolValue(info[.enableCheats], defaultValue: false)
-        enablePatches = Self.boolValue(info[.enablePatches], defaultValue: true)
-        enableGameFixes = Self.boolValue(info[.enableGameFixes], defaultValue: true)
-        enableGameDBHardwareFixes = Self.boolValue(info[.enableGameDBHardwareFixes], defaultValue: true)
+        textureOffsetX = Self.boolValue(info[.hasTextureOffsetXOverride], defaultValue: false) ? SettingsStore.clampedTextureOffset(Self.intValue(info[.textureOffsetX], defaultValue: 0)) : Self.signedUseGlobalSentinel
+        textureOffsetY = Self.boolValue(info[.hasTextureOffsetYOverride], defaultValue: false) ? SettingsStore.clampedTextureOffset(Self.intValue(info[.textureOffsetY], defaultValue: 0)) : Self.signedUseGlobalSentinel
+        skipDrawStart = Self.boolValue(info[.hasSkipDrawStartOverride], defaultValue: false) ? SettingsStore.clampedSkipDraw(Self.intValue(info[.skipDrawStart], defaultValue: 0)) : Self.useGlobalSentinel
+        skipDrawEnd = Self.boolValue(info[.hasSkipDrawEndOverride], defaultValue: false) ? SettingsStore.clampedSkipDraw(Self.intValue(info[.skipDrawEnd], defaultValue: 0)) : Self.useGlobalSentinel
+        // The core runs everything but 1 as the recompiler.
+        eeCoreType = Self.boolValue(info[.hasEeCoreTypeOverride], defaultValue: false) ? (Self.intValue(info[.eeCoreType], defaultValue: 2) == 1 ? 1 : 2) : Self.useGlobalSentinel
+        eeCycleRate = Self.boolValue(info[.hasEECycleRateOverride], defaultValue: false) ? SettingsStore.clampedEECycleRate(Self.intValue(info[.eeCycleRate], defaultValue: 0)) : Self.signedUseGlobalSentinel
+        fastBoot = Self.boolValue(info[.hasFastBootOverride], defaultValue: false) ? (Self.boolValue(info[.fastBoot], defaultValue: false) ? 1 : 0) : Self.useGlobalSentinel
+        enableGameFixes = Self.boolValue(info[.hasEnableGameFixesOverride], defaultValue: false) ? (Self.boolValue(info[.enableGameFixes], defaultValue: true) ? 1 : 0) : Self.useGlobalSentinel
+        enableGameDBHardwareFixes = Self.boolValue(info[.hasEnableGameDBHardwareFixesOverride], defaultValue: false) ? (Self.boolValue(info[.enableGameDBHardwareFixes], defaultValue: true) ? 1 : 0) : Self.useGlobalSentinel
 
         // The bridge preloads the compatibility overrides in one INI read instead of one parse per key.
         var loadedFixes: [String: Int] = [:]
@@ -231,6 +193,8 @@ final class PerGameSettingsDraft {
         perGameFixes = loadedFixes
         let hasPerGameAAT = Self.boolValue(info[.hasPerGameAAT], defaultValue: false)
         perGameAAT = hasPerGameAAT ? Self.intValue(info[.perGameAAT], defaultValue: 0) : -1
+        let hasPerGameAA1 = Self.boolValue(info[.hasPerGameAA1], defaultValue: false)
+        perGameAA1 = hasPerGameAA1 ? Self.intValue(info[.perGameAA1], defaultValue: 0) : -1
         let hasPerGameTextureInsideRt = Self.boolValue(info[.hasPerGameTextureInsideRt], defaultValue: false)
         perGameTextureInsideRt = hasPerGameTextureInsideRt ? Self.intValue(info[.perGameTextureInsideRt], defaultValue: 0) : -1
         perGameDisableDepth = Self.boolValue(info[.hasPerGameDisableDepth], defaultValue: false) ? (Self.boolValue(info[.perGameDisableDepth], defaultValue: false) ? 1 : 0) : Self.useGlobalSentinel
@@ -240,6 +204,8 @@ final class PerGameSettingsDraft {
         perGameFXAA = hasPerGameFXAA ? Self.intValue(info[.perGameFXAA], defaultValue: 0) : -1
         let hasPerGameUpscaler = Self.boolValue(info[.hasPerGameUpscaler], defaultValue: false)
         perGameUpscaler = hasPerGameUpscaler ? Self.intValue(info[.perGameUpscaler], defaultValue: 0) : -1
+        let hasPerGameMetalFXQuality = Self.boolValue(info[.hasPerGameMetalFXQuality], defaultValue: false)
+        perGameMetalFXQuality = hasPerGameMetalFXQuality ? Self.intValue(info[.perGameMetalFXQuality], defaultValue: 1) : -1
         let hasPerGameShadeBoost = Self.boolValue(info[.hasPerGameShadeBoost], defaultValue: false)
         perGameShadeBoost = hasPerGameShadeBoost ? Self.intValue(info[.perGameShadeBoost], defaultValue: 0) : -1
         let hasPerGameTVShader = Self.boolValue(info[.hasPerGameTVShader], defaultValue: false)
@@ -267,7 +233,7 @@ final class PerGameSettingsDraft {
         perGameDisableInterlaceOffset = hasPerGameDisableInterlaceOffset ? Self.intValue(info[.perGameDisableInterlaceOffset], defaultValue: 0) : -1
         let perGameISO = game.bootName
         let useCurrent = savesToRunningGame
-        eeCycleSkip = Self.loadedPerGameInt("EmuCore/Speedhacks", "EECycleSkip", globalDefault: Int32(inheritedEECycleSkip), useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        eeCycleSkip = Self.loadedPerGameInt("EmuCore/Speedhacks", "EECycleSkip", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameWidescreen = Self.loadedPerGameBool("EmuCore", "EnableWideScreenPatches", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameNoInterlace = Self.loadedPerGameBool("EmuCore", "EnableNoInterlacingPatches", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameShadeBoostBrightness = Self.loadedPerGameInt("EmuCore/GS", "ShadeBoost_Brightness", globalDefault: 50, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
@@ -288,17 +254,6 @@ final class PerGameSettingsDraft {
         perGameVU1Round = Self.loadedPerGameInt("EmuCore/CPU", "VU1.Roundmode", globalDefault: 3, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameEEClamp = Self.loadedPerGameEEClamp(useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameVUClamp = Self.loadedPerGameVUClamp(useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
-        globalEEFpuRound = SettingsStore.clamped(Int(ARMSX2Bridge.getINIInt("EmuCore/CPU", key: "FPU.Roundmode", defaultValue: 3)), to: 0...3)
-        globalVU0Round = SettingsStore.clamped(Int(ARMSX2Bridge.getINIInt("EmuCore/CPU", key: "VU0.Roundmode", defaultValue: 3)), to: 0...3)
-        globalVU1Round = SettingsStore.clamped(Int(ARMSX2Bridge.getINIInt("EmuCore/CPU", key: "VU1.Roundmode", defaultValue: 3)), to: 0...3)
-        globalEEClamp = SettingsStore.eeClampModeFromBools(
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "fpuOverflow", defaultValue: true),
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "fpuExtraOverflow", defaultValue: false),
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "fpuFullMode", defaultValue: false))
-        globalVUClamp = SettingsStore.vuClampModeFromBools(
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "vu0Overflow", defaultValue: true),
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "vu0ExtraOverflow", defaultValue: false),
-            ARMSX2Bridge.getINIBool("EmuCore/CPU/Recompiler", key: "vu0SignOverflow", defaultValue: false))
         perGameHWDownloadMode = Self.loadedPerGameInt("EmuCore/GS", "HWDownloadMode", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameCPUCLUT = Self.loadedPerGameInt("EmuCore/GS", "UserHacks_CPUCLUTRender", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameGPUTargetCLUT = Self.loadedPerGameInt("EmuCore/GS", "UserHacks_GPUTargetCLUTMode", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
@@ -314,29 +269,29 @@ final class PerGameSettingsDraft {
         let _fpLimiter = Self.loadedPerGameFrameLimiter(useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameFrameLimiter = _fpLimiter.limiter
         perGameTargetFPS = _fpLimiter.fps
+        globalRAEnabled = ARMSX2Bridge.getINIBool("Achievements", key: "Enabled", defaultValue: false)
+        globalRAHardcore = ARMSX2Bridge.getINIBool("Achievements", key: "ChallengeMode", defaultValue: false)
         raEnabledOverride = Self.loadedPerGameBool("Achievements", "Enabled", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         raHardcoreOverride = Self.loadedPerGameBool("Achievements", "ChallengeMode", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
-        let initialFingerprint = perGameFingerprint()
-        savedFingerprint = initialFingerprint
+        var loadedInversion: [String: Int] = [:]
+        for key in SettingsStore.Controller.stickInversionKeys {
+            loadedInversion[key] = Self.loadedPerGameBool("ARMSX2iOS/UI", key, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        }
+        stickInversion = loadedInversion
+        pressureModifierPercent = iniSnapshot?.number("Pad1", "PressureModifier").map {
+            Int((min(max($0.floatValue, 0.1), 0.9) * 20).rounded()) * 5
+        } ?? Self.useGlobalSentinel
+        savedFingerprint = perGameFingerprint()
+        lastWrittenValues = overrideValues()
     }
 
     /// Encodes the current editable per-game state so Save can be gated on real changes.
     /// Virtual Pad values are left out on purpose: that tab writes as you edit it, so
     /// there is never anything of its own left for Save to commit.
     func perGameFingerprint() -> Int {
-        var hasher = Hasher()
-        hasher.combine(enabled)
-        hasher.combine(textureOffsetXOverride)
-        hasher.combine(textureOffsetYOverride)
-        hasher.combine(skipDrawStartOverride)
-        hasher.combine(skipDrawEndOverride)
-        hasher.combine(volumeOverride)
-        hasher.combine(perGameLivePreviewFingerprint())
-        return hasher.finalize()
+        perGameLivePreviewFingerprint()
     }
 
-    /// The override master switch changes what Save persists, but it is not a
-    /// visual/emulation value which should interrupt gameplay for a preview.
     func perGameLivePreviewFingerprint() -> Int {
         var hasher = Hasher()
         hasher.combine(upscaleMultiplier)
@@ -360,16 +315,16 @@ final class PerGameSettingsDraft {
         hasher.combine(eeCycleRate)
         hasher.combine(eeCycleSkip)
         hasher.combine(fastBoot)
-        hasher.combine(enableCheats)
-        hasher.combine(enablePatches)
         hasher.combine(enableGameFixes)
         hasher.combine(enableGameDBHardwareFixes)
         hasher.combine(perGameAAT)
+        hasher.combine(perGameAA1)
         hasher.combine(perGameTextureInsideRt)
         hasher.combine(perGameDisableDepth)
         hasher.combine(perGameRenderer)
         hasher.combine(perGameFXAA)
         hasher.combine(perGameUpscaler)
+        hasher.combine(perGameMetalFXQuality)
         hasher.combine(perGameShadeBoost)
         hasher.combine(perGameTVShader)
         hasher.combine(perGameCASMode)

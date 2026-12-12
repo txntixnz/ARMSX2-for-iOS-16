@@ -216,6 +216,8 @@ struct BIOSListView: View {
                             .gameCardTintMenuBackgroundListRow(backgroundActive)
                         }
                     }
+                    // Otherwise the empty scroll target row above the title gets a full row's height.
+                    .environment(\.defaultMinListRowHeight, 0)
                     .contentMargins(.top, 0, for: .scrollContent)
                     .contentMargins(.bottom, 0, for: .scrollContent)
                     .scrollContentBackground(backgroundActive ? .hidden : .automatic)
@@ -383,7 +385,7 @@ struct BIOSListView: View {
                 Text(FileImportHandler.replacementConfirmationMessage(for: existingBIOSImportFileNames))
             }
             .alert(
-                settings.localized("Restart VM?"),
+                settings.localized("Restart game?"),
                 isPresented: Binding(
                     get: { false },
                     set: { if !$0 { showRestartAlert = false } }
@@ -504,7 +506,7 @@ struct BIOSListView: View {
         case .replaceFiles:
             settings.localized("Replace existing files?")
         case .restart:
-            settings.localized("Restart VM?")
+            settings.localized("Restart game?")
         }
     }
 

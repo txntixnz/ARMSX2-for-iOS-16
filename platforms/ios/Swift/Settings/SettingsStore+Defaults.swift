@@ -8,8 +8,8 @@ extension SettingsStore {
     func resetAudioDefaults() {
         emulatorVolumePercent = Self.defaultEmulatorVolumePercent
         audioTimeStretch = true
-        audioBufferMs = 50
-        audioOutputLatencyMs = 20
+        audioBufferMs = Self.optimalFramePacing.audioBufferMs
+        audioOutputLatencyMs = Self.optimalFramePacing.audioOutputLatencyMs
         audioFastForwardVolume = 100
         audioSwapChannels = false
     }
@@ -133,6 +133,7 @@ extension SettingsStore {
         skipDrawEnd = 0
         // GS hardware fixes
         hwAccurateAlphaTest = false
+        hwAA1 = false
         textureInsideRt = 0
         limit24BitDepth = 0
         nativeScaling = 0
@@ -145,6 +146,7 @@ extension SettingsStore {
         hardwareDownloadMode = 0
         tvShader = 0
         upscaler = 0
+        metalFXQuality = 1
         // Defaults hand the hacks back to the game database, so the claim goes with them.
         for option in Self.gsBoolHackOptions {
             setGSBoolHack(option.key, false)
@@ -185,10 +187,7 @@ extension SettingsStore {
         appearance.backgroundEnabledInSettings = true
 
         appearance.clearLiquidGlassUI = true
-        appearance.clearLiquidGlassUISubSettings = true
-        appearance.clearLiquidGlassUIQuickMenu = false
-        appearance.clearLiquidGlassUIPerGameSettingsLibrary = false
-        appearance.clearLiquidGlassUIPerGameSettingsEmulation = false
+        appearance.darkSettingsRows = false
         appearance.gameCardZoomAnimationEnabled = true
         appearance.favoriteGlowingEffectEnabled = false
         appearance.gameMenuCoverColoursEnabled = true

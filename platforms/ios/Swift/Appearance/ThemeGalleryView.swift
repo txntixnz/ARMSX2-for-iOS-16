@@ -41,13 +41,13 @@ struct ThemeGalleryView: View {
                     VStack(spacing: 18) {
                         header
                         Picker("Theme Gallery Section", selection: $page) {
-                            ForEach(Page.allCases) { Text($0.rawValue).tag($0) }
+                            ForEach(Page.allCases) { Text(settings.localized($0.rawValue)).tag($0) }
                         }
                         .pickerStyle(.menu)
                         .controllerAccessibilityOptionsPickerTarget(
                             id: "gallery.page", label: "Theme Gallery Section",
                             selection: $page,
-                            options: Page.allCases.map { (id: $0, title: $0.rawValue) }
+                            options: Page.allCases.map { (id: $0, title: settings.localized($0.rawValue)) }
                         )
                         Toggle("Live Preview", isOn: $livePreview)
                             .controllerAccessibilityToggleTarget(
@@ -84,7 +84,7 @@ struct ThemeGalleryView: View {
             if isPreviewing {
                 VStack {
                     Spacer()
-                    Text(previewTitle)
+                    Text(settings.localized(previewTitle))
                         .font(.headline)
                         .foregroundStyle(settings.appearance.controllerTextAppearance.focusedColor)
                         .padding(.horizontal, 22)
@@ -147,13 +147,13 @@ struct ThemeGalleryView: View {
             .appStatusBarHidden()
         }
         .controllerPrompt(
-            "Theme Not Saved",
+            settings.localized("Theme Not Saved"),
             isPresented: $saveError,
-            message: "Enter a name for your theme.",
+            message: settings.localized("Enter a name for your theme."),
             actions: [.ok]
         )
         .controllerPrompt(
-            "Delete Saved Theme?",
+            settings.localized("Delete Saved Theme?"),
             isPresented: Binding(
                 get: { pendingDeletion != nil },
                 set: { if !$0 { pendingDeletion = nil } }
@@ -161,7 +161,7 @@ struct ThemeGalleryView: View {
             message: pendingDeletion?.name ?? "",
             actions: [
                 .cancel,
-                .init(title: "Delete", isDestructive: true) {
+                .init(title: settings.localized("Delete"), isDestructive: true) {
                     if let pendingDeletion { gallery.remove(pendingDeletion.id) }
                 },
             ]
@@ -297,7 +297,7 @@ struct ThemeGalleryView: View {
     private var designControls: some View {
         VStack(spacing: 18) {
             Picker("Background Style", selection: $preferences.dynamicBackground) {
-                ForEach(DynamicBackgroundStyle.allCases) { Text($0.title).tag($0) }
+                ForEach(DynamicBackgroundStyle.allCases) { Text(settings.localized($0.title)).tag($0) }
             }
             .controllerAccessibilityOptionsPickerTarget(
                 id: "gallery.background", label: "Background Style",
@@ -305,7 +305,7 @@ struct ThemeGalleryView: View {
                 options: DynamicBackgroundStyle.allCases.map { (id: $0, title: $0.title) }
             )
             Picker("Focus Box", selection: designBinding(\.appearance.controllerFocusBoxStyle, title: "Focus Box")) {
-                ForEach(ControllerFocusBoxStyle.allCases) { Text($0.title).tag($0) }
+                ForEach(ControllerFocusBoxStyle.allCases) { Text(settings.localized($0.title)).tag($0) }
             }
             .controllerAccessibilityOptionsPickerTarget(
                 id: "gallery.focus", label: "Focus Box",
@@ -313,7 +313,7 @@ struct ThemeGalleryView: View {
                 options: ControllerFocusBoxStyle.allCases.map { (id: $0, title: $0.title) }
             )
             Picker("Navigation Focus Animation", selection: designBinding(\.appearance.controllerNavigationFocusAnimation, title: "Navigation Focus Animation")) {
-                ForEach(ControllerNavigationFocusTravelStyle.allCases) { Text($0.title).tag($0) }
+                ForEach(ControllerNavigationFocusTravelStyle.allCases) { Text(settings.localized($0.title)).tag($0) }
             }
             .controllerAccessibilityOptionsPickerTarget(
                 id: "gallery.animation", label: "Navigation Focus Animation",
@@ -321,7 +321,7 @@ struct ThemeGalleryView: View {
                 options: ControllerNavigationFocusTravelStyle.allCases.map { (id: $0, title: $0.title) }
             )
             Toggle("Orbs", isOn: designBinding(\.appearance.focusOrbsEnabled, title: "Orbs"))
-            Toggle("Clear Liquid Glass UI", isOn: designBinding(\.appearance.clearLiquidGlassUI, title: "Clear Liquid Glass UI"))
+            Toggle("Clear Glass", isOn: designBinding(\.appearance.clearLiquidGlassUI, title: "Clear Glass"))
         }
         .pickerStyle(.menu)
     }

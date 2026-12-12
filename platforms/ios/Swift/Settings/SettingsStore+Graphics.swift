@@ -41,7 +41,7 @@ extension SettingsStore {
 
     static func supportedIOSRenderer(_ value: Int) -> Int {
         switch value {
-        case 17, 13, 11:
+        case 17, 13:
             return value
         default:
             return 17
@@ -53,6 +53,7 @@ extension SettingsStore {
     var isMetalFXAvailable: Bool {
         ARMSX2Bridge.isMetalFXSupported()
     }
+    var usesMetalFX: Bool { isMetalFXAvailable && upscaler == 1 }
 }
 
 extension SettingsStore {
@@ -192,6 +193,11 @@ extension SettingsStore {
         section: "EmuCore/GS", key: "HWAccurateAlphaTest", default: false,
         suppressible: false,
         codec: .bool)
+    static let _hwAA1Config = Setting<Bool>(
+        section: "EmuCore/GS", key: "HWAA1", default: false,
+        suppressible: false,
+        bootOnly: true,
+        codec: .bool)
     static let _textureInsideRtConfig = Setting<Int>(
         section: "EmuCore/GS", key: "UserHacks_TextureInsideRt", default: 0,
         suppressible: false,
@@ -242,6 +248,10 @@ extension SettingsStore {
         section: "EmuCore/GS", key: "Upscaler", default: 0,
         suppressible: false,
         codec: .int)
+    static let _metalFXQualityConfig = Setting<Int>(
+        section: "EmuCore/GS", key: "MetalFXQuality", default: 1,
+        suppressible: false,
+        codec: .int(in: 0...2))
     static let _pcrtcOffsetsConfig = Setting<Bool>(
         section: "EmuCore/GS", key: "pcrtc_offsets", default: false,
         suppressible: false,

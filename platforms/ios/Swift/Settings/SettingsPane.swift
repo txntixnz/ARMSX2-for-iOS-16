@@ -17,7 +17,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     case diagnostics
     case settingsPresets
     case retroAchievements
-    case customSkin
     case overlay
     case gameController
     case controllerMacros
@@ -25,14 +24,61 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     case virtualPad
     case help
     case licenses
-    case about
     case skinBrowser
+    case speedhacks
+    case gameFixes
+    case cpu
+    case emulationOnly
+    case jitStatus
+    case graphicsScreen
+    case graphicsQuality
+    case upscalingHacks
+    case hardwareFixes
+    case virtualPadSkins
+    case virtualPadButtons
+    case virtualPadDynamic
+    case menuSounds
+    case appearanceBackground
+    case appearanceThemes
+    case appearanceColours
+    case appearanceGlass
+    case appearanceNavigation
 
     var id: String { rawValue }
 
-    static var rootCases: [SettingsPane] {
-        allCases.filter {
-            $0 != .skinBrowser && $0 != .controllerMacros
+    /// The cards of the main list, top to bottom.
+    static let rootGroups: [(title: String?, panes: [SettingsPane])] = [
+        (nil, [.language]),
+        ("Playing", [.settingsPresets, .emulator, .graphics, .framePacing, .audio, .overlay]),
+        ("Controls", [.virtualPad, .gameController]),
+        ("Look", [.appearance, .shaders, .texturePacks]),
+        ("Games and Saves", [.memoryCards, .retroAchievements, .storage, .network]),
+        ("Help", [.help, .diagnostics, .jitStatus]),
+        ("App", [.appIcon, .licenses]),
+    ]
+
+    static var rootCases: [SettingsPane] { rootGroups.flatMap(\.panes) }
+
+    /// The page with the link to this one, nil for a page in the main list.
+    var parent: SettingsPane? {
+        switch self {
+        case .speedhacks, .gameFixes, .cpu, .emulationOnly:
+            return .emulator
+        case .graphicsScreen, .graphicsQuality, .upscalingHacks, .hardwareFixes:
+            return .graphics
+        case .virtualPadSkins, .virtualPadButtons, .virtualPadDynamic:
+            return .virtualPad
+        case .skinBrowser:
+            return .virtualPadSkins
+        case .controllerMacros, .localMultiplayer:
+            return .gameController
+        case .menuSounds:
+            return .audio
+        case .appearanceBackground, .appearanceThemes, .appearanceColours, .appearanceGlass,
+             .appearanceNavigation:
+            return .appearance
+        default:
+            return nil
         }
     }
 
@@ -68,8 +114,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
             return "Settings Presets"
         case .retroAchievements:
             return "RetroAchievements"
-        case .customSkin:
-            return "Custom Skin"
         case .overlay:
             return "Overlay (OSD)"
         case .gameController:
@@ -84,10 +128,44 @@ enum SettingsPane: String, CaseIterable, Identifiable {
             return "Help"
         case .licenses:
             return "Licenses & Credits"
-        case .about:
-            return "About"
         case .skinBrowser:
             return "Browse Skins"
+        case .speedhacks:
+            return "Speedhacks"
+        case .gameFixes:
+            return "Game Fixes"
+        case .cpu:
+            return "CPU"
+        case .emulationOnly:
+            return "Emulation-Only Mode"
+        case .jitStatus:
+            return "JIT Status"
+        case .graphicsScreen:
+            return "Screen"
+        case .graphicsQuality:
+            return "Renderer and Quality"
+        case .upscalingHacks:
+            return "Upscaling Hacks"
+        case .hardwareFixes:
+            return "Hardware Fixes"
+        case .virtualPadSkins:
+            return "Skins and Layouts"
+        case .virtualPadButtons:
+            return "Buttons and Sticks"
+        case .virtualPadDynamic:
+            return "Dynamic Controls"
+        case .menuSounds:
+            return "Menu Sounds"
+        case .appearanceBackground:
+            return "Background Options"
+        case .appearanceThemes:
+            return "My Themes"
+        case .appearanceColours:
+            return "Text and Icon Colours"
+        case .appearanceGlass:
+            return "Glass and Status Bar"
+        case .appearanceNavigation:
+            return "Controller Navigation"
         }
     }
 
@@ -123,8 +201,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
             return "slider.horizontal.3"
         case .retroAchievements:
             return "trophy"
-        case .customSkin:
-            return "paintpalette"
         case .overlay:
             return "text.below.photo"
         case .gameController:
@@ -139,10 +215,44 @@ enum SettingsPane: String, CaseIterable, Identifiable {
             return "questionmark.circle"
         case .licenses:
             return "doc.text"
-        case .about:
-            return "info.circle"
         case .skinBrowser:
             return "square.grid.2x2"
+        case .speedhacks:
+            return "hare"
+        case .gameFixes:
+            return "bandage"
+        case .cpu:
+            return "cpu"
+        case .emulationOnly:
+            return "rectangle.slash"
+        case .jitStatus:
+            return "bolt.horizontal.circle"
+        case .graphicsScreen:
+            return "tv"
+        case .graphicsQuality:
+            return "paintbrush"
+        case .upscalingHacks:
+            return "arrow.up.left.and.arrow.down.right"
+        case .hardwareFixes:
+            return "wrench.and.screwdriver"
+        case .virtualPadSkins:
+            return "paintpalette"
+        case .virtualPadButtons:
+            return "dpad"
+        case .virtualPadDynamic:
+            return "hand.draw"
+        case .menuSounds:
+            return "music.note"
+        case .appearanceBackground:
+            return "photo"
+        case .appearanceThemes:
+            return "square.and.arrow.up"
+        case .appearanceColours:
+            return "textformat"
+        case .appearanceGlass:
+            return "sparkles.rectangle.stack"
+        case .appearanceNavigation:
+            return "gamecontroller"
         }
     }
 }
