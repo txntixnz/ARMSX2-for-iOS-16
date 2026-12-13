@@ -132,6 +132,26 @@ namespace Placement
 			}
 			return "?";
 		}
+
+		/// Whether the frame waits on `t`, by the EE's waits: on the EE when it waits on no thread by `margin` of the window,
+		/// on VU1 or the GS when the EE waits on it the most and by `margin`.
+		bool FrameWaitsOn(Thread t, const Demand& d, double margin)
+		{
+			const double gs = d.ee_wait_share_gs, vu1 = d.ee_wait_share_vu1, iop = d.ee_wait_share_iop;
+			switch (t)
+			{
+				case Thread::EE:
+					return gs < margin && vu1 < margin && iop < margin;
+				case Thread::VU1:
+					return vu1 >= margin && vu1 >= gs && vu1 >= iop;
+				case Thread::GSFront:
+				case Thread::GSBack:
+					return gs >= margin && gs >= vu1 && gs >= iop;
+				case Thread::IOP:
+					return false;
+			}
+			return false;
+		}
 	} // namespace
 
 	WindowSpeed ReadWindowSpeed(double console_speed_pct, double target_speed, double frame_rate)
@@ -295,13 +315,13 @@ namespace Placement
 		m_opportunity = true;
 		m_fresh_left = 0;
 		m_disturbed = false;
+		m_prime_full = 0;
 		ResetPrimeArbiter();
 		EnterSettle(m_policy.settle_heavy_seconds);
 	}
 
 	void PlacementController::ResetPrimeArbiter()
 	{
-		m_prime_named = false;
 		m_prime_challenger.reset();
 		m_prime_streak = 0;
 	}
@@ -389,6 +409,9 @@ namespace Placement
 			m_quiet_wait = false;
 		}
 		ResetPrimeArbiter();
+		// The windows in a row at full speed end here: an owner the prime stayed with in the scene before is not kept in
+		// this one for it. The window of a state load never reaches the count, so it would not restart it otherwise.
+		m_prime_full = 0;
 		m_disturbed = true;
 		EnterSettle(m_policy.settle_heavy_seconds);
 		if (kind == Disturbance::LayoutChange)
@@ -1631,6 +1654,16 @@ namespace Placement
 	{
 		if (!w.demand || m_current.prime == 0)
 			return std::nullopt;
+		// The controller's full-speed test, counted here: the settle after a move does not restart it. Once the game has
+		// held full speed for headroom_windows windows nothing moves the prime, until a window falls below full speed or a
+		// disturbance (OnDisturbance) restarts the count.
+		m_prime_full = (w.paced && w.speed_pct >= m_policy.full_speed_pct) ? m_prime_full + 1 : 0;
+		if (m_prime_full >= m_policy.headroom_windows)
+		{
+			m_prime_challenger.reset();
+			m_prime_streak = 0;
+			return std::nullopt;
+		}
 		const PrimeSplit split = PrimeOf(ctx.host);
 		if (split.prime != m_current.prime)
 			return std::nullopt;
@@ -1644,41 +1677,38 @@ namespace Placement
 		if (best == kThreadCount)
 			return std::nullopt;
 		const Thread owner = m_current.prime_owner;
-		const Thread challenger = static_cast<Thread>(best);
 		const double frame = w.demand->frame_seconds > 0 ? w.demand->frame_seconds : w.demand->budget_seconds;
 
-		// The first window after a boot, a break or a structural change names the owner at once, but only over the margin
-		// as well: the standing owner holds against a challenger about as busy.
-		const bool over_margin = challenger != owner && work[best] >= work[static_cast<size_t>(owner)] + m_policy.prime_margin * frame;
-		bool take = false;
-		if (!m_prime_named)
-		{
-			m_prime_named = true;
-			take = over_margin;
-		}
-		else if (!over_margin)
+		// The standing owner is wanted on the prime unless the busiest thread leads it by the margin and the frame waits on
+		// that thread. The prime moves to the wanted thread after prime_windows windows in a row.
+		if (!w.demand->ee_waits_measured)
+			return std::nullopt;
+		Plan unowned = m_current;
+		unowned.prime = 0;
+		const Thread standing = FitPrime(unowned, split).prime_owner;
+		const bool leads = work[best] >= work[static_cast<size_t>(standing)] + m_policy.prime_margin * frame;
+		const bool waited_on = FrameWaitsOn(static_cast<Thread>(best), *w.demand, m_policy.prime_margin);
+		const Thread wanted = leads && waited_on ? static_cast<Thread>(best) : standing;
+		if (wanted == owner)
 		{
 			m_prime_challenger.reset();
 			m_prime_streak = 0;
+			return std::nullopt;
 		}
-		else
-		{
-			m_prime_streak = (m_prime_challenger == challenger) ? m_prime_streak + 1 : 1;
-			m_prime_challenger = challenger;
-			take = m_prime_streak >= m_policy.prime_windows;
-		}
-		if (!take)
+		m_prime_streak = (m_prime_challenger == wanted) ? m_prime_streak + 1 : 1;
+		m_prime_challenger = wanted;
+		if (m_prime_streak < m_policy.prime_windows)
 			return std::nullopt;
 
 		static constexpr std::array<const char*, kThreadCount> names = {"EE", "GS", "GS back", "VU1", "IOP"};
 		ControllerAction a;
 		a.kind = ControllerAction::Kind::Prime;
 		a.plan = m_current;
-		a.plan.prime_owner = challenger;
+		a.plan.prime_owner = wanted;
 		a.before = work[static_cast<size_t>(owner)] * 1e3;
-		a.after = work[best] * 1e3;
+		a.after = work[static_cast<size_t>(wanted)] * 1e3;
 		a.reason = fmt::format("the prime processor goes to the {} thread: {:.2f} ms of work a frame on it against the {} thread's {:.2f}",
-			names[best], a.after, names[static_cast<size_t>(owner)], a.before);
+			names[static_cast<size_t>(wanted)], a.after, names[static_cast<size_t>(owner)], a.before);
 		m_last_reason = a.reason;
 		m_current = a.plan;
 		m_prime_challenger.reset();

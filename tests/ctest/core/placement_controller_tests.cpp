@@ -35,6 +35,9 @@ namespace
 
 	// SD865: 4 A55 (cpu0-3), 3 A77 (cpu4-6), the A77 prime (cpu7). Two classes: 0xF0, then 0x0F.
 	const std::vector<u32> kSd865 = {284, 284, 284, 284, 871, 871, 871, 1024};
+	// Retroid Duo: 3 A520 (cpu0-2, an estimate), 4 A720 (cpu3-6) and the A720 prime (cpu7) as read off the device. Two
+	// classes: 0xF8, then 0x07.
+	const std::vector<u32> kDuo = {280, 280, 280, 854, 854, 854, 854, 1024};
 
 	HostView View(const std::vector<u32>& capacity, std::optional<u64> bound = std::nullopt)
 	{
@@ -3294,14 +3297,41 @@ namespace
 		return d;
 	}
 
-	// The SD865 with the GS split on and the controller at full speed with nothing to try: only the arbiter acts.
+	// The SD865 with the GS split on, the limiter off and the game at real time, the EE waiting on nothing: the controller
+	// has nothing to try, and the arbiter judges by work and waits (not at full speed: the limiter does not pace it).
 	Rig SplitRig()
 	{
 		Rig rig;
 		rig.limits = Fixed(false, true, true);
+		rig.paced = false;
 		rig.fps_of = [](const Plan&) { return 59.94; };
 		rig.late_of = [](const Plan&) { return true; }; // a late frame now and then: no free trial starts
 		return rig;
+	}
+
+	// `d` with the EE's waits on the GS and VU1 threads, shares of the window.
+	Demand Waiting(Demand d, double gs, double vu1)
+	{
+		d.ee_wait_share_gs = gs;
+		d.ee_wait_share_vu1 = vu1;
+		return d;
+	}
+
+	// The SD865 with the IOP thread on and no split: EE, GS, VU1 and IOP fill the four big cores, so the prime is given and
+	// its standing owner is the EE.
+	Rig IopRig()
+	{
+		Rig rig = SplitRig();
+		rig.limits = Fixed(true, false, true);
+		return rig;
+	}
+
+	// Work given in ms a second on the prime, as the demand model reports it under `plan`: the prime's owner's as it is,
+	// every other contender's as its longer time on the rest of the class, which PrimeWork scales back.
+	Demand PrimeDemand(const Plan& plan, double rest, double ee, double gs, double gsback, double vu1)
+	{
+		const auto at = [&](Thread t, double w) { return plan.prime_owner == t ? w : w / rest; };
+		return FrameDemand(at(Thread::EE, ee), at(Thread::GSFront, gs), at(Thread::GSBack, gsback), at(Thread::VU1, vu1));
 	}
 
 	std::vector<ControllerAction> PrimeActions(const Rig& rig)
@@ -3336,15 +3366,19 @@ TEST(PlacementPrime, OnSpiderMan3sShapeTheGsBackThreadHasThePrime)
 		EXPECT_EQ(masks[Idx(t)], 0x70u) << "the others share the rest of the big cores";
 }
 
-TEST(PlacementPrime, OnUyasShapeTheEeTakesThePrimeAtTheFirstWindow)
+TEST(PlacementPrime, OnUyasShapeTheEeTakesThePrimeAfterThreeWindows)
 {
 	// Ratchet & Clank: Up Your Arsenal on the SD865 with the split: EE 414, GS 220, GS back 352, VU1 276 ms per second,
 	// as measured with the EE on the prime. Under the standing layout (the back thread on the prime) the demand model
-	// reports the EE's A77 time, 414 / 0.85, and the back thread's prime time, 352 x 0.85.
+	// reports the EE's A77 time, 414 / 0.85, and the back thread's prime time, 352 x 0.85: the EE leads the back thread
+	// by over a tenth of the frame and waits on nothing, takes the prime at the third window and keeps it.
 	Rig rig = SplitRig();
 	const double rest = 871.0 / 1024.0;
 	rig.demand = FrameDemand(414 / rest, 220 / rest, 352 * rest, 276 / rest);
 	rig.Begin(StandingLayout(rig.host, rig.limits));
+	EXPECT_EQ(rig.Feed().kind, Kind::None);
+	EXPECT_EQ(rig.Feed().kind, Kind::None);
+	EXPECT_EQ(rig.Feed().kind, Kind::Prime);
 	rig.FeedFor(30.0);
 	const std::vector<ControllerAction> prime = PrimeActions(rig);
 	ASSERT_EQ(prime.size(), 1u);
@@ -3352,6 +3386,297 @@ TEST(PlacementPrime, OnUyasShapeTheEeTakesThePrimeAtTheFirstWindow)
 	EXPECT_EQ(rig.in_effect.prime_owner, Thread::EE);
 	EXPECT_EQ(ProcessorMasks(rig.in_effect)[Idx(Thread::EE)], 0x80u);
 	EXPECT_EQ(ProcessorMasks(rig.in_effect)[Idx(Thread::GSBack)], 0x70u);
+}
+
+TEST(PlacementPrime, OnTheDuoWithTheSplitTheArbiterMovesThePrimeOffTheBackThread)
+{
+	// The Duo with all eight cores and the split: four frame threads on five fast cores, the prime given and the back
+	// thread its standing owner. Which thread should own it depends on the game, so the arbiter moves it as on the
+	// SD865: the EE's 900 ms a second on an A720 at 854 is 751 on the prime, 251 above the back thread's 500.
+	Rig rig = SplitRig();
+	rig.host = View(kDuo);
+	rig.demand = FrameDemand(900, 300, 500, 400);
+	const Plan standing = StandingLayout(rig.host, rig.limits);
+	ASSERT_EQ(standing.prime, 0x80u);
+	ASSERT_EQ(standing.prime_owner, Thread::GSBack);
+	rig.Begin(standing);
+	rig.FeedFor(30.0);
+	ASSERT_EQ(PrimeActions(rig).size(), 1u);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	const std::array<u64, kThreadCount> masks = ProcessorMasks(rig.in_effect);
+	EXPECT_EQ(masks[Idx(Thread::EE)], 0x80u);
+	for (const Thread t : {Thread::GSFront, Thread::GSBack, Thread::VU1})
+		EXPECT_EQ(masks[Idx(t)], 0x78u);
+}
+
+TEST(PlacementPrime, OnTheDuoTheEesLoadWindowLeavesThePrimeWithTheBackThread)
+{
+	// Spider-Man 3 on the Duo with the split: in the first window after the game's ELF starts the EE is loading (12 ms of
+	// work a frame against the back thread's 0.3) and leads by 70% of the frame; in gameplay it leads by 2%, and the back
+	// thread on the prime is the faster placement. One window over the margin moves nothing, and a lead under it leaves
+	// the standing owner where it is.
+	Rig rig = SplitRig();
+	rig.host = View(kDuo);
+	const double rest = 854.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+	rig.demand = PrimeDemand(rig.in_effect, rest, 400, 300, 380, 350);
+	rig.FeedFor(5.0);
+	ASSERT_TRUE(rig.ctl.OnDisturbance(Disturbance::SceneBreak) == std::nullopt); // the ELF starts
+	rig.Feed(); // the window the break arrived in
+	rig.demand = PrimeDemand(rig.in_effect, rest, 720, 100, 20, 50);
+	rig.Feed();
+	rig.demand = PrimeDemand(rig.in_effect, rest, 520, 300, 500, 450);
+	rig.FeedFor(60.0);
+	EXPECT_TRUE(PrimeActions(rig).empty()) << PrimeActions(rig).front().reason;
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+}
+
+TEST(PlacementPrime, ThePrimeGoesBackToTheStandingOwnerAfterThreeWindowsWithoutTheLead)
+{
+	// The SD865 with the split: the EE leads the back thread by 15% of the frame and takes the prime at the third window.
+	// Its lead then falls to 2%: three windows later the back thread has the prime again.
+	Rig rig = SplitRig();
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	const auto feed = [&](double ee, double gsback) {
+		rig.demand = PrimeDemand(rig.in_effect, rest, ee, 300, gsback, 300);
+		return rig.Feed().kind;
+	};
+	EXPECT_EQ(feed(650, 500), Kind::None);
+	EXPECT_EQ(feed(650, 500), Kind::None);
+	EXPECT_EQ(feed(650, 500), Kind::Prime);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+	EXPECT_EQ(ProcessorMasks(rig.in_effect)[Idx(Thread::GSBack)], 0x80u);
+}
+
+TEST(PlacementPrime, WithoutTheSplitTheStandingOwnerIsTheEeAndAVu1ThreadOverTheMarginTakesThePrime)
+{
+	// The SD865 with the IOP thread on and no split: the EE is the standing owner. VU1 leading it by 15% of the frame, with
+	// the EE waiting on VU1, takes the prime at the third window; at 5% the prime goes back to the EE three windows later.
+	Rig rig = IopRig();
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	ASSERT_EQ(rig.in_effect.prime, 0x80u);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	const auto feed = [&](double ee, double vu1) {
+		rig.demand = Waiting(PrimeDemand(rig.in_effect, rest, ee, 300, 0, vu1), 0.0, 0.2); // the EE waits on VU1
+		return rig.Feed().kind;
+	};
+	EXPECT_EQ(feed(500, 650), Kind::None);
+	EXPECT_EQ(feed(500, 650), Kind::None);
+	EXPECT_EQ(feed(500, 650), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::VU1);
+	EXPECT_EQ(feed(500, 550), Kind::None);
+	EXPECT_EQ(feed(500, 550), Kind::None);
+	EXPECT_EQ(feed(500, 550), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::EE);
+}
+
+TEST(PlacementPrime, AtFullSpeedALeadHoveringAtTheMarginMovesNothing)
+{
+	// Ratchet & Clank at full speed on the SD865 has the EE ahead of the back thread by 8 to 12% of the frame, at the
+	// margin, and the EE's waits read nothing at full speed (it sleeps in the limiter). Comparing work alone, the prime
+	// traded 14 to 22 times a minute there and the limiter's sleep was decided later. Once the game has been at full
+	// speed for headroom_windows windows nothing moves the prime off the standing owner.
+	Rig rig = SplitRig();
+	rig.paced = true;
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	for (uint32_t i = 0; i < rig.ctl.GetPolicy().headroom_windows; i++)
+	{
+		rig.demand = PrimeDemand(rig.in_effect, rest, 520, 300, 500, 300);
+		rig.Feed();
+	}
+	static constexpr double kLead[] = {12, 11, 10.5, 9, 8, 11.5, 12, 10, 9.5, 8.5, 11, 10.5, 12, 9, 10, 11};
+	for (size_t i = 0; i < 240; i++)
+	{
+		rig.demand = PrimeDemand(rig.in_effect, rest, 500 + 10 * kLead[i % std::size(kLead)], 300, 500, 300);
+		rig.Feed();
+	}
+	EXPECT_TRUE(PrimeActions(rig).empty()) << PrimeActions(rig).size() << " moves; " << PrimeActions(rig).front().reason;
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+}
+
+TEST(PlacementPrime, AtTheEdgeTheEeKeepsThePrimeOnceTheGameHoldsFullSpeed)
+{
+	// Ratchet & Clank on the SD865 with the big cores at 0.83 / 0.96 GHz: full speed only with the EE on the prime, 89%
+	// with the back thread there. Below full speed the EE, 23% ahead and waiting on nothing, takes the prime. Once the
+	// game has held full speed for headroom_windows windows the prime does not move: given back at full speed it cost the
+	// game its full speed and traded 14 times a minute.
+	Rig rig = SplitRig();
+	rig.paced = true;
+	rig.fps_of = [](const Plan& p) { return p.prime_owner == Thread::EE ? 59.94 : 53.6; };
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	for (int i = 0; i < 240; i++)
+	{
+		rig.demand = PrimeDemand(rig.in_effect, rest, 730, 300, 500, 300);
+		rig.Feed();
+	}
+	ASSERT_EQ(PrimeActions(rig).size(), 1u) << PrimeActions(rig).back().reason;
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::EE);
+}
+
+TEST(PlacementPrime, OnTheDuoTheBackThreadGetsThePrimeBackBeforeTheCountAndKeepsIt)
+{
+	// Spider-Man 3 on the Duo, limiter on: the EE, loading below full speed, leads by 70% of the frame and takes cpu7. In
+	// gameplay at full speed it leads by 2%: the close call goes to the back thread before the headroom count, and from
+	// the count on nothing moves, the EE ahead by 20% included.
+	Rig rig = SplitRig();
+	rig.host = View(kDuo);
+	rig.paced = true;
+	double fps = 40.0;
+	rig.fps_of = [&](const Plan&) { return fps; };
+	const double rest = 854.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	const auto feed = [&](double ee, double gsback) {
+		rig.demand = PrimeDemand(rig.in_effect, rest, ee, 300, gsback, 300);
+		return rig.Feed().kind;
+	};
+	EXPECT_EQ(feed(720, 20), Kind::None);
+	EXPECT_EQ(feed(720, 20), Kind::None);
+	EXPECT_EQ(feed(720, 20), Kind::Prime);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	fps = 59.94;
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::Prime);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+	for (uint32_t i = 3; i < rig.ctl.GetPolicy().headroom_windows; i++)
+		EXPECT_EQ(feed(520, 500), Kind::None);
+	for (int i = 0; i < 120; i++)
+		EXPECT_EQ(feed(700, 500), Kind::None) << "window " << i;
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+}
+
+TEST(PlacementPrime, AWindowBelowFullSpeedRestartsTheCount)
+{
+	// The EE takes the prime below full speed and keeps its lead while the game reaches full speed and holds it for the
+	// headroom count. Its lead then falls under the margin: nothing moves. One window under full speed restarts the count
+	// and the rules apply again: three windows later the back thread has the prime.
+	Rig rig = SplitRig();
+	rig.paced = true;
+	double fps = 50.0;
+	rig.fps_of = [&](const Plan&) { return fps; };
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	const auto feed = [&](double ee) {
+		rig.demand = PrimeDemand(rig.in_effect, rest, ee, 300, 500, 300);
+		return rig.Feed().kind;
+	};
+	for (int i = 0; i < 3; i++)
+		feed(700);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	fps = 59.94;
+	for (uint32_t i = 0; i < rig.ctl.GetPolicy().headroom_windows; i++)
+		EXPECT_EQ(feed(700), Kind::None);
+	for (int i = 0; i < 40; i++)
+		EXPECT_EQ(feed(520), Kind::None) << "full-speed window " << i;
+	fps = 50.0;
+	EXPECT_EQ(feed(520), Kind::None);
+	EXPECT_EQ(feed(520), Kind::None);
+	EXPECT_EQ(feed(520), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+}
+
+TEST(PlacementPrime, AStateLoadRestartsTheCount)
+{
+	// Spider-Man 3 on the Duo, limiter on, first boot: the boot gives the EE cpu7 and the game holds full speed before
+	// the state load. Gameplay after the load stays at full speed with the EE's lead under the margin. The load restarts
+	// the count, so the close call gives the back thread the prime before the count completes again.
+	Rig rig = SplitRig();
+	rig.host = View(kDuo);
+	rig.paced = true;
+	double fps = 40.0;
+	rig.fps_of = [&](const Plan&) { return fps; };
+	const double rest = 854.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	const auto feed = [&](double ee, double gsback) {
+		rig.demand = PrimeDemand(rig.in_effect, rest, ee, 300, gsback, 300);
+		return rig.Feed().kind;
+	};
+	for (int i = 0; i < 3; i++)
+		feed(720, 20);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	fps = 59.94;
+	for (uint32_t i = 0; i < rig.ctl.GetPolicy().headroom_windows + 4; i++)
+		EXPECT_EQ(feed(720, 20), Kind::None);
+	ASSERT_EQ(rig.in_effect.prime_owner, Thread::EE);
+	rig.ctl.OnDisturbance(Disturbance::SceneBreak);
+	feed(520, 500); // the window the load arrived in
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::None);
+	EXPECT_EQ(feed(520, 500), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+}
+
+TEST(PlacementPrime, AVu1ThreadOverTheMarginTakesThePrimeOnlyWhileTheEeWaitsOnIt)
+{
+	// Spider-Man 3's last stretch on the SD865: VU1 does more work than the back thread by over a tenth of the frame, but
+	// the EE waits on the GS (12 to 22% of the window) and never on VU1; the back thread on the prime ran 6 to 7% faster
+	// than VU1 there. VU1 is given the prime only while the EE waits on it the most, by the margin.
+	Rig rig = SplitRig();
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	for (int i = 0; i < 20; i++)
+	{
+		rig.demand = Waiting(PrimeDemand(rig.in_effect, rest, 500, 300, 500, 620), 0.22, 0.0);
+		rig.Feed();
+	}
+	EXPECT_TRUE(PrimeActions(rig).empty()) << PrimeActions(rig).front().reason;
+	for (int i = 0; i < 3; i++)
+	{
+		rig.demand = Waiting(PrimeDemand(rig.in_effect, rest, 500, 300, 500, 620), 0.05, 0.2);
+		rig.Feed();
+	}
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::VU1);
+}
+
+TEST(PlacementPrime, AnEeOverTheMarginThatWaitsOnTheGsDoesNotKeepThePrime)
+{
+	// Spider-Man 3 on the Duo: with the EE on cpu7 it waits on the GS a quarter of the window (25.4%), with the back
+	// thread there almost never (0.2%), and the back thread on cpu7 is 4.9% faster. The EE is given the prime only while
+	// all its waits are under the margin, however far its work reads ahead.
+	Rig rig = SplitRig();
+	rig.host = View(kDuo);
+	const double rest = 854.0 / 1024.0;
+	Plan ee = StandingLayout(rig.host, rig.limits);
+	ee.prime_owner = Thread::EE;
+	rig.Begin(ee);
+	const auto feed = [&] {
+		rig.demand = Waiting(PrimeDemand(rig.in_effect, rest, 620, 300, 500, 300), 0.254, 0.0);
+		return rig.Feed().kind;
+	};
+	EXPECT_EQ(feed(), Kind::None);
+	EXPECT_EQ(feed(), Kind::None);
+	EXPECT_EQ(feed(), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::GSBack);
+	EXPECT_EQ(ProcessorMasks(rig.in_effect)[Idx(Thread::GSBack)], 0x80u);
+}
+
+TEST(PlacementPrime, AWindowWithoutTheEesWaitsDoesNotCount)
+{
+	// The EE 20% ahead takes the prime in the third window whose waits were measured, not before.
+	Rig rig = SplitRig();
+	const double rest = 871.0 / 1024.0;
+	rig.Begin(StandingLayout(rig.host, rig.limits));
+	const auto feed = [&](bool measured) {
+		rig.demand = PrimeDemand(rig.in_effect, rest, 700, 300, 500, 300);
+		rig.demand.ee_waits_measured = measured;
+		return rig.Feed().kind;
+	};
+	for (int i = 0; i < 10; i++)
+		EXPECT_EQ(feed(false), Kind::None);
+	EXPECT_EQ(feed(true), Kind::None);
+	EXPECT_EQ(feed(false), Kind::None);
+	EXPECT_EQ(feed(true), Kind::None);
+	EXPECT_EQ(feed(true), Kind::Prime);
+	EXPECT_EQ(rig.in_effect.prime_owner, Thread::EE);
 }
 
 TEST(PlacementPrime, AChallengerTakesThePrimeOnlyAboveTheMarginForThreeWindowsInARow)
@@ -3363,18 +3688,18 @@ TEST(PlacementPrime, AChallengerTakesThePrimeOnlyAboveTheMarginForThreeWindowsIn
 	rig.FeedFor(5.0);
 	ASSERT_TRUE(PrimeActions(rig).empty()) << "the back thread is the busiest and was named";
 
-	// VU1 on an A77 at 0.85: 760 is 646 on the prime, 46 above the owner: under the margin, for good.
-	rig.demand = FrameDemand(500, 300, 600, 760);
+	// VU1 on an A77 at 0.85, the EE waiting on it: 760 is 646 on the prime, 46 above the owner: under the margin, for good.
+	rig.demand = Waiting(FrameDemand(500, 300, 600, 760), 0.0, 0.2);
 	rig.FeedFor(10.0);
 	EXPECT_TRUE(PrimeActions(rig).empty());
 
 	// 880 is 748 on the prime, 148 above: two windows of it and then one under the margin start the streak over.
-	rig.demand = FrameDemand(500, 300, 600, 880);
+	rig.demand = Waiting(FrameDemand(500, 300, 600, 880), 0.0, 0.2);
 	EXPECT_EQ(rig.Feed().kind, Kind::None);
 	EXPECT_EQ(rig.Feed().kind, Kind::None);
-	rig.demand = FrameDemand(500, 300, 600, 760);
+	rig.demand = Waiting(FrameDemand(500, 300, 600, 760), 0.0, 0.2);
 	EXPECT_EQ(rig.Feed().kind, Kind::None);
-	rig.demand = FrameDemand(500, 300, 600, 880);
+	rig.demand = Waiting(FrameDemand(500, 300, 600, 880), 0.0, 0.2);
 	EXPECT_EQ(rig.Feed().kind, Kind::None);
 	EXPECT_EQ(rig.Feed().kind, Kind::None);
 	const ControllerAction third = rig.Feed();
@@ -3382,12 +3707,12 @@ TEST(PlacementPrime, AChallengerTakesThePrimeOnlyAboveTheMarginForThreeWindowsIn
 	EXPECT_EQ(third.plan.prime_owner, Thread::VU1);
 }
 
-TEST(PlacementPrime, TheFirstWindowAfterABootNeedsTheMarginToo)
+TEST(PlacementPrime, AChallengerAsBusyAsTheStandingOwnerNeverTakesThePrime)
 {
-	// Spider-Man 3 on the SD865, a third boot: the first window gave the prime to the VU1 thread on 11.34 against the GS
-	// back thread's 11.27 ms of work a frame, the game ran at 94% for 2 s, and that set off an IOP thread trial with
-	// 370 to 529 ms frames. VU1 812 ms a second on an A77 is 690 on the prime, against the back thread's 685: the
-	// standing owner keeps it.
+	// Spider-Man 3 on the SD865, a third boot: a first window that gave the prime to the VU1 thread on 11.34 against the GS
+	// back thread's 11.27 ms of work a frame ran the game at 94% for 2 s and set off an IOP thread trial with 370 to
+	// 529 ms frames. VU1 812 ms a second on an A77 is 690 on the prime, against the back thread's 685: the standing owner
+	// keeps it.
 	Rig rig = SplitRig();
 	rig.demand = FrameDemand(685, 405, 685, 812);
 	rig.Begin(StandingLayout(rig.host, rig.limits));
@@ -3495,8 +3820,9 @@ TEST(PlacementPrime, ThePrimeDoesNotMoveBetweenTheTwoLooksOfASwitch)
 	const ControllerAction undone = rig.FeedUntilAction();
 	ASSERT_EQ(undone.kind, Kind::Undo) << undone.reason;
 
-	// VU1 880 ms a second on an A77 is 748 on the prime, 148 above the back thread's 600: over the margin every window.
-	rig.demand = FrameDemand(500, 300, 600, 880);
+	// VU1 880 ms a second on an A77 is 748 on the prime, 148 above the back thread's 600, the EE waiting on VU1: over the
+	// margin every window.
+	rig.demand = Waiting(FrameDemand(500, 300, 600, 880), 0.0, 0.2);
 	const ControllerAction second = rig.FeedUntilAction(60.0);
 	EXPECT_EQ(second.kind, Kind::StartTrial) << second.reason;
 	EXPECT_TRUE(PrimeActions(rig).empty()) << PrimeActions(rig).front().reason;
