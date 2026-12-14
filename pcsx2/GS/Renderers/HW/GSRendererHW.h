@@ -263,6 +263,7 @@ private:
 		GSTexture* ds_tex = nullptr;
 		u32 frame = 0; ///< FRAME's base block, buffer width and format as the draw used them (its low word)
 		u64 zbuf = 0; ///< ZBUF's base block and format (its low word), with FRAME's buffer width above
+		GSVector2i size = {}; ///< the frame's size in the target height cache, as the run's first draw left it
 		bool open = false;
 		bool no_rt = false;
 		bool no_ds = false;
@@ -281,7 +282,9 @@ private:
 			u32 end_block;
 			u64 last_draw;
 			int alpha_min, alpha_max;
-			bool dirty, fmt32, valid_rgb, valid_alpha_low, valid_alpha_high, rt_alpha_scale, alpha_range, used;
+			int readbacks;
+			u8 scratch_streak;
+			bool dirty, fmt32, valid_rgb, valid_alpha_low, valid_alpha_high, rt_alpha_scale, alpha_range, used, from_scratch;
 			/// The first field that differs, or nullptr.
 			const char* Difference(const Tgt& o) const;
 		};
@@ -293,14 +296,27 @@ private:
 		u64 frame, zbuf, test, tex0;
 		const void* front_rt;
 		const void* front_ds;
+		GSVector4i height; ///< the frame's entry in the target height cache (GSTextureCache::PeekTargetHeight)
+		bool no_ds;
+		bool depth_rewrite; ///< the search would rewrite the depth test against the run's depth target
+		bool sprite_merge; ///< the upkeep would merge the draw's sprites
 	};
 	/// Whether this draw continues the open row run. Read before the target search.
 	bool RowContinues(bool run_open, const GSTextureCache::Source* src, bool no_rt, bool no_ds, bool possible_shuffle,
 		bool possible_mem_clear);
 	void TakeRowWitness(RowWitness& w) const;
+	/// Check mode: whether the run names a target the texture cache no longer holds.
+	bool RowRunNamesFreedTarget() const;
+	/// Whether every depth value of this draw passes its GEQUAL or GREATER test against `ds`, from the top byte of
+	/// depth `ds` has held (its alpha maximum) against the draw's least Z. The target search then sets the test to
+	/// ALWAYS, and drops the depth target if the draw writes no depth.
+	bool DepthTestAlwaysPasses(const GSTextureCache::Target* ds, u32 zm) const;
+	/// Whether the target upkeep merges this draw's sprites into one: flat-coloured sprites that cover the whole
+	/// framebuffer without gaps.
+	bool MergesFullCoverSprites();
 	/// Check mode: counts and reports the first difference the full path made where a row would have skipped it.
 	void RowMismatch(const char* what, const char* detail = nullptr);
-	void OpenRowRun(GSTextureCache::Target* rt, GSTextureCache::Target* ds, bool no_rt, bool no_ds);
+	void OpenRowRun(GSTextureCache::Target* rt, GSTextureCache::Target* ds, bool no_rt, bool no_ds, const GSVector2i& size);
 
 	/// What the state derivation leaves for the rest of DrawPrims.
 	struct DerivedDraw
@@ -747,6 +763,7 @@ private:
 	{
 		m_deferred_scratch_copies.clear();
 		m_scratch_mip_cache.clear();
+		GSTextureCache::BumpGeneration();
 	}
 public:
 	void AgeScratchMipCache();
@@ -766,6 +783,17 @@ public:
 	virtual ~GSRendererHW() override;
 
 	__fi static GSRendererHW* GetInstance() { return static_cast<GSRendererHW*>(g_gs_renderer.get()); }
+
+	/// A target is being freed: the row run stops naming it. Uploads, readbacks, moves and memo-skipped draws between
+	/// two draws, and the next draw's clear handling and source lookup before its row test, can each free a run's
+	/// target.
+	__fi void ForgetRowTarget(const GSTextureCache::Target* t)
+	{
+		if (m_row_run.rt == t)
+			m_row_run.rt = nullptr;
+		if (m_row_run.ds == t)
+			m_row_run.ds = nullptr;
+	}
 
 	/// The software sprite road's scratch; tests reach its palette_block_copy switch through this.
 	GSSwPrimRenderState& GetSwPrimState() { return m_sw_prim; }
@@ -793,6 +821,9 @@ public:
 		Refused, ///< The draw is untouched and needs the expanded-line fallback.
 	};
 	LineRunResult LinesToPixelRuns(bool aa1);
+	/// The same draw as one quad a line for the line rule in the pixel program (GSLineRuns.h,
+	/// ConvertQuads), where the device has it (FeatureSupport::line_rule). Native resolution only.
+	LineRunResult LinesToRuleQuads(bool aa1);
 	/// Whether this AA1 line draw takes the vertex-shader expansion rather than the pixel runs,
 	/// which it does above native wherever the device can expand lines.
 	bool AA1LineExpandsAboveNative(float target_scale);

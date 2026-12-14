@@ -35,6 +35,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_vk_cached_dynamic_state_tests.cpp
 	gs_vk_builder_limits_tests.cpp
 	gs_vk_calibrated_timestamps_tests.cpp
+	gs_vk_readback_kick_tests.cpp
 	gs_gpu_profile_tests.cpp
 	gs_draw_staging_tests.cpp
 	gs_draw_env_snapshot_tests.cpp
@@ -44,6 +45,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_sw_colour_walk_tables_tests.cpp
 	gs_line_walk_tests.cpp
 	gs_line_runs_tests.cpp
+	gs_line_rule_tests.cpp
 	gs_point_place_tests.cpp
 	gs_sw_setup_reciprocal_tests.cpp
 	gs_readback_transfer_size_tests.cpp
@@ -118,6 +120,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_depth_format_move_tests.cpp
 	gs_frame_depth_same_address_tests.cpp
 	gs_shared_address_target_tests.cpp
+	gs_preload_target_source_tests.cpp
 	gs_target_update_tests.cpp
 	gs_target_rebase_tests.cpp
 	gs_target_rebase_integration_tests.cpp
@@ -132,6 +135,9 @@ add_pcsx2_test(gs_vertex_tests
 	gs_sw_palette_block_copy_tests.cpp
 	gs_target_dirty_tests.cpp
 	gs_lean_target_tests.cpp
+	gs_texture_memo_tests.cpp
+	gs_texture_memo_tripwire_tests.cpp
+	gs_texture_memo_sequence_tests.cpp
 	gs_cache_file_tests.cpp
 	gs_compile_queue_tests.cpp
 	gs_vk_cache_stamp_tests.cpp
@@ -151,6 +157,11 @@ target_link_libraries(gs_vertex_tests PUBLIC
 	PCSX2_FLAGS
 	PCSX2
 	common
+)
+
+# The tripwire test reads the GS sources.
+set_source_files_properties(gs_texture_memo_tripwire_tests.cpp PROPERTIES
+	COMPILE_DEFINITIONS GS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../../pcsx2/GS"
 )
 
 # The palette block copy against the generated scanline, which is what games run. The same source

@@ -493,6 +493,9 @@ public:
 		SourceRegion m_region = {};
 		u8 m_valid_hashes = 0;
 		u8 m_complete_layers = 0;
+		/// Moves each time a write drops some of the source's valid blocks and its complete layers
+		/// (SourceMap::ClearBlocks).
+		u32 m_blocks_dropped = 0;
 		bool m_target = false;
 		bool m_target_direct = false;
 		bool m_repeating = false;
@@ -557,14 +560,45 @@ public:
 		void Clear(); // Clears m_maps, thus deletes Palette objects
 	};
 
+	/// The targets of one type, most recently used first. Every change to which targets are in the list or to their
+	/// order moves the target generation: a remembered InvalidateVideoMemType stands for the first target at an
+	/// address.
+	class TargetList
+	{
+	public:
+		FastListIterator<Target*> begin() const { return m_list.begin(); }
+		FastListIterator<Target*> end() const { return m_list.end(); }
+		FastListReverseIterator<Target*> rbegin() const { return m_list.rbegin(); }
+		FastListReverseIterator<Target*> rend() const { return m_list.rend(); }
+		u16 size() const { return m_list.size(); }
+		bool empty() const { return m_list.empty(); }
+
+		void push_front(Target* t);
+		FastListIterator<Target*> erase(FastListIterator<Target*> i);
+		void clear();
+		/// The generation moves only when another target was ahead of this one.
+		void MoveFront(u16 index);
+
+	private:
+		FastList<Target*> m_list;
+	};
+
 	class SourceMap
 	{
 	public:
 		std::unordered_set<Source*> m_surfaces;
-		std::array<FastList<Source*>, GS_MAX_PAGES> m_map;
-		/// One bit per page: set while m_map[page] holds a source. Kept by Add, RemoveAt and RemoveAll, the
-		/// only writers of m_map.
+		/// One bit per page: set while page's list holds a source. Kept by Add, RemoveAt and RemoveAll, the only
+		/// writers of the lists.
 		std::array<u64, GS_MAX_PAGES / 64> m_page_used = {};
+		/// Moves when a source joins or leaves page's list (Add, RemoveAt). RemoveAll moves the cache's generation
+		/// instead.
+		std::array<u32, GS_MAX_PAGES> m_page_version = {};
+
+		/// The sources on `page`, most recently found first.
+		const FastList<Source*>& List(u32 page) const { return m_map[page]; }
+		/// A lookup found the source at `index` of page's list: it goes to the front. No version moves (a remembered
+		/// lookup walks the sources ahead of its own).
+		void MoveFront(u32 page, u16 index) { m_map[page].MoveFront(index); }
 
 		/// True if any page `pos % GS_MAX_PAGES`, first <= pos < first + count, holds a source.
 		bool AnyPageUsed(u32 first, u32 count) const;
@@ -573,6 +607,12 @@ public:
 		void SwapTexture(GSTexture* old_tex, GSTexture* new_tex);
 		void RemoveAll();
 		void RemoveAt(Source* s);
+		/// A write over `page` of `s`, which stays: its valid blocks there and every complete layer are dropped, and
+		/// its m_blocks_dropped moves.
+		static void ClearBlocks(Source* s, u32 page);
+
+	private:
+		std::array<FastList<Source*>, GS_MAX_PAGES> m_map;
 	};
 
 	struct TargetHeightElem
@@ -668,7 +708,7 @@ protected:
 	static inline bool s_block_hash_cache_enabled = true;
 	static inline bool s_block_hash_verify = false;
 
-	FastList<Target*> m_dst[2];
+	TargetList m_dst[2];
 	FastList<TargetHeightElem> m_target_heights;
 	u64 m_target_memory_usage = 0;
 
@@ -788,6 +828,49 @@ protected:
 	ReadStashStats m_read_stash_stats;
 	void StashRead(Target* t);
 	bool ServeReadFromStash(Target* t, const GSVector4i& r, u32 write_mask);
+
+	static inline u64 s_generation = 1;
+	static inline u64 s_target_generation = 1;
+
+	/// One remembered colour lookup (LookupSourceForDraw). `gen` 0 is empty.
+	struct SourceMemo
+	{
+		u64 gen = 0;
+		u64 tex0, texa, clamp;
+		GSVector4i r;
+		GSVector2i lod;
+		u16 flags; ///< MEMO_LOD, MEMO_ANY_RECT (GSTextureCache.cpp)
+		u16 page;
+		u32 clut_serial;
+		Source* src;
+		const void* palette_obj;
+		GSTexture* palette;
+		u32 page_version;
+		u32 blocks_dropped; ///< the source's m_blocks_dropped
+	};
+	std::array<SourceMemo, 512> m_source_memo = {}; ///< 256 sets of two ways
+	std::array<u8, 256> m_source_memo_used = {}; ///< the way of each set used last
+	/// Whether the lookup of `e` may be taken as remembered; moves the source to the front of its list if so.
+	bool SourceMemoHolds(SourceMemo& e, const GIFRegTEX0& TEX0, const GSVector4i& r, u32 pal, u32 serial);
+
+	void InvalidateVideoMemFull(const GSOffset& off, const GSVector4i& r, bool target);
+	/// Both generations, the page lists' versions and the number of sources, as one value (check mode).
+	u64 SourceListsState() const;
+	/// The read stash's validity and every target in list order with its block range, format, valid channels and
+	/// number of dirty rectangles, as one value (check mode).
+	u64 TargetListsState() const;
+
+	/// An InvalidateVideoMemType call that changed nothing: the target it found (or none) and the fields it read.
+	struct TypeMemo
+	{
+		u64 gen = 0;
+		u32 type, bp, psm, fbmsk;
+		const Target* t;
+		u32 t_psm;
+		u8 t_valid;
+	};
+	std::array<TypeMemo, 4> m_type_memo = {};
+	void InvalidateVideoMemTypeFull(int type, u32 bp, u32 write_psm, u32 write_fbmsk, bool dirty_only, TypeMemo* record);
 
 	/// Held pages (MaterialiseHeldPages), and the union of their pages.
 	std::vector<HeldWords> m_held;
@@ -1039,6 +1122,49 @@ public:
 	Source* LookupSource(const bool is_color, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const GSVector2i* lod, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color = true, bool req_alpha = true);
 	Source* LookupDepthSource(const bool is_depth, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color = true, bool req_alpha = true, bool palette = false);
 
+	/// The cache's generations. An answer remembered at one value holds while the value stands.
+	///  - The source generation moves when the cache changes something that a source lookup which finds its source
+	///    in a page list reads, other than the list itself: a source given another texture or format, every source
+	///    dropped, held pages, local moves, scratch copies made or materialised, the GPU palette's target drawn and
+	///    the burst memo's waiting invalidations. A source leaving a page list moves that page's version instead
+	///    (SourceMap::m_page_version), and a source's valid blocks dropped its own m_blocks_dropped. A source joining
+	///    a page list moves nothing: it goes in at the front, ahead of a remembered source, and a remembered lookup
+	///    walks the sources ahead of its own and is not taken if FindSourceInMap could take one of them first.
+	///  - The target generation moves when a target joins or leaves its list or moves to the front of it, is given a
+	///    new block range or resized, and when the temporary Z goes: what an InvalidateVideoMemType that changes
+	///    nothing reads, but the found target's PSM and valid channels. A target updated from its dirt moves nothing:
+	///    the update changes none of those.
+	/// The writes behind them go through helpers that move the counter: TargetList, Surface::RangeChanged,
+	/// Target::ResizeTexture, InvalidateTemporaryZ; SourceMap::RemoveAt, RemoveAll and ClearBlocks;
+	/// SetSourceTexture and ReplaceSourceTexture; HoldPages, DropHold and MaterialiseHold; Move; and the renderer's
+	/// scratch copy list, GPU palette and burst memo. gs_texture_memo_tripwire_tests.cpp fails on a direct write
+	/// anywhere else.
+	static u64 Generation() { return s_generation; }
+	static void BumpGeneration() { s_generation++; }
+	static u64 TargetGeneration() { return s_target_generation; }
+	static void BumpTargetGeneration() { s_target_generation++; }
+
+	/// LookupSource for a colour texture of a draw, remembered. A draw that asks what an earlier draw asked gets the
+	/// same source back without the lookup when neither the source generation nor the version of the page list it
+	/// was found in has moved since, and the lookup would find that source first in that list and change nothing on
+	/// it but its age and its place in the list.
+	Source* LookupSourceForDraw(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r,
+		const GSVector2i* lod, bool possible_shuffle, bool linear, const GIFRegFRAME& frame, bool req_color, bool req_alpha);
+
+	/// What the remembered lookups and invalidations did. Check mode (the tests and gsrunner set it) runs the full
+	/// lookup or invalidation wherever the remembered answer would have been taken, and counts every effect it had
+	/// that the remembered answer would have left out.
+	struct MemoStats
+	{
+		u64 lookups, hits;
+		u64 miss_gen, miss_key, miss_rect, miss_source, miss_list, miss_palette, miss_page;
+		u64 ivm_calls, ivm_skips, ivmt_calls, ivmt_skips;
+		u64 checked, pointer_diffs, moved_gen, moved_source, moved_targets, moved_held;
+		u64 ivm_checked, ivm_moved, ivmt_checked, ivmt_moved;
+	};
+	static inline bool s_memo_check = false;
+	static inline MemoStats s_memo_stats{};
+
 	Target* FindTargetOverlap(Target* target, int type, int psm);
 	void CombineAlignedInsideTargets(Target* target, GSTextureCache::Source* src = nullptr);
 
@@ -1084,7 +1210,9 @@ public:
 	/// cache but three writes to that target, or null. See the definition for the conditions.
 	Target* FrontDrawTarget(const GIFRegTEX0& TEX0, float scale, int type, bool preserve_target, const GSVector4i& draw_rect) const;
 	/// The targets of one list (RenderTarget or DepthStencil), front first. For tests.
-	const FastList<Target*>& GetDst(int type) const { return m_dst[type]; }
+	const TargetList& GetDst(int type) const { return m_dst[type]; }
+	/// The sources, for tests.
+	const std::unordered_set<Source*>& GetSources() const { return m_src.m_surfaces; }
 	/// The walk behind LookupDrawTarget.
 		Target* LookupDrawTargetWalk(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, int type, bool used, u32 fbmask,
 		bool preload, bool preserve_rgb, bool preserve_alpha,
@@ -1102,18 +1230,35 @@ public:
 
 	GSVector2i GetTargetSize(u32 bp, u32 fbw, u32 psm, s32 min_width, s32 min_height, bool can_expand = true);
 	bool HasTargetInHeightCache(u32 bp, u32 fbw, u32 psm, u32 max_age = std::numeric_limits<u32>::max(), bool move_front = true);
+	/// The height cache's entry for a buffer as (width, height, age, 1), or zero if there is none. For the row check.
+	GSVector4i PeekTargetHeight(u32 bp, u32 fbw, u32 psm) const;
 	bool Has32BitTarget(u32 bp);
 
 	void InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 write_psm = PSMCT32, u32 write_bw = 1, u32 fb_mask = 0x00000000, bool ignore_exact = false);
 	void InvalidateVideoMemType(int type, u32 bp, u32 write_psm = PSMCT32, u32 write_fbmsk = 0, bool dirty_only = false);
+	/// Removes `t` as InvalidateVideoMemType removes the target it finds: with the sources made from it, and with
+	/// the dst-matched mark taken off the target of the other type at its block and of its bit depth. Does nothing
+	/// when `t` is not in its list.
+	void InvalidateTarget(Target* t);
 	void InvalidateVideoMemSubTarget(GSTextureCache::Target* rt);
 	void RemoveTarget(Target* t);
 	void InvalidateVideoMem(const GSOffset& off, const GSVector4i& r, bool target = true);
 	void InvalidateLocalMem(const GSOffset& off, const GSVector4i& r, bool full_flush = false,
 		bool force_synchronous = false);
 
-	/// Removes any sources which point to the specified target.
-	void InvalidateSourcesFromTarget(const Target* t);
+	/// Removes any sources which point to the specified target, except `keep`, the source a draw holds: when made from
+	/// `t` it stops pointing at `t` and keeps the texture it reads, taking `t`'s when it shares it, so that the draw can
+	/// still read it after `t` is deleted.
+	void InvalidateSourcesFromTarget(Target* t, Source* keep = nullptr);
+
+	/// Whether `src` reads `t`'s texture in place: the texture is the target's, and the source shares it.
+	static bool SourceSharesTargetTexture(const Source* src, const Target* t)
+	{
+		return src && src->m_texture && src->m_texture == t->m_texture;
+	}
+	/// When `src` shares `t`'s texture, it takes the texture for its own (no longer direct or shared), and the caller
+	/// must not recycle it with `t`. A source with a texture of its own keeps it. Returns whether the texture was taken.
+	static bool SourceTakesTargetTexture(Source* src, const Target* t);
 
 	/// True when s is the draw-scoped temporary source that InvalidateTemporarySource() will delete.
 	bool IsTemporarySource(const Source* s) const { return s && s == m_temporary_source; }
@@ -1121,6 +1266,9 @@ public:
 	/// Removes any sources which point to the same address as a new target.
 	void ReplaceSourceTexture(Source* s, GSTexture* new_texture, float new_scale, const GSVector2i& new_unscaled_size,
 		HashCacheEntry* hc_entry, bool new_texture_is_shared);
+
+	/// Gives a source another texture of its own, its size and the format it is read in.
+	static void SetSourceTexture(Source* s, GSTexture* texture, const GSVector2i& unscaled_size, u32 psm);
 
 	/// Converts single color value to depth using the specified shader expression.
 	static float ConvertColorToDepth(u32 c, u32 src_bpp, u32 dst_bpp);

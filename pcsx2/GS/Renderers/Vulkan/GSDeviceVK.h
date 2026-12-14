@@ -435,6 +435,8 @@ private:
 		u32 descriptor_pool_cursor_sets = 0;
 		VkFence fence = VK_NULL_HANDLE;
 		u64 fence_counter = 0;
+		// Draws the buffer was submitted with, for the readback kick's price (DrawsUnfinished).
+		u32 draws = 0;
 		s32 spin_id = -1;
 		u32 submit_timestamp = 0;
 		bool init_buffer_used = false;
@@ -1059,6 +1061,10 @@ public:
 	/// and line width. Every pipeline the device binds takes all of them dynamic. A pipeline that holds one static
 	/// overwrites it when bound, and the next draw that wants the value the device last set draws with the pipeline's.
 	static void AddCachedDynamicState(Vulkan::GraphicsPipelineBuilder& gpb);
+	/// What a pipeline drawn in a pass with a feedback loop declared states about it: the colour loop (`rt_loop`), a
+	/// depth loop sampled in the pass (`depth_loop`), and rasterization order where the draw asks for it. Every pipeline
+	/// bound in such a pass takes it, whether its draw reads the target or not.
+	void AddFeedbackLoopState(Vulkan::GraphicsPipelineBuilder& gpb, bool rt_loop, bool depth_loop, bool raster_order) const;
 	GSTextureVK* SetupPrimitiveTrackingDATE(GSHWDrawConfig& config);
 
 	void IASetVertexBuffer(const void* vertex, size_t stride, size_t count, size_t align_multiplier = 1);
@@ -1149,7 +1155,7 @@ public:
 	static_assert(sizeof(RowCache) <= sizeof(GSRowDeviceCache));
 	/// Whether DrawRow's plain path holds for this draw, and the targets it then draws into.
 	bool RowIsPlain(const GSHWDrawConfig& config, GSTextureVK*& draw_rt, GSTextureVK*& draw_ds, bool& keep_rt, bool& keep_ds);
-	/// Whether DoRenderHW's in-pass kick is due for a draw now (it depends on measured times).
+	/// Whether DoRenderHW's in-pass kick is due for a draw now (it depends on the GPU's progress).
 	bool RowKickDue();
 	void UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelector& pipe);
 	void UploadHWDrawVerticesAndIndices(GSHWDrawConfig& config);
@@ -1165,6 +1171,8 @@ public:
 	/// draw: the Mesa runtime resets the dynamic value on every bind, so it cannot be set once
 	/// per pass. See GSDynamicFeedbackLoopPolicy.h.
 	void DeclareDrawFeedbackLoop(const GSHWDrawConfig& config, const PipelineSelector& pipe);
+	/// Writes `aspects` as the bound pipeline's feedback loop (the per-draw spelling only), after its bind.
+	void DeclareFeedbackLoop(VkImageAspectFlags aspects);
 
 	//////////////////////////////////////////////////////////////////////////
 	// Vulkan State
@@ -1440,24 +1448,38 @@ private:
 	u32 m_readback_frame = ~0u;
 	// The kick's spacing, in unsubmitted render passes (see DoRenderHW).
 	static constexpr u32 READBACK_KICK_PASSES = 8;
-	// Draws recorded since the last submit, and how many the kick lets pile up inside one render
-	// pass before it ends the pass to submit them (see DoRenderHW).
+	// Draws recorded since the last submit, and the count at which the in-pass kick next ends the pass to submit them
+	// (see DoRenderHW): the spacing, set at each submit, or later once the fence gate has refused a kick.
 	u32 m_draws_since_submit = 0;
-	static constexpr u32 READBACK_KICK_DRAWS = 64;
-	u32 m_next_in_pass_kick_offer = 0;
-	// The in-pass kick's budget (see DoRenderHW): what the GS thread spent blocked on readbacks, per
-	// frame and averaged over recent frames, what it spent on kicks this frame, and what one kick costs.
-	u64 m_readback_block_ns_frame = 0;
-	u64 m_readback_block_ns_avg = 0;
-	u64 m_kick_ns_frame = 0;
-	u64 m_kick_cost_ns = 0;
-	u32 m_kick_budget_frame = ~0u;
-	void RollKickBudgetFrame();
-	void NoteKick(u64 ticks);
+	u32 m_next_in_pass_kick_offer = READBACK_KICK_DRAWS;
+	// The in-pass kick's spacing (ReadbackKickSpacing), set at each present that follows draws, and what it is priced
+	// from: this frame's draws and their moving average over frames that drew, the moving average of one kick's time on
+	// the GS thread, and moving sums over readbacks of the wait owed to unfinished draws and of those draws, in 1/256
+	// draws (NoteReadbackWait).
+	u32 m_readback_kick_draws = READBACK_KICK_DRAWS;
+	u32 m_frame_draws = 0;
+	u32 m_frame_draws_avg = 0;
+	u64 m_kick_ns = 0;
+	u64 m_readback_wait_ns = 0;
+	u64 m_readback_wait_draws = 0;
 
 public:
-	/// A readback's blocking wait (submit and fence), in GetCPUTicks units.
-	void NoteReadbackBlock(u64 ticks);
+	/// Draws in submitted command buffers the GPU has not finished, up to the one fence_counter names.
+	u32 DrawsUnfinished(u64 fence_counter);
+	/// A readback's blocking time on the GS thread (submit and fence wait, GetCPUTicks units), with the draws that were
+	/// unfinished when it began: recorded and unsubmitted, or submitted and still on the GPU.
+	void NoteReadbackWait(u32 unfinished_draws, u64 ticks);
+
+	static constexpr u32 READBACK_KICK_DRAWS = 64;
+	/// No in-pass kick: the spacing that a frame's draws never reach.
+	static constexpr u32 READBACK_KICK_NONE = ~0u;
+	/// The readback kick's in-pass spacing (see DoRenderHW) for a frame of frame_draws draws, from one kick's time on the
+	/// GS thread (kick_ns, 0 before the first kick) and the readback wait owed to unfinished draws (wait_ns) per draw
+	/// (wait_draws_256, in 1/256 draws). Kicking every N draws costs the frame (D / N) * k and leaves the read about N * w
+	/// to wait for, a sum that is least at N = sqrt(D * k / w). Before a kick has been timed, an eighth of the frame. No
+	/// in-pass kick (READBACK_KICK_NONE) where no readback wait is owed to draws or the best spacing is the whole frame;
+	/// otherwise no closer than READBACK_KICK_DRAWS.
+	static u32 ReadbackKickSpacing(u32 frame_draws, u64 kick_ns, u64 wait_ns, u64 wait_draws_256);
 
 private:
 

@@ -360,3 +360,199 @@ TEST_F(GSStateTableDraw, DrawsThatDifferOnlyInTheDepthWriteMaskDoNotShareAnEntry
 		EXPECT_EQ(reg_states, 2u) << "first_masked " << first_masked;
 	}
 }
+
+// An upload over the whole of the run's colour target frees it between two draws into the same frame. The run must
+// stop naming it: with native scaling on, the next draw's row test read the freed target's downscaled flag before it
+// checked that the target was still at the front of its list.
+TEST_F(GSStateTableDraw, AnUploadThatFreesTheRunsTargetLeavesTheRunWithoutIt)
+{
+	GSConfig.UpscaleMultiplier = 2.0f;
+	GSConfig.UserHacks_NativeScaling = GSNativeScaling::Normal;
+	BringUp();
+	GSDrawRows::s_mode = GSDrawRows::Mode::Check;
+	GSDrawRows::s_stats = true;
+	GSDrawRows::stats = {};
+
+	// Textured, so not a memory clear; every texel coordinate the same, so not a draw native scaling scales.
+	const auto draw = [this]() {
+		Packet p;
+		Environment(p, kFBP, PSMCT32);
+		Texture(p, kTBP, PSMCT32);
+		p.Vertex(10 * 16, 16 * 16, 0, 0, 0);
+		p.Vertex(26 * 16, 48 * 16, 0, 0, 0);
+		GIFRegPRIM prim = {};
+		prim.PRIM = GS_SPRITE;
+		prim.TME = 1;
+		prim.FST = 1;
+		p.Send(*m_gs, prim);
+	};
+	draw();
+	draw();
+	EXPECT_GT(GSDrawRows::stats.rows, 0u);
+	const auto& targets = g_texture_cache->GetDst(GSTextureCache::RenderTarget);
+	ASSERT_FALSE(targets.empty());
+	const GSTextureCache::Target* const run_target = *targets.begin();
+	ASSERT_EQ(run_target->m_TEX0.TBP0, kFBP << 5);
+	const GSVector4i valid = run_target->m_valid;
+	ASSERT_EQ(valid.x, 0);
+	ASSERT_EQ(valid.y, 0);
+
+	// Host to local, CT32, over the target's valid area.
+	Packet p;
+	GIFReg r = {};
+	r.U64 = 0;
+	r.BITBLTBUF.DBP = kFBP << 5;
+	r.BITBLTBUF.DBW = 10;
+	r.BITBLTBUF.DPSM = PSMCT32;
+	p.Reg(GIF_A_D_REG_BITBLTBUF, r);
+	r.U64 = 0;
+	p.Reg(GIF_A_D_REG_TRXPOS, r);
+	r.U64 = 0;
+	r.TRXREG.RRW = valid.z;
+	r.TRXREG.RRH = valid.w;
+	p.Reg(GIF_A_D_REG_TRXREG, r);
+	r.U64 = 0;
+	r.TRXDIR.XDIR = 0;
+	p.Reg(GIF_A_D_REG_TRXDIR, r);
+	p.Send(*m_gs, GIFRegPRIM{});
+
+	const u32 qwords = static_cast<u32>(valid.z * valid.w * 4 / 16);
+	ASSERT_LT(qwords, 1u << 15); // NLOOP's width
+	std::vector<GIFPackedReg> image(qwords + 1);
+	GIFTag tag = {};
+	tag.NLOOP = qwords;
+	tag.EOP = 1;
+	tag.FLG = GIF_FLG_IMAGE;
+	std::memcpy(&image[0], &tag, sizeof(tag));
+	m_gs->Transfer<0>(reinterpret_cast<const u8*>(image.data()), static_cast<u32>(image.size()));
+
+	for (const GSTextureCache::Target* t : targets)
+		ASSERT_NE(t, run_target) << "the upload was to free the run's target";
+
+	draw();
+	EXPECT_EQ(GSDrawRows::stats.row_freed_target, 0u);
+	EXPECT_EQ(GSDrawRows::stats.row_mismatches, 0u);
+}
+
+// A readback from the run's colour target counts against it, and the next draw's target lookup resets the count. A row
+// skips the lookup, so the draw after a readback takes the full path: otherwise a second readback reads the whole drawn
+// area instead of what it asks for.
+TEST_F(GSStateTableDraw, ADrawAfterAReadbackIsNotARow)
+{
+	GSConfig.UpscaleMultiplier = 1.0f;
+	GSConfig.HWDownloadMode = GSHardwareDownloadMode::Enabled;
+	BringUp();
+	GSDrawRows::s_mode = GSDrawRows::Mode::On;
+	GSDrawRows::s_stats = true;
+	GSDrawRows::stats = {};
+
+	Draw(10, 0x80, false, false, true);
+	Draw(10, 0x80, false, false, true);
+	const u64 rows = GSDrawRows::stats.rows;
+	EXPECT_GT(rows, 0u);
+	const GSTextureCache::Target* const rt = *g_texture_cache->GetDst(GSTextureCache::RenderTarget).begin();
+	ASSERT_EQ(rt->m_TEX0.TBP0, kFBP << 5);
+
+	GIFRegBITBLTBUF blit = {};
+	blit.SBP = kFBP << 5;
+	blit.SBW = 10;
+	blit.SPSM = PSMCT32;
+	m_gs->InvalidateLocalMem(blit, GSVector4i(10, 16, 18, 24));
+	ASSERT_EQ(rt->readbacks_since_draw, 1);
+
+	Draw(10, 0x80, false, false, true);
+	EXPECT_EQ(GSDrawRows::stats.rows, rows);
+	EXPECT_EQ(rt->readbacks_since_draw, 0);
+}
+
+// A depth target made from a colour target by a draw that writes no depth is not in use, and is never sampled from. The
+// first draw that writes depth into it marks it in use in the target lookup a row skips, so that draw takes the full
+// path (found by the row check on a Transformers report dump).
+TEST_F(GSStateTableDraw, TheFirstDepthWriteIntoADepthTargetNotInUseIsNotARow)
+{
+	GSConfig.UpscaleMultiplier = 1.0f;
+	BringUp();
+	GSDrawRows::s_mode = GSDrawRows::Mode::On;
+	GSDrawRows::s_stats = true;
+	GSDrawRows::stats = {};
+
+	// A colour target where DrawZ's depth buffer will be (ZBP 0x100).
+	{
+		Packet p;
+		Environment(p, 0x100, PSMCT32);
+		Texture(p, 0x3000, PSMCT32);
+		p.Vertex(0, 0, 0, 0, 0);
+		p.Vertex(256 * 16, 256 * 16, 0, 256, 512);
+		GIFRegPRIM prim = {};
+		prim.PRIM = GS_SPRITE;
+		prim.TME = 1;
+		prim.FST = 1;
+		p.Send(*m_gs, prim);
+	}
+	DrawZ(true);
+	const u64 rows_first = GSDrawRows::stats.rows;
+	DrawZ(true);
+	EXPECT_GT(GSDrawRows::stats.rows, rows_first) << "the second draw that writes no depth continues the run";
+	const auto& dss = g_texture_cache->GetDst(GSTextureCache::DepthStencil);
+	ASSERT_FALSE(dss.empty());
+	const GSTextureCache::Target* const ds = *dss.begin();
+	ASSERT_FALSE(ds->m_used);
+	const u64 rows = GSDrawRows::stats.rows;
+
+	DrawZ(false);
+	EXPECT_EQ(GSDrawRows::stats.rows, rows);
+	EXPECT_TRUE(ds->m_used);
+}
+
+// The target height cache keeps the size of each frame its draws have reached, and the target search grows it. A
+// target made by a move holds more than the cache has seen at its address; draws into it in strips, each scissored to
+// its own strip, then grow the cache one strip at a time. A row skips the search, so a strip that reaches past what the
+// cache holds takes the full path (found by the row check on Shadow of the Colossus).
+TEST_F(GSStateTableDraw, AStripPastTheHeightCachesSizeIsNotARow)
+{
+	GSConfig.UpscaleMultiplier = 1.0f;
+	BringUp();
+	GSDrawRows::s_mode = GSDrawRows::Mode::On;
+	GSDrawRows::s_stats = true;
+	GSDrawRows::stats = {};
+
+	constexpr u32 kSourceFBP = 0x80;
+	const auto sprite = [this](u32 fbp, int x0, int x1, int y0, int y1) {
+		Packet p;
+		Environment(p, fbp, PSMCT32);
+		Texture(p, kTBP, PSMCT32);
+		GIFReg r = {};
+		r.U64 = 0;
+		r.SCISSOR.SCAX0 = x0;
+		r.SCISSOR.SCAX1 = x1 - 1;
+		r.SCISSOR.SCAY0 = 0;
+		r.SCISSOR.SCAY1 = 447;
+		p.Reg(GIF_A_D_REG_SCISSOR_1, r);
+		p.Vertex(x0 * 16, y0 * 16, 0, 0, 0);
+		p.Vertex(x1 * 16, y1 * 16, 0, 256, 512);
+		GIFRegPRIM prim = {};
+		prim.PRIM = GS_SPRITE;
+		prim.TME = 1;
+		prim.FST = 1;
+		p.Send(*m_gs, prim);
+	};
+
+	// A 256x64 target elsewhere, moved to the frame at the same position. A move that keeps its position makes its
+	// target from the source's size and leaves the height cache alone.
+	sprite(kSourceFBP, 0, 256, 0, 64);
+	ASSERT_TRUE(g_texture_cache->Move(kSourceFBP << 5, 10, PSMCT32, 0, 1, kFBP << 5, 10, PSMCT32, 0, 1, 256, 63));
+	EXPECT_EQ(g_texture_cache->PeekTargetHeight(kFBP << 5, 10, PSMCT32).w, 0);
+
+	sprite(kFBP, 0, 64, 8, 40);
+	EXPECT_EQ(g_texture_cache->PeekTargetHeight(kFBP << 5, 10, PSMCT32).x, 64);
+	const u64 rows = GSDrawRows::stats.rows;
+
+	// Inside the target, past the cache's width.
+	sprite(kFBP, 64, 128, 8, 40);
+	EXPECT_EQ(GSDrawRows::stats.rows, rows);
+	EXPECT_EQ(g_texture_cache->PeekTargetHeight(kFBP << 5, 10, PSMCT32).x, 128);
+
+	// Inside both: a row.
+	sprite(kFBP, 64, 128, 8, 40);
+	EXPECT_GT(GSDrawRows::stats.rows, rows);
+}
