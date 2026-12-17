@@ -48,6 +48,52 @@ extern "C" void ARMSX2_PostRetroAchievementsNotification(const char* title, cons
     });
 }
 
+extern "C" void ARMSX2_PostRetroAchievementsIndicatorsChanged(void)
+{
+    // A leaderboard timer changes every frame; ten redraws a second keep it readable.
+    static std::atomic<bool> s_pending{false};
+    if (s_pending.exchange(true))
+        return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        s_pending = false;
+        [[NSNotificationCenter defaultCenter] postNotificationName:ARMSX2RetroAchievementsIndicatorsChanged object:nil];
+    });
+}
+
+extern "C" void ARMSX2_FlushRetroAchievementsInBackground(void)
+{
+    if (!Achievements::IsActive())
+        return;
+
+    __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+    void (^end)(void) = ^{
+        if (task == UIBackgroundTaskInvalid)
+            return;
+        [UIApplication.sharedApplication endBackgroundTask:task];
+        task = UIBackgroundTaskInvalid;
+    };
+    task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"RetroAchievements" expirationHandler:end];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!Achievements::FlushPendingRequests(20.0f))
+            NSLog(@"[ARMSX2Bridge] RetroAchievements requests still pending when the app went to sleep");
+        dispatch_async(dispatch_get_main_queue(), end);
+    });
+}
+
+static NSArray<NSDictionary<ARMSX2RAStateKey, id> *> *ARMSX2IndicatorArray(const std::vector<Achievements::OverlayIndicator>& list)
+{
+    NSMutableArray<NSDictionary<ARMSX2RAStateKey, id> *> *result = [NSMutableArray arrayWithCapacity:list.size()];
+    for (const Achievements::OverlayIndicator& i : list) {
+        [result addObject:@{
+            ARMSX2RAStateKeyId: @(i.id),
+            ARMSX2RAStateKeyTitle: ARMSX2NSStringFromStdString(i.title),
+            ARMSX2RAStateKeyText: ARMSX2NSStringFromStdString(i.text),
+            ARMSX2RAStateKeyBadgePath: ARMSX2NSStringFromStdString(i.badge_path),
+        }];
+    }
+    return result;
+}
+
 static dispatch_queue_t ARMSX2RetroAchievementsQueue()
 {
     static dispatch_queue_t queue;
@@ -251,10 +297,189 @@ static void ARMSX2UpdateAchievementsSettings(void (^mutate)())
             ARMSX2RAStateKeyCategory: @(achievement.category),
             ARMSX2RAStateKeyBucket: @(achievement.bucket),
             ARMSX2RAStateKeyMeasuredPercent: @(achievement.measured_percent),
+            ARMSX2RAStateKeySubsetId: @(achievement.subset_id),
+            ARMSX2RAStateKeyAchievementType: @(achievement.type),
+            ARMSX2RAStateKeyUnlockTime: @(achievement.unlock_time),
+            ARMSX2RAStateKeyRarity: @(achievement.rarity),
+            ARMSX2RAStateKeyRarityHardcore: @(achievement.rarity_hardcore),
         }];
     }
 
     return result;
+}
+
++ (nonnull NSArray<NSDictionary<ARMSX2RAStateKey, id> *> *)retroAchievementsSubsets {
+    std::vector<Achievements::SubsetInfo> subsets;
+    Achievements::GetCurrentSubsets(&subsets);
+    NSMutableArray<NSDictionary<ARMSX2RAStateKey, id> *> *result = [NSMutableArray arrayWithCapacity:subsets.size()];
+    for (const Achievements::SubsetInfo& subset : subsets) {
+        [result addObject:@{
+            ARMSX2RAStateKeyId: @(subset.id),
+            ARMSX2RAStateKeyTitle: ARMSX2NSStringFromStdString(subset.title),
+            ARMSX2RAStateKeyUnlockedAchievements: @(subset.unlocked_achievements),
+            ARMSX2RAStateKeyTotalAchievements: @(subset.total_achievements),
+            ARMSX2RAStateKeyUnlockedPoints: @(subset.unlocked_points),
+            ARMSX2RAStateKeyTotalPoints: @(subset.total_points),
+        }];
+    }
+    return result;
+}
+
++ (nonnull NSArray<NSDictionary<ARMSX2RAStateKey, id> *> *)retroAchievementsLeaderboards {
+    std::vector<Achievements::LeaderboardInfo> leaderboards;
+    Achievements::GetCurrentLeaderboards(&leaderboards);
+    NSMutableArray<NSDictionary<ARMSX2RAStateKey, id> *> *result = [NSMutableArray arrayWithCapacity:leaderboards.size()];
+    for (const Achievements::LeaderboardInfo& lboard : leaderboards) {
+        [result addObject:@{
+            ARMSX2RAStateKeyId: @(lboard.id),
+            ARMSX2RAStateKeyTitle: ARMSX2NSStringFromStdString(lboard.title),
+            ARMSX2RAStateKeyDescription: ARMSX2NSStringFromStdString(lboard.description),
+            ARMSX2RAStateKeySubsetId: @(lboard.subset_id),
+            ARMSX2RAStateKeyLowerIsBetter: @(lboard.lower_is_better),
+        }];
+    }
+    return result;
+}
+
+static dispatch_queue_t ARMSX2RALibraryQueue()
+{
+    static dispatch_queue_t queue = dispatch_queue_create("armsx2.retroachievements.library",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    return queue;
+}
+
+static NSURL* ARMSX2RALibraryCacheURL(NSString* name)
+{
+    NSURL* dir = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject
+        URLByAppendingPathComponent:@"RetroAchievements" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:name];
+}
+
+static NSString* ARMSX2RADiscHash(NSString* path)
+{
+    NSDictionary* attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (!attributes)
+        return nil;
+    NSString* key = [NSString stringWithFormat:@"%@|%llu|%.0f", path.lastPathComponent, attributes.fileSize,
+        attributes.fileModificationDate.timeIntervalSince1970];
+    NSURL* url = ARMSX2RALibraryCacheURL(@"disc-hashes.plist");
+    NSMutableDictionary<NSString*, NSString*>* hashes = [NSMutableDictionary dictionaryWithContentsOfURL:url] ?: [NSMutableDictionary dictionary];
+    if (NSString* cached = hashes[key])
+        return cached;
+
+    std::string hash;
+    {
+        // Hashing repoints the global CDVD: hold the boot gate, as ARMSX2PopulateGameListEntryForISO does.
+        const std::lock_guard<std::mutex> bootLock(s_vmMutex);
+        if (s_vmThreadActive.load(std::memory_order_acquire) || s_requestVMBoot.load(std::memory_order_acquire))
+            return nil;
+        hash = Achievements::GetGameHashForImage(path.UTF8String);
+    }
+    if (hash.empty())
+        return nil;
+    hashes[key] = ARMSX2NSStringFromStdString(hash);
+    [hashes writeToURL:url error:nil];
+    return hashes[key];
+}
+
+static NSDictionary<NSString*, NSNumber*>* ARMSX2RAHashLibrary()
+{
+    static NSDictionary* cache;
+    NSURL* url = ARMSX2RALibraryCacheURL(@"hash-library.plist");
+    if (!cache)
+        cache = [NSDictionary dictionaryWithContentsOfURL:url];
+    NSDate* fetched = cache[@"fetched"];
+    if (fetched && -fetched.timeIntervalSinceNow < 24 * 60 * 60)
+        return cache[@"ids"];
+
+    std::unordered_map<std::string, u32> ids;
+    if (!Achievements::FetchHashLibrary(&ids))
+        return cache[@"ids"];
+    NSMutableDictionary<NSString*, NSNumber*>* table = [NSMutableDictionary dictionaryWithCapacity:ids.size()];
+    for (const auto& [hash, game_id] : ids)
+        table[ARMSX2NSStringFromStdString(hash).lowercaseString] = @(game_id);
+    cache = @{ @"fetched": NSDate.date, @"ids": table };
+    [cache writeToURL:url error:nil];
+    return table;
+}
+
+static NSDictionary<NSNumber*, NSArray<NSNumber*>*>* ARMSX2RAUserProgress()
+{
+    static NSDictionary<NSNumber*, NSArray<NSNumber*>*>* progress;
+    static NSDate* fetched;
+    static std::string user;
+    const std::string current_user = Host::GetBaseStringSettingValue("Achievements", "Username");
+    if (progress && user == current_user && -fetched.timeIntervalSinceNow < 10 * 60)
+        return progress;
+
+    std::unordered_map<u32, Achievements::UserProgress> entries;
+    if (!Achievements::FetchAllUserProgress(&entries))
+        return nil;
+    NSMutableDictionary* table = [NSMutableDictionary dictionaryWithCapacity:entries.size()];
+    for (const auto& [game_id, entry] : entries)
+        table[@(game_id)] = @[@(entry.total), @(entry.unlocked), @(entry.unlocked_hardcore)];
+    progress = table;
+    fetched = NSDate.date;
+    user = current_user;
+    return progress;
+}
+
++ (void)fetchRetroAchievementsProgressForImage:(NSString*)path completion:(void (^)(NSDictionary<ARMSX2RAStateKey, id>* _Nullable))completion {
+    void (^callback)(NSDictionary<ARMSX2RAStateKey, id>* _Nullable) = [completion copy];
+    dispatch_async(ARMSX2RALibraryQueue(), ^{
+        NSDictionary<ARMSX2RAStateKey, id>* result = nil;
+        NSString* hash = ARMSX2RADiscHash(path);
+        NSDictionary<NSString*, NSNumber*>* ids = hash ? ARMSX2RAHashLibrary() : nil;
+        if (ids) {
+            NSNumber* gameId = ids[hash] ?: @0;
+            NSDictionary<NSNumber*, NSArray<NSNumber*>*>* progress = gameId.unsignedIntValue ? ARMSX2RAUserProgress() : nil;
+            if (NSArray<NSNumber*>* counts = progress[gameId]) {
+                result = @{ ARMSX2RAStateKeyGameId: gameId, ARMSX2RAStateKeyTotalAchievements: counts[0],
+                    ARMSX2RAStateKeyUnlockedAchievements: counts[1], ARMSX2RAStateKeyUnlockedHardcore: counts[2] };
+            } else if (progress) {
+                result = @{ ARMSX2RAStateKeyGameId: gameId, ARMSX2RAStateKeyUnlockedAchievements: @0 };
+            } else {
+                result = @{ ARMSX2RAStateKeyGameId: gameId };
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ callback(result); });
+    });
+}
+
++ (void)fetchRetroAchievementsLeaderboard:(NSInteger)leaderboardId first:(NSInteger)first count:(NSInteger)count completion:(nonnull ARMSX2RetroAchievementsLeaderboardCompletion)completion {
+    ARMSX2RetroAchievementsLeaderboardCompletion callback = [completion copy];
+    // Its own queue: the request blocks for as long as the server takes, and login must not wait behind it.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::vector<Achievements::LeaderboardEntry> entries;
+        u32 total = 0;
+        Error error;
+        const bool ok = Achievements::FetchLeaderboardEntries(static_cast<u32>(leaderboardId), static_cast<u32>(first),
+            static_cast<u32>(count), &entries, &total, &error);
+        NSMutableArray<NSDictionary<ARMSX2RAStateKey, id> *> *result = [NSMutableArray arrayWithCapacity:entries.size()];
+        for (const Achievements::LeaderboardEntry& entry : entries) {
+            [result addObject:@{
+                ARMSX2RAStateKeyUser: ARMSX2NSStringFromStdString(entry.user),
+                ARMSX2RAStateKeyScore: ARMSX2NSStringFromStdString(entry.score),
+                ARMSX2RAStateKeyRank: @(entry.rank),
+                ARMSX2RAStateKeySubmitted: @(entry.submitted),
+                ARMSX2RAStateKeyIsSelf: @(entry.is_self),
+            }];
+        }
+        NSString* message = ok ? nil : ARMSX2NSStringFromStdString(error.GetDescription());
+        dispatch_async(dispatch_get_main_queue(), ^{ callback(result, total, message); });
+    });
+}
+
++ (nonnull NSDictionary<ARMSX2RAStateKey, id> *)retroAchievementsIndicators {
+    Achievements::OverlayIndicators indicators;
+    Achievements::GetOverlayIndicators(&indicators);
+    return @{
+        ARMSX2RAStateKeyChallenges: ARMSX2IndicatorArray(indicators.challenges),
+        ARMSX2RAStateKeyProgress: ARMSX2IndicatorArray(indicators.progress),
+        ARMSX2RAStateKeyTrackers: ARMSX2IndicatorArray(indicators.trackers),
+        ARMSX2RAStateKeyOverlayPosition: @(static_cast<int>(EmuConfig.Achievements.OverlayPosition)),
+    };
 }
 
 + (nullable ARMSX2RetroAchievementsToastInfo *)consumePendingRetroAchievementsNotification {
@@ -351,6 +576,31 @@ static void ARMSX2UpdateAchievementsSettings(void (^mutate)())
         ARMSX2UpdateAchievementsSettings(^{
             EmuConfig.Achievements.Overlays = enable;
             ARMSX2SaveBaseSettingBool("Achievements", "Overlays", enable);
+        });
+    });
+}
+
++ (void)setRetroAchievementsSetting:(nonnull NSString *)key enabled:(BOOL)enabled {
+    const std::string name(key.UTF8String ?: "");
+    const bool enable = enabled ? true : false;
+    dispatch_async(ARMSX2RetroAchievementsQueue(), ^{
+        ARMSX2UpdateAchievementsSettings(^{
+            Pcsx2Config::AchievementsOptions& options = EmuConfig.Achievements;
+            if (name == "LBOverlays")
+                options.LBOverlays = enable;
+            else if (name == "SoundEffects")
+                options.SoundEffects = enable;
+            else if (name == "BonusSets")
+                options.BonusSets = enable;
+            else if (name == "EncoreMode")
+                options.EncoreMode = enable;
+            else if (name == "SpectatorMode")
+                options.SpectatorMode = enable;
+            else if (name == "UnofficialTestMode")
+                options.UnofficialTestMode = enable;
+            else
+                return;
+            ARMSX2SaveBaseSettingBool("Achievements", name.c_str(), enable);
         });
     });
 }
