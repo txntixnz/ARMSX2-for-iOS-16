@@ -93,6 +93,7 @@
 #include "pcsx2/SIO/Pad/PadBase.h"
 #include "pcsx2/SIO/Pad/PadDualshock2.h"
 #include "pcsx2/SPU2/spu2.h"
+#include "pcsx2/USB/usb-eyetoy/cam-libretro.h"
 #include "pcsx2/Host/AudioStream.h"
 #include "pcsx2/VMManager.h"
 
@@ -801,7 +802,9 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 		}
 	}
 
-	if (VMManager::HasValidVM())
+	// A VM caught in Stopping (retro_unload_game sets it as the loop above exits) still has to be shut down,
+	// or the threads it owns outlive the core.
+	if (VMManager::HasValidVM() || VMManager::GetState() == VMState::Stopping)
 		VMManager::Shutdown(false);
 	if (MTGS::IsOpen())
 	{
@@ -1088,6 +1091,17 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
 		nullptr, "input",
 		{{"disabled", nullptr}, {"port1", "Port 1"}, {"port2", "Port 2"}, {"both", "Ports 1 and 2"},
 			{nullptr, nullptr}}, "disabled"},
+	// What is plugged into each of the console's two front USB sockets. The
+	// EyeToy's picture comes from the frontend's camera interface
+	// (RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE); its microphone opens nothing.
+	{"armsx2_usb1", "USB Port 1", "USB Port 1",
+		"The device in the console's first front USB socket. An EyeToy films what the frontend's camera hands the core.",
+		nullptr, "input",
+		{{"none", "Nothing"}, {"eyetoy", "EyeToy"}, {nullptr, nullptr}}, "none"},
+	{"armsx2_usb2", "USB Port 2", "USB Port 2",
+		"The device in the console's second front USB socket. An EyeToy films what the frontend's camera hands the core.",
+		nullptr, "input",
+		{{"none", "Nothing"}, {"eyetoy", "EyeToy"}, {nullptr, nullptr}}, "none"},
 	{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {{nullptr, nullptr}}, nullptr},
 };
 
@@ -1128,6 +1142,8 @@ static struct retro_variable kCoreVariables[] = {
 	{"armsx2_fast_boot", "Fast boot; enabled|disabled"},
 	{"armsx2_cheats", "Enable cheats; disabled|enabled"},
 	{"armsx2_multitap", "Multitap (restart); disabled|port1|port2|both"},
+	{"armsx2_usb1", "USB port 1; none|eyetoy"},
+	{"armsx2_usb2", "USB port 2; none|eyetoy"},
 	{nullptr, nullptr},
 };
 
@@ -1187,6 +1203,81 @@ static void PopulateBiosOptions(retro_environment_t cb)
 			break;
 		}
 	}
+}
+
+//////////////////////////////////////////////////////////////////////////
+// The frontend's camera, for the EyeToy (cam-libretro.cpp)
+//////////////////////////////////////////////////////////////////////////
+
+static retro_camera_callback s_camera{};
+static bool s_eyetoy_configured = false;
+static bool s_camera_requested = false;
+static bool s_camera_offered = false;
+static bool s_camera_running = false;
+
+static void RETRO_CALLCONV OnCameraFrame(const uint32_t* buffer, unsigned width, unsigned height, size_t pitch)
+{
+	usb_eyetoy::libretro_camera::PushFrame(buffer, width, height, pitch);
+}
+
+// Asked once, as the game loads only when an EyeToy is configured:
+// libretro.h wants the interface asked for in retro_load_game. Nothing is
+// started until a game opens an EyeToy's camera.
+static void RequestCamera()
+{
+	if (s_camera_requested)
+		return;
+	s_camera_requested = true;
+	s_camera = {};
+	s_camera.caps = UINT64_C(1) << RETRO_CAMERA_BUFFER_RAW_FRAMEBUFFER;
+	s_camera.width = usb_eyetoy::libretro_camera::kRequestWidth;
+	s_camera.height = usb_eyetoy::libretro_camera::kRequestHeight;
+	s_camera.frame_raw_framebuffer = OnCameraFrame;
+	s_camera_offered = environ_cb(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE, &s_camera) && s_camera.start && s_camera.stop;
+	s_camera_running = false;
+	if (s_camera_offered)
+		log_cb(RETRO_LOG_INFO, "[USB] frontend camera offered\n");
+	else
+		log_cb(RETRO_LOG_WARN, "[USB] frontend camera not offered: an EyeToy will show a black picture\n");
+}
+
+// From retro_run, the only place libretro.h lets a core start or stop the
+// camera: follows whether a game has an EyeToy's camera open.
+static void SyncCamera()
+{
+	if (!s_camera_offered)
+		return;
+	const bool want = usb_eyetoy::libretro_camera::Wanted();
+	if (want == s_camera_running)
+		return;
+	if (want)
+	{
+		s_camera_running = s_camera.start();
+		log_cb(s_camera_running ? RETRO_LOG_INFO : RETRO_LOG_WARN, "[USB] frontend camera %s\n",
+			s_camera_running ? "started" : "refused to start");
+		if (!s_camera_running)
+			s_camera_offered = false; // asked once a run, not every frame
+	}
+	else
+	{
+		s_camera.stop();
+		s_camera_running = false;
+		log_cb(RETRO_LOG_INFO, "[USB] frontend camera stopped (%llu frames taken of %llu)\n",
+			static_cast<unsigned long long>(usb_eyetoy::libretro_camera::FramesTaken()),
+			static_cast<unsigned long long>(usb_eyetoy::libretro_camera::FramesPushed()));
+	}
+}
+
+static void ReleaseCamera()
+{
+	if (s_camera_running && s_camera.stop)
+		s_camera.stop();
+	s_camera_running = false;
+	s_camera_offered = false;
+	s_camera_requested = false;
+	s_eyetoy_configured = false;
+	s_camera = {};
+	usb_eyetoy::libretro_camera::Reset();
 }
 
 static void ApplyCoreOptions(bool startup)
@@ -1435,6 +1526,30 @@ static void ApplyCoreOptions(bool startup)
 				multitap == 0 ? "off" : multitap == 1 ? "in port 1" : multitap == 2 ? "in port 2" : "in ports 1 and 2",
 				s_lr_count);
 		}
+
+		// The front USB sockets. PCSX2 keeps a port's device as [USBn] Type;
+		// "webcam" subtype 0 is the Sony EyeToy. ApplySettings hot-plugs a change
+		// (USB::CheckForConfigChanges), so a socket filled mid-game reaches it.
+		bool any_eyetoy = false;
+		for (unsigned port = 0; port < 2; port++)
+		{
+			char key[16];
+			std::snprintf(key, sizeof(key), "armsx2_usb%u", port + 1);
+			var = {key, nullptr};
+			const bool eyetoy = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !std::strcmp(var.value, "eyetoy");
+			any_eyetoy |= eyetoy;
+			const std::string section = fmt::format("USB{}", port + 1);
+			const std::string was = s_base_settings->GetStringValue(section.c_str(), "Type", "None");
+			const char* type = eyetoy ? "webcam" : "None";
+			s_base_settings->SetStringValue(section.c_str(), "Type", type);
+			if (eyetoy)
+				s_base_settings->SetUIntValue(section.c_str(), "webcam_subtype", 0u);
+			if (eyetoy || was != type)
+				log_cb(RETRO_LOG_INFO, "[USB] port %u: %s\n", port + 1, eyetoy ? "EyeToy" : "nothing");
+		}
+		s_eyetoy_configured = any_eyetoy;
+		if (!startup && s_eyetoy_configured && !s_camera_requested)
+			log_cb(RETRO_LOG_WARN, "[USB] an EyeToy was added after load; restart the game for the frontend camera\n");
 	}
 
 	if (startup)
@@ -1805,6 +1920,12 @@ RETRO_API void retro_init(void)
 
 RETRO_API void retro_deinit(void)
 {
+	// A frontend that never called retro_unload_game (or is unloading the core right after) would leave the
+	// CPU thread running into dlclose, where destroying a joinable std::thread aborts the whole app. Finish the
+	// shutdown here instead.
+	if (LibretroCore::s_cpu_thread.joinable())
+		retro_unload_game();
+
 	LibretroCore::s_frame_buffer.clear();
 	LibretroCore::s_frame_buffer.shrink_to_fit();
 }
@@ -1863,6 +1984,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
 	}
 
 	ApplyCoreOptions(true);
+	if (s_eyetoy_configured)
+		RequestCamera();
 
 	VMBootParameters params;
 	if (game && game->path)
@@ -2182,6 +2305,7 @@ RETRO_API void retro_unload_game(void)
 	s_cpu_queue_cv.notify_all();
 	if (LibretroCore::s_cpu_thread.joinable())
 		LibretroCore::s_cpu_thread.join();
+	ReleaseCamera();
 
 	s_base_settings.reset();
 	s_secrets_settings.reset();
@@ -2208,6 +2332,7 @@ RETRO_API void retro_run(void)
 	bool options_updated = false;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_updated) && options_updated)
 		ApplyCoreOptions(false);
+	SyncCamera();
 
 	// M3 input: forward the libretro joypads straight into the DualShock2
 	// bind slots (bypasses InputManager entirely).
@@ -2330,6 +2455,12 @@ RETRO_API void retro_run(void)
 		static u32 last_gl_width = LibretroCore::kFrameWidth;
 		static u32 last_gl_height = LibretroCore::kFrameHeight;
 		GLLibretro::Frame frame;
+		// The GS thread waits in PublishFrame until this picks its frame up, and the
+		// frontend calls retro_run on its own clock. A frame finished just after this
+		// looked would sit there a whole extra frame (a 33 ms frame at 60 fps), so a
+		// frame that is nearly done is waited for. Only while a game runs (pacing on).
+		if (VMManager::GetState() == VMState::Running)
+			GLLibretro::WaitForFrame(10000);
 		if (s_gl_hw_render.get_current_framebuffer && GLLibretro::ConsumeFrame(&frame))
 		{
 			// Sharing objects does not share ordering: the fence is what says

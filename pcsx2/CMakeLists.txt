@@ -309,6 +309,8 @@ set(pcsx2CDVDSources
 	CDVD/IsoReader.cpp
 	CDVD/OutputIsoFile.cpp
 	CDVD/ChdFileReader.cpp
+	CDVD/ChdWriter.cpp
+	CDVD/ChdWriterImage.cpp
 	CDVD/CsoFileReader.cpp
 	CDVD/GzippedFileReader.cpp
 	CDVD/ThreadedFileReader.cpp
@@ -323,6 +325,7 @@ set(pcsx2CDVDHeaders
 	CDVD/CDVD_internal.h
 	CDVD/CDVDdiscReader.h
 	CDVD/ChdFileReader.h
+	CDVD/ChdWriter.h
 	CDVD/CsoFileReader.h
 	CDVD/FlatFileReader.h
 	CDVD/GzippedFileReader.h
@@ -1094,6 +1097,22 @@ elseif(ANDROID AND NOT ENABLE_LIBRETRO)
 else()
 	list(APPEND pcsx2USBSources
 		USB/usb-eyetoy/cam-noop.cpp
+	)
+endif()
+
+# The libretro core's EyeToy films what the FRONTEND hands it through the
+# libretro camera interface (cam-libretro.cpp), on every platform, and never
+# opens a webcam of its own. It takes the place of the platform backend above;
+# a configure with ENABLE_LIBRETRO is a libretro build (the Qt/SDL frontends are
+# configured off in it), so the swap is made for the whole PCSX2 library.
+if(ENABLE_LIBRETRO)
+	list(FILTER pcsx2USBSources EXCLUDE REGEX "USB/usb-eyetoy/cam-(windows|linux|macos|noop)\\.")
+	list(FILTER pcsx2USBHeaders EXCLUDE REGEX "USB/usb-eyetoy/cam-(windows|linux|macos)\\.")
+	list(APPEND pcsx2USBSources
+		USB/usb-eyetoy/cam-libretro.cpp
+	)
+	list(APPEND pcsx2USBHeaders
+		USB/usb-eyetoy/cam-libretro.h
 	)
 endif()
 

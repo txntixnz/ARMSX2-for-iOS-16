@@ -559,6 +559,19 @@ open class MainActivityRuntime : ComponentActivity() {
         }
 
         private val vmLifecycleLock = Any()
+        private var changingDataRoot = false
+
+        // A frontend intent can arrive even while the setup wizard is on screen. Reserve the
+        // stopped VM under the same lock as both boot paths, without holding it during file I/O.
+        fun beginDataRootChange(): Boolean = synchronized(vmLifecycleLock) {
+            if (changingDataRoot || vmStopInProgress || vmStopTasks != 0 || vmRunLoopActive || eState.value != EmuState.STOPPED)
+                return false
+            changingDataRoot = true
+            true
+        }
+
+        fun endDataRootChange() = synchronized(vmLifecycleLock) { changingDataRoot = false }
+
         @Volatile private var vmStopInProgress = false
         /** Stop tasks queued on vmStopControl and not finished yet. Guarded by vmLifecycleLock. */
         private var vmStopTasks = 0
@@ -818,6 +831,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 }
             }
             synchronized(vmLifecycleLock) {
+                if (changingDataRoot) return
                 if (vmStopInProgress || vmRunLoopActive || eState.value != EmuState.STOPPED) {
                     vmRestartAfterStop = true
                     return
@@ -1407,6 +1421,7 @@ open class MainActivityRuntime : ComponentActivity() {
             currentGame.value = null
             m_szGamefile = ""
             val shouldStart = synchronized(vmLifecycleLock) {
+                if (changingDataRoot) return
                 if (vmStopInProgress || vmRunLoopActive || eState.value != EmuState.STOPPED) {
                     vmRestartAfterStop = true
                     false
@@ -5067,8 +5082,9 @@ open class MainActivityRuntime : ComponentActivity() {
             // Analog sticks → analog (default) OR remapped to the D-pad / face
             // buttons (per ControllerMappings.{left,right}StickMode) — useful for
             // fighting games on analog-centric pads (e.g. left stick = D-pad).
+            val lsAxes = leftStickAxes(ev.deviceId)
             dispatchStick(ev, ControllerMappings.leftStickMode(port),
-                MotionEvent.AXIS_X, MotionEvent.AXIS_Y,
+                lsAxes.first, lsAxes.second,
                 aXPos = 111, aXNeg = 113, aYPos = 112, aYNeg = 110, // L right/left, down/up
                 leftStick = true, port = port)
             // Right-stick axes resolved per-device (Joy-Con RX/RY; RZ-as-trigger pads → RX/RY) — was
@@ -5120,11 +5136,13 @@ open class MainActivityRuntime : ComponentActivity() {
         ControllerMappings.targetForPhysical(ControllerMappings.stickHotkeyKeyCode(left, dir), port) != null
 
     private fun dispatchStickDirBindings(ev: MotionEvent, port: Int) {
+        val leftAxes = leftStickAxes(ev.deviceId)
+        val rightAxes = rightStickAxes(ev.deviceId)
         for (left in booleanArrayOf(true, false)) {
             // Same axis correction the main dispatch applies (swap, then inverts).
-            val (rightX, rightY) = rightStickAxes(ev.deviceId)
-            var vx = ev.getAxisValue(if (left) MotionEvent.AXIS_X else rightX)
-            var vy = ev.getAxisValue(if (left) MotionEvent.AXIS_Y else rightY)
+            val (axisX, axisY) = if (left) leftAxes else rightAxes
+            var vx = ev.getAxisValue(axisX)
+            var vy = ev.getAxisValue(axisY)
             if (ControllerMappings.stickSwapXY(left)) { val t = vx; vx = vy; vy = t }
             if (ControllerMappings.stickInvertX(left)) vx = -vx
             if (ControllerMappings.stickInvertY(left)) vy = -vy
@@ -5165,27 +5183,35 @@ open class MainActivityRuntime : ComponentActivity() {
     // R3 bound fine, because R3 is a KEYCODE and not an axis. That asymmetry is exactly what
     // was reported. InputDevice.getDevice() is a binder call and motion events arrive far too
     // often to query per event, hence the cache.
-    private val rightStickAxisCache = HashMap<Int, Pair<Int, Int>>()
-    private fun rightStickAxes(deviceId: Int): Pair<Int, Int> = rightStickAxisCache.getOrPut(deviceId) {
-        val dev = runCatching { InputDevice.getDevice(deviceId) }.getOrNull()
-        fun has(axis: Int) = dev?.getMotionRange(axis) != null
-        val hasRxRy = has(MotionEvent.AXIS_RX) || has(MotionEvent.AXIS_RY)
-        // AXIS_RZ that idles at 0 (range min >= 0) is a TRIGGER, not a stick — some pads (AYANEO
-        // handhelds in Xbox mode) put the right trigger on RZ. A real right-stick-Y spans -1..1, so
-        // this never reclassifies a standard pad's stick.
-        val rz = dev?.getMotionRange(MotionEvent.AXIS_RZ)
-        val rzIsTrigger = rz != null && rz.min >= 0f
-        when {
-            // Joy-Cons expose RX/RY for the right stick; prefer it even if Z/RZ also exist.
-            dev?.vendorId == 0x057E && hasRxRy -> MotionEvent.AXIS_RX to MotionEvent.AXIS_RY
-            // RZ is really a trigger — the right stick can't live on it; use RX/RY when present.
-            rzIsTrigger && hasRxRy -> MotionEvent.AXIS_RX to MotionEvent.AXIS_RY
-            // Any pad with no Z/RZ at all but with RX/RY: that IS its right stick.
-            !has(MotionEvent.AXIS_Z) && !has(MotionEvent.AXIS_RZ) && hasRxRy ->
-                MotionEvent.AXIS_RX to MotionEvent.AXIS_RY
-            else -> MotionEvent.AXIS_Z to MotionEvent.AXIS_RZ
-        }
+    //
+    // One pad's axes, worked out once by the AxisResolver the preview also uses. Good until the
+    // player's picks for the pad or its SonyPadLayout correction change, or Android reports a change.
+    private class PadAxes(
+        val layout: com.armsx2.input.SonyPadLayout.Layout?,
+        val pad: com.armsx2.input.AxisResolver.Device,
+        val picks: com.armsx2.input.AxisResolver.Overrides,
+    ) {
+        private val resolved = com.armsx2.input.AxisResolver.resolve(pad, picks)
+        val leftStick = resolved.leftX to resolved.leftY
+        val rightStick = resolved.rightX to resolved.rightY
+        val leftTrigger = autoTrigger(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_Z)
+        val rightTrigger = autoTrigger(MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS, MotionEvent.AXIS_RZ)
+
+        private fun autoTrigger(modern: Int, legacy: Int, raw: Int) =
+            Triple(modern, legacy, if (pad.min(raw)?.let { it >= 0f } == true) raw else -1)
     }
+    private val padAxesCache = HashMap<Int, PadAxes>()
+    private fun padAxes(deviceId: Int): PadAxes {
+        val layout = com.armsx2.input.SonyPadLayout.layoutOf(deviceId)
+        val cached = padAxesCache[deviceId]?.takeIf { it.layout == layout }
+        val pad = cached?.pad ?: com.armsx2.input.AxisMapping.device(deviceId)
+        val picks = com.armsx2.input.AxisMapping.overrides(pad.descriptor)
+        if (cached != null && cached.picks === picks) return cached
+        return PadAxes(layout, pad, picks).also { padAxesCache[deviceId] = it }
+    }
+
+    private fun leftStickAxes(deviceId: Int): Pair<Int, Int> = padAxes(deviceId).leftStick
+    private fun rightStickAxes(deviceId: Int): Pair<Int, Int> = padAxes(deviceId).rightStick
 
     // Which axes carry the [left]/right trigger on this pad: LTRIGGER/RTRIGGER (modern),
     // BRAKE/GAS (older Moga, some BT mappings), or plain Z/RZ when Android has no vendor key
@@ -5193,19 +5219,9 @@ open class MainActivityRuntime : ComponentActivity() {
     // plain Xbox controller on BOTH. Only a 0..1 range qualifies (a stick axis spans -1..1), so
     // a standard pad's right stick is never taken for a trigger; -1 = absent. The left side had
     // no such fallback, so on those pads LT was read by nothing at all. One resolver for capture
-    // AND gameplay, so a bind can't capture an axis gameplay doesn't read. Cached:
-    // InputDevice.getDevice is a binder call and motion events are far too frequent for it.
-    private val triggerAxisCache = HashMap<Int, Triple<Int, Int, Int>>()
+    // AND gameplay, so a bind can't capture an axis gameplay doesn't read.
     private fun triggerAxes(deviceId: Int, left: Boolean): Triple<Int, Int, Int> =
-        triggerAxisCache.getOrPut(deviceId * 2 + (if (left) 0 else 1)) {
-            val raw = if (left) MotionEvent.AXIS_Z else MotionEvent.AXIS_RZ
-            val range = runCatching { InputDevice.getDevice(deviceId)?.getMotionRange(raw) }.getOrNull()
-            Triple(
-                if (left) MotionEvent.AXIS_LTRIGGER else MotionEvent.AXIS_RTRIGGER,
-                if (left) MotionEvent.AXIS_BRAKE else MotionEvent.AXIS_GAS,
-                if (range != null && range.min >= 0f) raw else -1,
-            )
-        }
+        padAxes(deviceId).let { if (left) it.leftTrigger else it.rightTrigger }
 
     /** 0..1 travel on the [left]/right trigger — highest of the candidate axes, negatives
      *  clamped (some pads idle an unused trigger axis at -1). Returns **-1 when the pad has no
@@ -5213,6 +5229,13 @@ open class MainActivityRuntime : ComponentActivity() {
      *  Controller sends L2/R2 as key events only, and reading its absent axes as 0.0 once wrote
      *  "released" every motion event, cancelling a held R2 whenever the stick moved. */
     private fun triggerTravel(ev: MotionEvent, left: Boolean): Float {
+        // A user-chosen axis (e.g. RZ, which rests at -1 on many pads) may be SIGNED. Normalise it
+        // from its own reported range so rest reads 0 and full press reads 1 — the same 0..1 travel
+        // the auto-detected trigger axes give. A pick the pad does not have falls through to those.
+        val axes = padAxes(ev.deviceId)
+        val pick = if (left) axes.picks.leftTrigger else axes.picks.rightTrigger
+        if (axes.pad.has(pick))
+            return com.armsx2.input.AxisResolver.normalizeTrigger(ev.getAxisValue(pick), axes.pad.ranges[pick])
         val (a, b, c) = triggerAxes(ev.deviceId, left)
         if (!deviceHasTriggerAxis(ev.deviceId, left))
             return -1f
@@ -5234,8 +5257,9 @@ open class MainActivityRuntime : ComponentActivity() {
      */
     private fun isDeliberateControllerMotion(ev: MotionEvent): Boolean {
         if (ev.getAxisValue(MotionEvent.AXIS_HAT_X) != 0f || ev.getAxisValue(MotionEvent.AXIS_HAT_Y) != 0f) return true
+        val (leftX, leftY) = leftStickAxes(ev.deviceId)
         val (rightX, rightY) = rightStickAxes(ev.deviceId)
-        if (hypot(ev.getAxisValue(MotionEvent.AXIS_X), ev.getAxisValue(MotionEvent.AXIS_Y)) >= STICK_DIGITAL_THRESHOLD) return true
+        if (hypot(ev.getAxisValue(leftX), ev.getAxisValue(leftY)) >= STICK_DIGITAL_THRESHOLD) return true
         if (hypot(ev.getAxisValue(rightX), ev.getAxisValue(rightY)) >= STICK_DIGITAL_THRESHOLD) return true
         return triggerTravel(ev, left = true) > TRIGGER_DIGITAL_THRESHOLD ||
             triggerTravel(ev, left = false) > TRIGGER_DIGITAL_THRESHOLD
@@ -5280,11 +5304,12 @@ open class MainActivityRuntime : ComponentActivity() {
      *  so the picture shows what the pad actually sends: the right stick on RX/RY for a pad that
      *  has no Z/RZ, and the triggers on whichever axis this device really uses. */
     private fun notePreviewMotion(ev: MotionEvent) {
+        val (leftXAxis, leftYAxis) = leftStickAxes(ev.deviceId)
         val (rightXAxis, rightYAxis) = rightStickAxes(ev.deviceId)
         ControllerPreviewState.onMotion(
             ev,
-            ev.getAxisValue(MotionEvent.AXIS_X),
-            ev.getAxisValue(MotionEvent.AXIS_Y),
+            ev.getAxisValue(leftXAxis),
+            ev.getAxisValue(leftYAxis),
             ev.getAxisValue(rightXAxis),
             ev.getAxisValue(rightYAxis),
             triggerTravel(ev, left = true),
@@ -5601,9 +5626,10 @@ open class MainActivityRuntime : ComponentActivity() {
 
         // Accept BOTH the left stick and the D-pad (HAT axis on this hardware) so
         // handhelds with or without a stick can browse the library.
+        val (leftX, leftY) = leftStickAxes(ev.deviceId)
         val (stickDx, stickDy) = uiDominantStickDirection(
-            ev.getAxisValue(MotionEvent.AXIS_X),
-            ev.getAxisValue(MotionEvent.AXIS_Y),
+            ev.getAxisValue(leftX),
+            ev.getAxisValue(leftY),
         )
         val dx = uiHatDirection(ev.getAxisValue(MotionEvent.AXIS_HAT_X))
             .let { if (it != 0) it else stickDx }
@@ -5632,9 +5658,10 @@ open class MainActivityRuntime : ComponentActivity() {
         // layer, so the stick is safe to use again. Right stick scrolls lists.
         handleControllerUiScroll(uiScrollValue(ev.getAxisValue(MotionEvent.AXIS_RZ)))
 
+        val (leftX, leftY) = leftStickAxes(ev.deviceId)
         val (stickDx, stickDy) = uiDominantStickDirection(
-            ev.getAxisValue(MotionEvent.AXIS_X),
-            ev.getAxisValue(MotionEvent.AXIS_Y),
+            ev.getAxisValue(leftX),
+            ev.getAxisValue(leftY),
         )
         val dirX = uiHatDirection(ev.getAxisValue(MotionEvent.AXIS_HAT_X))
             .let { if (it != 0) it else stickDx }
@@ -5706,7 +5733,8 @@ open class MainActivityRuntime : ComponentActivity() {
         val dy = uiHatDirection(ev.getAxisValue(MotionEvent.AXIS_HAT_Y))
         if (dx != 0) want.add(if (dx > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
         if (dy != 0) want.add(if (dy > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP)
-        captureStickCode(ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y, true).takeIf { it != 0 }?.let { want.add(it) }
+        val (capLeftX, capLeftY) = leftStickAxes(ev.deviceId)
+        captureStickCode(ev, capLeftX, capLeftY, true).takeIf { it != 0 }?.let { want.add(it) }
         // Right stick via the per-device pair — on a Joy-Con this is RX/RY, and reading Z/RZ
         // here is why its directions could never be bound.
         val (capRightX, capRightY) = rightStickAxes(ev.deviceId)
@@ -6061,7 +6089,8 @@ open class MainActivityRuntime : ComponentActivity() {
      *  use. Reuses [stickHotkeyHeld] — the reserved 1000+ stick-hotkey keycodes don't
      *  collide with the Custom-mode 300+ codes also tracked there. */
     private fun fireStickHotkeys(ev: MotionEvent, port: Int) {
-        fireStickHotkeyAxis(ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y, true, port)
+        val (hkLeftX, hkLeftY) = leftStickAxes(ev.deviceId)
+        fireStickHotkeyAxis(ev, hkLeftX, hkLeftY, true, port)
         val (hkRightX, hkRightY) = rightStickAxes(ev.deviceId)
         fireStickHotkeyAxis(ev, hkRightX, hkRightY, false, port)
     }
@@ -6254,8 +6283,9 @@ open class MainActivityRuntime : ComponentActivity() {
             down = down || y > STICK_DIGITAL_THRESHOLD
             up = up || y < -STICK_DIGITAL_THRESHOLD
         }
+        val (foldLeftX, foldLeftY) = leftStickAxes(ev.deviceId)
         val (foldRightX, foldRightY) = rightStickAxes(ev.deviceId)
-        if (leftDpad) foldStick(MotionEvent.AXIS_X, MotionEvent.AXIS_Y)
+        if (leftDpad) foldStick(foldLeftX, foldLeftY)
         if (rightDpad) foldStick(foldRightX, foldRightY)
 
         // Fold CUSTOM directions that target a D-pad code so they share this owner.
@@ -6277,7 +6307,7 @@ open class MainActivityRuntime : ComponentActivity() {
             mark(ControllerMappings.StickDir.DOWN, y > STICK_DIGITAL_THRESHOLD)
             mark(ControllerMappings.StickDir.UP, y < -STICK_DIGITAL_THRESHOLD)
         }
-        foldCustom(true, MotionEvent.AXIS_X, MotionEvent.AXIS_Y)
+        foldCustom(true, foldLeftX, foldLeftY)
         foldCustom(false, foldRightX, foldRightY)
 
         // Write only on change so a resting stick's motion stream can't re-release
@@ -6443,16 +6473,19 @@ open class MainActivityRuntime : ComponentActivity() {
     private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId)
+            padAxesCache.remove(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceChanged(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId)
             triggerAxisKeys.forgetDevice(deviceId)
+            padAxesCache.remove(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceRemoved(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId, removed = true)
             triggerAxisKeys.forgetDevice(deviceId)
+            padAxesCache.remove(deviceId)
             com.armsx2.input.PadRouter.forgetDevice(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }

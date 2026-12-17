@@ -35,7 +35,7 @@ object BackupManager {
     private const val FILES_DIR = "files/"
 
     /** Data-root entries worth preserving. Anything absent is skipped silently. */
-    private val INCLUDED = listOf(
+    internal val userDirectories = listOf(
         // memcard-backups rides along deliberately. It is the per-card snapshot rotation
         // ([MemoryCardBackup]), and a card restored onto a new phone from this archive is exactly
         // as likely to be the broken one — so the history that can undo it has to travel too. A
@@ -48,6 +48,10 @@ object BackupManager {
     private val INCLUDED_FILES = listOf(
         "armsx2-settings.json", "PCSX2-Android.ini", "achievements.ini",
     )
+
+    /** Root files that hold user data and travel with a folder change (the RetroAchievements
+     *  sign-in token is kept only in achievements.ini). */
+    internal val userRootFiles = listOf("achievements.ini")
 
     /** Named to avoid colliding with `kotlin.Result`, which is a default import. */
     data class BackupResult(val ok: Boolean, val detail: String)
@@ -85,7 +89,7 @@ object BackupManager {
                     val f = File(root, name)
                     if (f.isFile) { bytes += addFile(zip, f, FILES_DIR + name); files++ }
                 }
-                INCLUDED.forEach { dir ->
+                userDirectories.forEach { dir ->
                     val d = File(root, dir)
                     if (!d.isDirectory) return@forEach
                     d.walkTopDown().filter { it.isFile }.forEach { f ->

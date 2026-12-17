@@ -167,6 +167,47 @@ TEST(TextureArchivePath, SafeRelativePathRefusesAnythingThatLeavesTheFolder)
 	EXPECT_FALSE(Path_::IsSafeRelativePath("./a.png"));
 }
 
+TEST(TextureArchivePath, IsWindowsUnsafeComponentMatchesWin32Names)
+{
+	// Only the predicate is portable; IsSafeRelativePath applies it on Windows only.
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("nul.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("NUL"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("Con.dds"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("aux"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("prn.tar.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("COM1.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("lpt9.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("com\xC2\xB9.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("CON .png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("conin$.png"));
+
+	// Names Win32 would shorten or cannot hold.
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("a."));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("a "));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("a?.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("a|b.png"));
+	EXPECT_TRUE(Path_::IsWindowsUnsafeComponent("a\tb.png"));
+
+	// Names that only start like a device are ordinary files.
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("console.png"));
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("null.png"));
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("com10.png"));
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("lpt.png"));
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("auxiliary"));
+	EXPECT_FALSE(Path_::IsWindowsUnsafeComponent("0123abcd-00000000.png"));
+}
+
+#ifdef _WIN32
+TEST(TextureArchivePath, SafeRelativePathRefusesWhatWindowsWouldNotCreateAsSpelled)
+{
+	EXPECT_FALSE(Path_::IsSafeRelativePath("nul.png"));
+	EXPECT_FALSE(Path_::IsSafeRelativePath("a/Con.dds"));
+	EXPECT_FALSE(Path_::IsSafeRelativePath("a./b.png"));
+	EXPECT_FALSE(Path_::IsSafeRelativePath("a.png "));
+	EXPECT_TRUE(Path_::IsSafeRelativePath("console.png"));
+}
+#endif
+
 TEST(TarZstdExtractor, WritesTexturesAndSkipsEverythingElse)
 {
 	ScopedTempDir temp;
