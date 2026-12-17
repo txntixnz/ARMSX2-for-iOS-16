@@ -1805,8 +1805,7 @@ GSDevice::PresentResult GSDeviceOGL::DoBeginPresent(bool frame_skip)
 {
 	if (frame_skip)
 	{
-		// retro_run may be waiting for a frame that this vsync will not publish.
-		GLLibretro::NotifyFrameSkipped();
+		GLLibretro::SkipFrame();
 		return PresentResult::FrameSkipped;
 	}
 
@@ -2694,6 +2693,7 @@ std::string GSDeviceOGL::GetPSSource(const PSSelector& sel)
 		+ fmt::format("#define PS_PAL_FMT {}\n", sel.pal_fmt)
 		+ fmt::format("#define PS_DST_FMT {}\n", sel.dst_fmt)
 		+ fmt::format("#define PS_DEPTH_FMT {}\n", sel.depth_fmt)
+		+ fmt::format("#define PS_DEPTH_AT_PIXEL {}\n", sel.depth_at_pixel)
 		+ fmt::format("#define PS_CHANNEL_FETCH {}\n", sel.channel)
 		+ fmt::format("#define PS_URBAN_CHAOS_HLE {}\n", sel.urban_chaos_hle)
 		+ fmt::format("#define PS_TALES_OF_ABYSS_HLE {}\n", sel.tales_of_abyss_hle)

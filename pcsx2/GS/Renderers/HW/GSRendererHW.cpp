@@ -16,6 +16,7 @@
 #include "GS/Renderers/Common/GSFastStencilShadow.h"
 #include "GS/Renderers/Common/GSMeasurementOverrides.h"
 #include "GS/Renderers/Common/GSNativeTexelGridPolicy.h"
+#include "GS/Renderers/HW/GSDepthCopy.h"
 #include "GS/Renderers/Common/GSReplacementAlphaSnap.h"
 #include "GS/Renderers/Common/GSStencilCounter.h"
 #include "GS/GSGL.h"
@@ -172,6 +173,31 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	m_states.Flush();
 	m_row_run.open = false;
 	m_state_caps = -1;
+}
+
+// Close work as at VSync without ageing the frame caches.
+void GSRendererHW::PreparePacingTransfer()
+{
+	m_row_run.open = false;
+	CopyRunDisarm();
+	BurstMemoFlushWaiting();
+	if (m_burst_memo_enabled)
+	{
+		BurstMemoCloseRecording();
+		BurstMemoEndSequence();
+		m_burst_memo.last_was_copy = false;
+	}
+	m_blend_carry.valid = false;
+}
+
+void GSRendererHW::ShowField(const GSFieldShow::Field& field)
+{
+	// The present changes the device state these continue from.
+	m_row_run.open = false;
+	CopyRunDisarm();
+	m_blend_carry.valid = false;
+
+	GSRenderer::ShowField(field);
 }
 
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
@@ -4147,8 +4173,8 @@ bool GSRendererHW::TryDeferScratchCopy(bool no_rt, bool no_ds, bool& out_scratch
 	// in between (recovers scratch slots left behind by loading screens / area transitions).
 	if (GSTextureCache::Target* ot = g_texture_cache->FindOverlappingTarget(fbp, end_block_incl))
 	{
-		const bool is_display_fb = (m_regs->PMODE.EN1 && m_regs->DISP[0].DISPFB.Block() == fbp) ||
-		                           (m_regs->PMODE.EN2 && m_regs->DISP[1].DISPFB.Block() == fbp);
+		const bool is_display_fb = (m_draw_priv.display_enabled[0] && (m_draw_priv.dispfb_fbp[0] << 5) == fbp) ||
+		                           (m_draw_priv.display_enabled[1] && (m_draw_priv.dispfb_fbp[1] << 5) == fbp);
 		const bool full_replace = (ot->m_TEX0.TBW != fbw || (dst_w >= ot->m_valid.z && dst_h >= ot->m_valid.w));
 		if (ot->m_type == GSTextureCache::RenderTarget && ot->m_TEX0.TBP0 == fbp && !is_display_fb)
 		{
@@ -11019,6 +11045,33 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 		if (psm.depth)
 		{
 			m_conf.ps.depth_fmt = !tex->m_texture->IsDepthLike() ? 3 : tex->m_32_bits_fmt ? 1 : 2;
+
+			// ConvertSpriteTextureShuffleImpl rebuilt one quad. Going back through 12.4 UV
+			// loses device pixels at fractional scales. Check the original clamp because
+			// EmulateTextureShuffleAndFbmask simplifies the cached one.
+			if (scale > 1.0f && scale == scale_rt && m_conf.tex && !m_channel_shuffle &&
+				m_context->CLAMP.WMS <= CLAMP_CLAMP && m_context->CLAMP.WMT <= CLAMP_CLAMP &&
+				!m_vt.IsRealLinear() && !m_userhacks_tcoffset && !m_texture_shuffle.real_16_bit_source)
+			{
+				const GSVector4 dst = m_vt.m_min.p.xyxy(m_vt.m_max.p);
+				const GSVector4 uv = m_vt.m_min.t.xyxy(m_vt.m_max.t);
+				// An identity quad can extend beyond the framebuffer. Only covered
+				// fragments read the matching depth surface.
+				if (!target_region && (dst == uv).alltrue())
+				{
+					m_conf.ps.depth_at_pixel = true;
+				}
+				else if (uv.z <= (1 << m_cached_ctx.TEX0.TW) && uv.w <= (1 << m_cached_ctx.TEX0.TH))
+				{
+					const GSVector4i region = target_region ? tex->GetRegionRect() :
+						GSVector4i(0, 0, unscaled_size.x, unscaled_size.y);
+					if (GSDepthCopy::GetOffset(dst, uv, region, m_conf.tex->GetSize(), scale, m_conf.cb_ps.STRange))
+					{
+						m_conf.ps.depth_at_pixel = true;
+						m_conf.ps.region_rect = true;
+					}
+				}
+			}
 		}
 
 		// Shuffle is a 16 bits format, so aem is always required
@@ -11139,7 +11192,7 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 	m_conf.cb_ps.STScale = GSVector2(static_cast<float>(miptw) / static_cast<float>(unscaled_size.x),
 		static_cast<float>(mipth) / static_cast<float>(unscaled_size.y));
 
-	if (target_region)
+	if (target_region && !m_conf.ps.depth_at_pixel)
 	{
 		// Use texelFetch() and clamp. Subtract one because the upper bound is exclusive.
 		m_conf.cb_ps.STRange = GSVector4(tex->GetRegionRect() - GSVector4i::cxpr(0, 0, 1, 1)) * GSVector4(scale);

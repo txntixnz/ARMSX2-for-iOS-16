@@ -192,6 +192,10 @@ namespace VMManager
 	/// the file said then, both for values and for which settings the database may overwrite.
 	bool ReloadGameSettingsLayer();
 
+	/// CPU thread only. After refreshing the game layer, apply a pacing-only edit
+	/// without reapplying unrelated settings or changing the speed limiter.
+	void ApplyDynamicPacing();
+
 	/// Reloads game patches.
 	void ReloadPatches(bool reload_files, bool reload_enabled_list, bool verbose, bool verbose_if_changed);
 
@@ -270,6 +274,10 @@ namespace VMManager
 	/// sleep. Throttle() returns immediately in that case, so there is no frame deadline
 	/// to measure work against.
 	bool IsUsingVSyncForTiming();
+
+	/// While on, the frame limiter stands aside: a libretro frontend runs the game a vsync at a time, at the
+	/// game's own rate, and a second clock would only drift against it. From any thread.
+	void SetPacedByFrontend(bool paced);
 
 	/// Returns the current frame rate of the virtual machine.
 	float GetFrameRate();
@@ -432,6 +440,10 @@ namespace VMManager
 		/// Called when the internal frame rate changes.
 		void FrameRateChanged();
 
+		/// Map guest cycles to real time using the current field's limiter deadline.
+		s64 GetLimiterTicksPerFrame();
+		u64 GetLimiterFrameStart();
+
 		/// Throttles execution, or limits the frame rate.
 		void Throttle(bool vsync_start);
 
@@ -470,6 +482,7 @@ namespace VMManager
 		/// The recompiler tests run with no VM, so GetState() reads Shutdown and the EE event
 		/// test returns at its first check; a test of the event test itself sets Running.
 		void SetStateForTests(VMState state);
+		void SetLimiterForTests(LimiterModeType mode, float speed);
 #endif
 	} // namespace Internal
 } // namespace VMManager

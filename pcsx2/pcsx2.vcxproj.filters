@@ -707,6 +707,9 @@
     <ClCompile Include="GS.cpp">
       <Filter>System\Ps2\GS\GIF</Filter>
     </ClCompile>
+    <ClCompile Include="GSPace.cpp">
+      <Filter>System\Ps2\GS\GIF</Filter>
+    </ClCompile>
     <ClCompile Include="MTGS.cpp">
       <Filter>System\Ps2\GS\GIF</Filter>
     </ClCompile>
@@ -1101,6 +1104,12 @@
       <Filter>System\Ps2\GS</Filter>
     </ClCompile>
     <ClCompile Include="CDVD\ChdFileReader.cpp">
+      <Filter>System\ISO</Filter>
+    </ClCompile>
+    <ClCompile Include="CDVD\ChdWriter.cpp">
+      <Filter>System\ISO</Filter>
+    </ClCompile>
+    <ClCompile Include="CDVD\ChdWriterImage.cpp">
       <Filter>System\ISO</Filter>
     </ClCompile>
     <ClCompile Include="GS\Renderers\DX11\GSDevice11.cpp">
@@ -2000,6 +2009,9 @@
     <ClInclude Include="CDVD\ChdFileReader.h">
       <Filter>System\ISO</Filter>
     </ClInclude>
+    <ClInclude Include="CDVD\ChdWriter.h">
+      <Filter>System\ISO</Filter>
+    </ClInclude>
     <ClInclude Include="CDVD\CsoFileReader.h">
       <Filter>System\ISO</Filter>
     </ClInclude>
@@ -2216,6 +2228,18 @@
     <ClInclude Include="GS\GSExtra.h">
       <Filter>System\Ps2\GS</Filter>
     </ClInclude>
+    <ClInclude Include="GS\GSFieldShow.h">
+      <Filter>System\Ps2\GS</Filter>
+    </ClInclude>
+    <ClInclude Include="GS\PanelClock.h">
+      <Filter>System\Ps2\GS</Filter>
+    </ClInclude>
+    <ClInclude Include="GS\PanelRequest.h">
+      <Filter>System\Ps2\GS</Filter>
+    </ClInclude>
+    <ClInclude Include="GS\PanelWorkClock.h">
+      <Filter>System\Ps2\GS</Filter>
+    </ClInclude>
     <ClInclude Include="GS\GSGL.h">
       <Filter>System\Ps2\GS</Filter>
     </ClInclude>
@@ -2409,6 +2433,9 @@
       <Filter>System\Ps2\GS\Renderers\Common</Filter>
     </ClInclude>
     <ClInclude Include="GS\Renderers\Common\GSDevice.h">
+      <Filter>System\Ps2\GS\Renderers\Common</Filter>
+    </ClInclude>
+    <ClInclude Include="GS\Renderers\Common\LibretroHandoff.h">
       <Filter>System\Ps2\GS\Renderers\Common</Filter>
     </ClInclude>
     <ClInclude Include="GS\Renderers\Common\GSHeadlessPresent.h">
@@ -2668,6 +2695,9 @@
       <Filter>System\Ps2\GS\Renderers\Vulkan</Filter>
     </ClInclude>
     <ClInclude Include="GS\Renderers\Vulkan\VKSwapChain.h">
+      <Filter>System\Ps2\GS\Renderers\Vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="GS\Renderers\Vulkan\VKPanelPolicy.h">
       <Filter>System\Ps2\GS\Renderers\Vulkan</Filter>
     </ClInclude>
     <ClInclude Include="ps2\pgif.h">
@@ -3211,6 +3241,9 @@
     </ClInclude>
     <ClInclude Include="GS\Renderers\Null\GSNullDeviceProfile.h">
       <Filter>System\Ps2\GS\Renderers\Null</Filter>
+    </ClInclude>
+    <ClInclude Include="GSPace.h">
+      <Filter>Misc</Filter>
     </ClInclude>
     <ClInclude Include="MTGS.h">
       <Filter>Misc</Filter>

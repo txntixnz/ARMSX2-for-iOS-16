@@ -2,9 +2,13 @@ add_pcsx2_test(core_test
 	chd_writer_tests.cpp
 	ee_fpu_regfile_tests.cpp
 	gif_tag_analyze_tests.cpp
+	gs_finish_tests.cpp
+	gs_pacing_io_tests.cpp
 	soundtouch_crosscorr_tests.cpp
 	gif_path_buffer_tests.cpp
 	mtvu_path1_tests.cpp
+	vsync_packet_tests.cpp
+	vk_panel_policy_tests.cpp
 	gif_room_wait_tests.cpp
 	ee_clamp_mode_tests.cpp
 	vu_clamp_mode_tests.cpp
@@ -48,6 +52,7 @@ add_pcsx2_test(core_test
 	placement_host_view_tests.cpp
 	placement_wait_policy_tests.cpp
 	trigger_rest_deadzone_tests.cpp
+	libretro_handoff_tests.cpp
 	shared_word_tests.cpp
 	audio_stream_tests.cpp
 	IopThreadTestSupport.h
@@ -76,7 +81,7 @@ set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFIN
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
 
 # The path-1 tests open the GS thread with the null renderer, which loads its fonts from the source tree.
-set_source_files_properties(mtvu_path1_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+set_source_files_properties(mtvu_path1_tests.cpp vsync_packet_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
 
 # The embedded-resources test compares the renderer's shader text with the file in the source tree.

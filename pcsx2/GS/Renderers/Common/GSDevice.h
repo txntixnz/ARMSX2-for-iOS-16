@@ -893,6 +893,9 @@ struct alignas(16) GSHWDrawConfig
 				// GS walk lights, and takes their colour, fog and AA1 coverage from the line's record
 				// instead of the vertex colour (GSLineRuns::ConvertQuads). Discards.
 				u32 line_rule : 1;
+
+				// One-to-one depth shuffle. With region_rect, STRange.xy is a signed pixel offset.
+				u32 depth_at_pixel : 1;
 			};
 
 			struct
@@ -2112,6 +2115,12 @@ public:
 
 	/// Returns the graphics API used by this device.
 	virtual RenderAPI GetRenderAPI() const = 0;
+
+	/// A paced transfer may defer submission to a pass boundary or the end of queued work.
+	virtual void EndPacingChain() {}
+	virtual bool HasPendingPacingChain() const { return false; }
+	virtual void SubmitPacingChain() {}
+	virtual void ResetPacing() {}
 
 	/// Returns true if we have a window we're rendering into.
 	virtual bool HasSurface() const = 0;

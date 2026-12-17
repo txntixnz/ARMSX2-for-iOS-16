@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "Common.h"
+#include "GSPace.h"
 #include "R3000A.h"
 #include "Counters.h"
 #include "EECycleRateSampler.h"
@@ -59,6 +60,36 @@ static bool IsProgressiveVideoMode()
 	// Also see "isReallyInterlaced()" in GSState.cpp
 	return !(*(u32*)PS2GS_BASE(GS_SYNCV) & 0x1) || !(*(u32*)PS2GS_BASE(GS_SMODE1) & 0x6000);
 }
+
+// From the vblank start to CSR's change of field.
+static bool s_field_swap_due = false;
+
+static void SwapField(tGS_CSR& csr)
+{
+	if (IsProgressiveVideoMode())
+		csr.SetField();
+	else
+		csr.SwapField();
+}
+
+u32 rcntGetNextFieldCSR(bool registers_are_older)
+{
+	tGS_CSR csr = CSRreg;
+	if (s_field_swap_due)
+		SwapField(csr);
+	// SMODE2: INT and FFMD.
+	const bool single_fields = (*(u32*)PS2GS_BASE(GS_SMODE2) & 3) == 3;
+	if (registers_are_older && single_fields && !IsProgressiveVideoMode() && !GSSMODE1reg.SINT)
+		csr.SwapField();
+	return csr._u32;
+}
+
+#ifdef PCSX2_RECOMPILER_TESTS
+void SetFieldSwapDueForTest(bool due)
+{
+	s_field_swap_due = due;
+}
+#endif
 
 void rcntReset(int index)
 {
@@ -174,6 +205,7 @@ void rcntInit()
 	int i;
 
 	g_FrameCount = 0;
+	s_field_swap_due = false;
 
 	std::memset(counters, 0, sizeof(counters));
 
@@ -439,10 +471,19 @@ static bool RetimeVSync(bool force)
 	return false;
 }
 
-void UpdateVSyncRate(bool force)
+void UpdateVSyncRate()
 {
-	if (RetimeVSync(force))
+	if (RetimeVSync(false))
 		VMManager::Internal::FrameRateChanged();
+}
+
+void ResetVSyncRate()
+{
+	// A different video rate can suspend pacing. Discard the old holds
+	// before the limiter can reschedule them in the new EE event queue.
+	GSPace::OnShutdown();
+	RetimeVSync(true);
+	VMManager::Internal::FrameRateChanged();
 }
 
 #ifdef PCSX2_RECOMPILER_TESTS
@@ -527,6 +568,9 @@ static __fi void DoFMVSwitch()
 template <IopThreadMode M>
 static __fi void VSyncStart(u64 sCycle)
 {
+	if (GSPace::Active())
+		GSPace::OnVSyncStart(sCycle);
+
 	// End-of-frame tasks.
 	DoFMVSwitch();
 	VMManager::Internal::VSyncOnCPUThread();
@@ -535,6 +579,8 @@ static __fi void VSyncStart(u64 sCycle)
 	if (!VMManager::Internal::IsExecutionInterrupted())
 	{
 		VMManager::Internal::Throttle(true);
+		if (GSPace::PacingOn())
+			GSPace::OnLimiterDone();
 	}
 	else
 	{
@@ -548,6 +594,8 @@ static __fi void VSyncStart(u64 sCycle)
 	{
 		gsPostVsyncStart(); // MUST be after framelimit; doing so before causes funk with frame times!
 	}
+	// After that: if the packet of the field before still waited it went there, with that field's CSR.
+	s_field_swap_due = !GSSMODE1reg.SINT;
 
 	// Poll input after MTGS frame push, just in case it has to stall to catch up.
 	VMManager::Internal::PollInputOnCPUThread();
@@ -599,14 +647,13 @@ static __fi void VSyncStart(u64 sCycle)
 
 static __fi void GSVSync()
 {
+	s_field_swap_due = false;
+
 	// CSR is swapped and GS vBlank IRQ is triggered roughly 3.5 hblanks after VSync Start
 	if (GSSMODE1reg.SINT)
 		return;
 
-	if (IsProgressiveVideoMode())
-		CSRreg.SetField();
-	else
-		CSRreg.SwapField();
+	SwapField(CSRreg);
 
 	if (!CSRreg.VSINT)
 	{
@@ -620,6 +667,8 @@ template <IopThreadMode M>
 static __fi void VSyncEnd(u64 sCycle)
 {
 	EECNT_LOG("    ================  EE COUNTER VSYNC END (frame: %d)  ================", g_FrameCount);
+	gsVblankEnd(); // before the framelimit, which can sleep here
+
 	if (!VMManager::Internal::IsExecutionInterrupted())
 	{
 		VMManager::Internal::Throttle(false);
@@ -629,6 +678,9 @@ static __fi void VSyncEnd(u64 sCycle)
 		PerformanceMetrics::OnFrameWorkPaused();
 		EECycleRateSampler::OnFrameNotThrottled();
 	}
+
+	if (GSPace::PacingOn())
+		GSPace::OnVSyncEnd(sCycle);
 
 	if (EmuConfig.GS.AdvancedFrameDisplay)
 	{

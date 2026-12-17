@@ -471,6 +471,9 @@ open class MainActivityRuntime : ComponentActivity() {
          *  second-display panel shows a ▶▶ marker while carrying the OSD). */
         fun isFastForwardActive(): Boolean = fastForwardToggleActive
 
+        internal fun hasSpeedOverride(): Boolean =
+            fastForwardToggleActive || slowDownToggleActive || instance?.fastForwardHold?.active == true
+
         // Latched state for the "Slow Down (toggle)" hotkey (LimiterModeType::Slomo).
         // Mutually exclusive with the fast-forward latch; blocked in RA hardcore.
         @Volatile var slowDownToggleActive = false
@@ -3336,16 +3339,10 @@ open class MainActivityRuntime : ComponentActivity() {
                 androidx.compose.runtime.LaunchedEffect(currentGame.value?.settingsKey) {
                     instance?.applyEmulationOrientation()
                 }
-                // Keep Android's high-refresh vote scoped to an active VM. PAUSED
-                // remains active because the in-game overlay is also where users
-                // toggle Low Latency Mode; clearing/re-requesting on every overlay
-                // open would cause needless display-mode churn.
                 androidx.compose.runtime.LaunchedEffect(
                     eState.value, currentGame.value?.settingsKey, surface.value
                 ) {
-                    val gameActive =
-                        eState.value == EmuState.RUNNING || eState.value == EmuState.PAUSED
-                    surface.value?.setGameActive(gameActive)
+                    surface.value?.setGameActive(eState.value == EmuState.RUNNING)
                 }
                 WindowImpl.Window {
                     if (surface.value != null) {
@@ -3606,11 +3603,14 @@ open class MainActivityRuntime : ComponentActivity() {
         fastForwardHold.start(mainKey, modifier)
         fastForwardToggleActive = false
         runCatching { NativeApp.speedhackLimitermode(ffLimiterMode()) }
+        surface.value?.applyFrameRatePreference()
     }
 
     private fun releaseFastForwardHold(key: Int) {
-        if (fastForwardHold.release(key))
+        if (fastForwardHold.release(key)) {
             runCatching { NativeApp.speedhackLimitermode(baseLimiterMode()) }
+            surface.value?.applyFrameRatePreference()
+        }
     }
 
     // Hold-BACK-to-exit (Dolphin-style) timer. Instance-scoped because
@@ -4558,6 +4558,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Fast-forward supersedes an active slow-down latch (mutually exclusive).
         if (on) slowDownToggleActive = false
         runCatching { NativeApp.speedhackLimitermode(if (on) ffLimiterMode() else baseLimiterMode()) }
+        surface.value?.applyFrameRatePreference()
         hotkeyToast(if (on) "Fast Forward ON" else "Fast Forward OFF")
     }
 
@@ -4575,6 +4576,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Slow-down supersedes an active fast-forward latch (mutually exclusive).
         if (on) fastForwardToggleActive = false
         runCatching { NativeApp.speedhackLimitermode(if (on) 2 else baseLimiterMode()) }
+        surface.value?.applyFrameRatePreference()
         hotkeyToast(if (on) "Slow Down ON (50%)" else "Slow Down OFF")
     }
 
@@ -4715,10 +4717,7 @@ open class MainActivityRuntime : ComponentActivity() {
      *  its frame-rate vote). Highest first, wrapping — one press on a 120Hz phone gives 120 → 90
      *  → 60 → 120.
      *
-     *  preferredDisplayModeId rather than Surface.setFrameRate: the surface call is a pacing HINT
-     *  the compositor is free to ignore, which is right for latency but useless as a user-facing
-     *  toggle. This is a window-level mode request, and it survives EmulationSurface's periodic
-     *  re-vote because the two feed different parts of mode selection.
+     *  While a window mode is set, EmulationSurface withdraws its automatic frame-rate hint.
      *
      *  Session-only, deliberately: it is a "right now, on this panel" control, and a persisted
      *  refresh override would follow the user onto a device whose modes don't match. */
@@ -4756,6 +4755,7 @@ open class MainActivityRuntime : ComponentActivity() {
         val next = modes[refreshModeIndex]
         runCatching {
             window.attributes = window.attributes.apply { preferredDisplayModeId = next.modeId }
+            surface.value?.applyFrameRatePreference()
         }
         hotkeyToast("Display ${Math.round(next.refreshRate)} Hz")
     }
@@ -5184,34 +5184,9 @@ open class MainActivityRuntime : ComponentActivity() {
     // was reported. InputDevice.getDevice() is a binder call and motion events arrive far too
     // often to query per event, hence the cache.
     //
-    // One pad's axes, worked out once by the AxisResolver the preview also uses. Good until the
-    // player's picks for the pad or its SonyPadLayout correction change, or Android reports a change.
-    private class PadAxes(
-        val layout: com.armsx2.input.SonyPadLayout.Layout?,
-        val pad: com.armsx2.input.AxisResolver.Device,
-        val picks: com.armsx2.input.AxisResolver.Overrides,
-    ) {
-        private val resolved = com.armsx2.input.AxisResolver.resolve(pad, picks)
-        val leftStick = resolved.leftX to resolved.leftY
-        val rightStick = resolved.rightX to resolved.rightY
-        val leftTrigger = autoTrigger(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_Z)
-        val rightTrigger = autoTrigger(MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS, MotionEvent.AXIS_RZ)
-
-        private fun autoTrigger(modern: Int, legacy: Int, raw: Int) =
-            Triple(modern, legacy, if (pad.min(raw)?.let { it >= 0f } == true) raw else -1)
-    }
-    private val padAxesCache = HashMap<Int, PadAxes>()
-    private fun padAxes(deviceId: Int): PadAxes {
-        val layout = com.armsx2.input.SonyPadLayout.layoutOf(deviceId)
-        val cached = padAxesCache[deviceId]?.takeIf { it.layout == layout }
-        val pad = cached?.pad ?: com.armsx2.input.AxisMapping.device(deviceId)
-        val picks = com.armsx2.input.AxisMapping.overrides(pad.descriptor)
-        if (cached != null && cached.picks === picks) return cached
-        return PadAxes(layout, pad, picks).also { padAxesCache[deviceId] = it }
-    }
-
-    private fun leftStickAxes(deviceId: Int): Pair<Int, Int> = padAxes(deviceId).leftStick
-    private fun rightStickAxes(deviceId: Int): Pair<Int, Int> = padAxes(deviceId).rightStick
+    // Worked out once for a pad in AxisMapping.axes.
+    private fun leftStickAxes(deviceId: Int): Pair<Int, Int> = com.armsx2.input.AxisMapping.axes(deviceId).leftStick
+    private fun rightStickAxes(deviceId: Int): Pair<Int, Int> = com.armsx2.input.AxisMapping.axes(deviceId).rightStick
 
     // Which axes carry the [left]/right trigger on this pad: LTRIGGER/RTRIGGER (modern),
     // BRAKE/GAS (older Moga, some BT mappings), or plain Z/RZ when Android has no vendor key
@@ -5221,7 +5196,7 @@ open class MainActivityRuntime : ComponentActivity() {
     // no such fallback, so on those pads LT was read by nothing at all. One resolver for capture
     // AND gameplay, so a bind can't capture an axis gameplay doesn't read.
     private fun triggerAxes(deviceId: Int, left: Boolean): Triple<Int, Int, Int> =
-        padAxes(deviceId).let { if (left) it.leftTrigger else it.rightTrigger }
+        com.armsx2.input.AxisMapping.axes(deviceId).let { if (left) it.leftTrigger else it.rightTrigger }
 
     /** 0..1 travel on the [left]/right trigger — highest of the candidate axes, negatives
      *  clamped (some pads idle an unused trigger axis at -1). Returns **-1 when the pad has no
@@ -5229,13 +5204,13 @@ open class MainActivityRuntime : ComponentActivity() {
      *  Controller sends L2/R2 as key events only, and reading its absent axes as 0.0 once wrote
      *  "released" every motion event, cancelling a held R2 whenever the stick moved. */
     private fun triggerTravel(ev: MotionEvent, left: Boolean): Float {
-        // A user-chosen axis (e.g. RZ, which rests at -1 on many pads) may be SIGNED. Normalise it
+        // A user-chosen axis, or an Xbox clone's Z/RZ, may be SIGNED (resting at -1). Normalise it
         // from its own reported range so rest reads 0 and full press reads 1 — the same 0..1 travel
-        // the auto-detected trigger axes give. A pick the pad does not have falls through to those.
-        val axes = padAxes(ev.deviceId)
-        val pick = if (left) axes.picks.leftTrigger else axes.picks.rightTrigger
-        if (axes.pad.has(pick))
-            return com.armsx2.input.AxisResolver.normalizeTrigger(ev.getAxisValue(pick), axes.pad.ranges[pick])
+        // the other trigger axes give. A pick the pad does not have falls through to those.
+        val axes = com.armsx2.input.AxisMapping.axes(ev.deviceId)
+        val scaled = if (left) axes.leftScaledTrigger else axes.rightScaledTrigger
+        if (scaled != com.armsx2.input.AxisResolver.AUTO)
+            return com.armsx2.input.AxisResolver.normalizeTrigger(ev.getAxisValue(scaled), axes.pad.ranges[scaled])
         val (a, b, c) = triggerAxes(ev.deviceId, left)
         if (!deviceHasTriggerAxis(ev.deviceId, left))
             return -1f
@@ -5621,7 +5596,7 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleLibraryControllerMotion(ev: MotionEvent): Boolean {
-        val scrollY = uiScrollValue(ev.getAxisValue(MotionEvent.AXIS_RZ))
+        val scrollY = uiScrollValue(ev.getAxisValue(rightStickAxes(ev.deviceId).second))
         handleControllerUiScroll(scrollY)
 
         // Accept BOTH the left stick and the D-pad (HAT axis on this hardware) so
@@ -5656,7 +5631,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // HAT axis (not KEYCODE_DPAD_*); the stick is AXIS_X/Y. The adjust
         // skip/stuck bug was in the settings registry (now fixed), not the input
         // layer, so the stick is safe to use again. Right stick scrolls lists.
-        handleControllerUiScroll(uiScrollValue(ev.getAxisValue(MotionEvent.AXIS_RZ)))
+        handleControllerUiScroll(uiScrollValue(ev.getAxisValue(rightStickAxes(ev.deviceId).second)))
 
         val (leftX, leftY) = leftStickAxes(ev.deviceId)
         val (stickDx, stickDy) = uiDominantStickDirection(
@@ -6145,6 +6120,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 fastForwardToggleActive = !fastForwardToggleActive
                 val on = fastForwardToggleActive
                 runCatching { NativeApp.speedhackLimitermode(if (on) ffLimiterMode() else baseLimiterMode()) }
+                surface.value?.applyFrameRatePreference()
                 hotkeyToast(if (on) "Fast Forward ON" else "Fast Forward OFF")
             }
             ControllerMappings.SysHotkey.GYRO_TOGGLE -> toggleGyro()
@@ -6473,19 +6449,19 @@ open class MainActivityRuntime : ComponentActivity() {
     private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId)
-            padAxesCache.remove(deviceId)
+            com.armsx2.input.AxisMapping.forget(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceChanged(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId)
             triggerAxisKeys.forgetDevice(deviceId)
-            padAxesCache.remove(deviceId)
+            com.armsx2.input.AxisMapping.forget(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceRemoved(deviceId: Int) {
             com.armsx2.input.SonyPadLayout.forget(deviceId, removed = true)
             triggerAxisKeys.forgetDevice(deviceId)
-            padAxesCache.remove(deviceId)
+            com.armsx2.input.AxisMapping.forget(deviceId)
             com.armsx2.input.PadRouter.forgetDevice(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }

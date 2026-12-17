@@ -3,17 +3,19 @@
 
 #include "Counters.h"
 #include "Common.h"
+#include "GSPace.h"
 #include "Config.h"
 #include "Gif_Unit.h"
 #include "MTGS.h"
 #include "VMManager.h"
-#include "common/ARCADE.h"
 #include "IopThread/SharedWord.h"
 
 #include <list>
+#include <utility>
 
 alignas(16) u8 g_RealGSMem[Ps2MemSize::GSregs];
 static bool s_GSRegistersWritten = false;
+static bool s_display_written = false; // the same, in this field
 
 // gsVideoMode is written here, on the EE thread, and read by GetVerticalFrequency from other threads
 // (the IOP thread's cdvdVsync, the GS thread's frame rate), so these stores and that load are relaxed
@@ -21,7 +23,7 @@ static bool s_GSRegistersWritten = false;
 void gsSetVideoMode(GS_VideoMode mode)
 {
 	SharedWord::StoreRelaxed(gsVideoMode, mode);
-	UpdateVSyncRate(false);
+	UpdateVSyncRate();
 }
 
 // Make sure framelimiter options are in sync with GS capabilities.
@@ -30,18 +32,21 @@ void gsReset()
 	MTGS::ResetGS(true);
 	SharedWord::StoreRelaxed(gsVideoMode, GS_VideoMode::Uninitialized);
 	std::memset(g_RealGSMem, 0, sizeof(g_RealGSMem));
-	UpdateVSyncRate(true);
+	ResetVSyncRate();
 }
 
 static __fi void gsCSRwrite( const tGS_CSR& csr )
 {
 	if (csr.RESET) {
 		GUNIT_WARN("GUNIT_WARN: csr.RESET");
+		// A vsync packet that waits has the registers of before the reset.
+		MTGS::SendVsync();
 		//Console.Warning( "csr.RESET" );
 		//gifUnit.Reset(true); // Don't think gif should be reset...
 		gifUnit.gsSIGNAL.queued = false;
 		gifUnit.gsFINISH.gsFINISHFired = true;
 		gifUnit.gsFINISH.gsFINISHPending = false;
+		GSPace::CancelFinish();
 		// Privilage registers also reset.
 		std::memset(g_RealGSMem, 0, sizeof(g_RealGSMem));
 		GSIMR.reset();
@@ -76,13 +81,11 @@ static __fi void gsCSRwrite( const tGS_CSR& csr )
 			gifUnit.Execute(false, true); // Resume paused transfers
 	}
 
-	if (csr.FINISH)	{
+	if (csr.FINISH)
+	{
+		// Acknowledge the last completion. A FINISH still waiting for drawing survives this write.
 		CSRreg.FINISH = false;
-		gifUnit.gsFINISH.gsFINISHFired = false; //Clear the previously fired FINISH (YS, Indiecar 2005, MGS3)
-		// On an arcade board, clearing the status bit does not cancel a FINISH still queued behind the
-		// draw delay (GS->EE readback).
-		if (!Arcade::IsActive())
-			gifUnit.gsFINISH.gsFINISHPending = false;
+		gifUnit.gsFINISH.gsFINISHFired = false;
 	}
 	if(csr.HSINT)	CSRreg.HSINT	= false;
 	if(csr.VSINT)	CSRreg.VSINT	= false;
@@ -189,7 +192,10 @@ void gsWrite64_generic( u32 mem, u64 value )
 
 void gsWrite64_page_00( u32 mem, u64 value )
 {
-	s_GSRegistersWritten |= (mem == GS_DISPFB1 || mem == GS_DISPFB2 || mem == GS_PMODE);
+	if (mem == GS_DISPFB1 || mem == GS_DISPFB2 || mem == GS_PMODE)
+		s_GSRegistersWritten = s_display_written = true;
+	const bool swap = (mem == GS_DISPFB1 || mem == GS_DISPFB2) &&
+		((GSRegDISPFB&)value).FBP != ((GSRegDISPFB*)PS2GS_BASE(mem))->FBP;
 	bool reqUpdate = false;
 	if (mem == GS_SMODE1 || mem == GS_SMODE2)
 	{
@@ -199,8 +205,10 @@ void gsWrite64_page_00( u32 mem, u64 value )
 
 	gsWrite64_generic( mem, value );
 
+	if (swap)
+		MTGS::NoteDisplaySwap();
 	if (reqUpdate)
-		UpdateVSyncRate(false);
+		UpdateVSyncRate();
 }
 
 void gsWrite64_page_01( u32 mem, u64 value )
@@ -278,6 +286,8 @@ __fi u8 gsRead8(u32 mem)
 		case GS_SIGLBLID:
 			return *(u8*)PS2GS_BASE(mem);
 		default: // Only SIGLBLID and CSR are readable, everything else mirrors CSR
+			if (GSPace::PacingOn()) [[unlikely]]
+				GSPace::OnHeldRegRead(GS_CSR);
 			return *(u8*)PS2GS_BASE(GS_CSR + (mem & 0xF));
 	}
 }
@@ -290,6 +300,8 @@ __fi u16 gsRead16(u32 mem)
 		case GS_SIGLBLID:
 			return *(u16*)PS2GS_BASE(mem);
 		default: // Only SIGLBLID and CSR are readable, everything else mirrors CSR
+			if (GSPace::PacingOn()) [[unlikely]]
+				GSPace::OnHeldRegRead(GS_CSR);
 			return *(u16*)PS2GS_BASE(GS_CSR + (mem & 0x7));
 	}
 }
@@ -303,6 +315,8 @@ __fi u32 gsRead32(u32 mem)
 		case GS_SIGLBLID:
 			return *(u32*)PS2GS_BASE(mem);
 		default: // Only SIGLBLID and CSR are readable, everything else mirrors CSR
+			if (GSPace::PacingOn()) [[unlikely]]
+				GSPace::OnHeldRegRead(GS_CSR);
 			return *(u32*)PS2GS_BASE(GS_CSR + (mem & 0xC));
 	}
 }
@@ -317,6 +331,8 @@ __fi u64 gsRead64(u32 mem)
 		case GS_SIGLBLID:
 			return *(u64*)PS2GS_BASE(mem);
 		default: // Only SIGLBLID and CSR are readable, everything else mirrors CSR
+			if (GSPace::PacingOn()) [[unlikely]]
+				GSPace::OnHeldRegRead(GS_CSR);
 			return *(u64*)PS2GS_BASE(GS_CSR + (mem & 0x8));
 	}
 }
@@ -337,9 +353,21 @@ void gsPostVsyncStart()
 {
 	//gifUnit.FlushToMTGS();  // Needed for some (broken?) homebrew game loaders
 
-	const bool registers_written = s_GSRegistersWritten;
-	s_GSRegistersWritten = false;
-	MTGS::PostVsyncStart(registers_written);
+	MTGS::PostVsyncStart(!EmuConfig.GS.AdvancedFrameDisplay);
+	s_display_written = false;
+}
+
+void gsVblankEnd()
+{
+	// The display registers of this field are in place, as a game that swaps in its vblank handler leaves them. One that
+	// swaps after the vblank has until it sends data.
+	if (s_display_written)
+		MTGS::SendVsync();
+}
+
+bool gsTakeRegistersWritten()
+{
+	return std::exchange(s_GSRegistersWritten, false);
 }
 
 bool SaveStateBase::gsFreeze()

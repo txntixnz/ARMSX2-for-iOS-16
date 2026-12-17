@@ -16,6 +16,7 @@
 #include "EECycleRateSampler.h"
 #include "FW.h"
 #include "GS.h"
+#include "GSPace.h"
 #include "GS/Renderers/Common/GSBackThreadPolicy.h"
 #include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "AutoTune/AutoTuneApplier.h"
@@ -105,6 +106,15 @@
 #include <unistd.h>
 #endif
 
+#ifdef __ANDROID__
+#include "GS/PanelClock.h"
+#include "GS/PanelWorkClock.h"
+#include <android/api-level.h>
+#include <android/choreographer.h>
+#include <android/looper.h>
+#include <chrono>
+#include <dlfcn.h>
+#endif
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
 #include <objbase.h>
@@ -264,6 +274,7 @@ static float s_target_speed = 0.0f;
 static bool s_target_speed_can_sync_to_host = false;
 static bool s_target_speed_synced_to_host = false;
 static bool s_use_vsync_for_timing = false;
+static std::atomic_bool s_paced_by_frontend{false};
 
 // Used to track play time. We use a monotonic timer here, in case of clock changes.
 static u64 s_session_resume_timestamp = 0;
@@ -328,6 +339,14 @@ VMState VMManager::GetState()
 }
 
 #ifdef PCSX2_RECOMPILER_TESTS
+void VMManager::Internal::SetLimiterForTests(LimiterModeType mode, float speed)
+{
+	s_limiter_mode = mode;
+	s_target_speed = speed;
+	s_limiter_ticks_per_frame = static_cast<s64>(GetTickFrequency() / 60);
+	s_limiter_frame_start = 1;
+}
+
 void VMManager::Internal::SetStateForTests(VMState state)
 {
 	s_state.store(state, std::memory_order_release);
@@ -344,11 +363,156 @@ void VMManager::ResetResumeTimestamp()
 	s_session_resume_timestamp = static_cast<u64>(Common::Timer::GetCurrentValue());
 }
 
+#ifdef __ANDROID__
+namespace PanelSync
+{
+	using Callback = void (*)(std::int64_t, void*);
+	struct Choreographer
+	{
+		AChoreographer* (*instance)() = nullptr;
+		void (*post)(AChoreographer*, Callback, void*) = nullptr;
+		void (*subscribe)(AChoreographer*, Callback, void*) = nullptr;
+		void (*unsubscribe)(AChoreographer*, Callback, void*) = nullptr;
+
+		static Choreographer Load()
+		{
+			if (android_get_device_api_level() < 30)
+				return {};
+			void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+			if (!lib)
+				return {};
+
+			Choreographer api;
+			api.instance = reinterpret_cast<decltype(instance)>(dlsym(lib, "AChoreographer_getInstance"));
+			api.post = reinterpret_cast<decltype(post)>(dlsym(lib, "AChoreographer_postFrameCallback64"));
+			api.subscribe = reinterpret_cast<decltype(subscribe)>(dlsym(lib, "AChoreographer_registerRefreshRateCallback"));
+			api.unsubscribe = reinterpret_cast<decltype(unsubscribe)>(dlsym(lib, "AChoreographer_unregisterRefreshRateCallback"));
+			if (!api.instance || !api.post || !api.subscribe || !api.unsubscribe)
+			{
+				dlclose(lib);
+				return {};
+			}
+			// Keep the library loaded for the lifetime of posted callbacks.
+			return api;
+		}
+	};
+
+	struct Beat
+	{
+		AChoreographer* owner = nullptr;
+		std::uintptr_t generation = 0;
+		s64 mode = 0, stamp = 0;
+		PanelClock clock;
+		WorkClock work;
+	};
+
+	static thread_local Beat beat;
+	static const Choreographer& Api()
+	{
+		static const Choreographer api = Choreographer::Load();
+		return api;
+	}
+
+	// Frame posts cannot be cancelled. A late callback carries a number,
+	// never a reference to the VM or to a retired registration.
+	static bool Live(void* token)
+	{
+		return beat.owner && beat.generation == reinterpret_cast<std::uintptr_t>(token);
+	}
+
+	static void Tick(std::int64_t stamp, void* token)
+	{
+		if (!Live(token))
+			return;
+		beat.stamp = stamp;
+		Api().post(beat.owner, Tick, token);
+	}
+
+	static void Refresh(std::int64_t mode, void* token)
+	{
+		if (!Live(token) || beat.mode == mode)
+			return;
+		request.Invalidate();
+		beat.mode = mode;
+		beat.stamp = 0;
+	}
+
+	static void Stop()
+	{
+		request.Invalidate();
+		if (beat.owner)
+		{
+			AChoreographer* owner = beat.owner;
+			beat.owner = nullptr;
+			Api().unsubscribe(owner, Refresh, reinterpret_cast<void*>(beat.generation));
+			beat.clock = {};
+			beat.work.reset();
+			beat.mode = beat.stamp = 0;
+		}
+	}
+
+	static bool Eligible()
+	{
+		const auto& gs = EmuConfig.GS;
+		return VMManager::GetState() == VMState::Running && s_limiter_mode == LimiterModeType::Nominal &&
+			s_target_speed == 1.0f && !s_target_speed_synced_to_host && !EmuConfig.EmulationSpeed.SyncToHostRefreshRate &&
+			!VMManager::IsUsingVSyncForTiming() && !gs.LsfgEnabled && gs.VsyncQueueSize > 0 &&
+			(gs.Renderer == GSRendererType::VK || gs.Renderer == GSRendererType::Auto) &&
+			!GSGetManualFrameSkip() && !GSGetMaxPresentInterval() &&
+			PanelClock::Matches(display_rate.load(std::memory_order_acquire), VMManager::GetFrameRate());
+	}
+
+	static void Retrain()
+	{
+		request.Recheck();
+		beat.clock = {};
+		beat.work.reset();
+		beat.stamp = 0;
+	}
+
+	static s64 Adjust()
+	{
+		const auto& api = Api();
+		if (!beat.owner)
+		{
+			if (!api.instance || !ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS) || !(beat.owner = api.instance()))
+				return 0;
+			void* token = reinterpret_cast<void*>(++beat.generation);
+			api.subscribe(beat.owner, Refresh, token);
+			api.post(beat.owner, Tick, token);
+		}
+
+		const auto ticket = request.Read();
+		ALooper_pollOnce(0, nullptr, nullptr, nullptr);
+		const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		const s64 sample = GetCPUTicks();
+		const double ns = 1e9 / GetTickFrequency();
+		const s64 deadline = static_cast<s64>(s_limiter_frame_start) + s_limiter_ticks_per_frame * 9 / 10;
+		const s64 target = now + std::llround((deadline - sample) * ns);
+		const s64 field = std::llround(s_limiter_ticks_per_frame * ns);
+		const s64 shift = beat.clock.step(request, ticket, beat.mode, now, beat.stamp, target, field);
+		const s64 ticks = std::llround(shift / ns);
+		if (!beat.clock.commit(request, ticket, std::llround(ticks * ns)))
+		{
+			beat.work.reset();
+			return 0;
+		}
+		s_limiter_frame_start += ticks;
+		return ticks;
+	}
+}
+#endif
+
 void VMManager::SetState(VMState state)
 {
 	// Some state transitions aren't valid.
 	const VMState old_state = s_state.load(std::memory_order_acquire);
 	pxAssert(state != VMState::Initializing && state != VMState::Shutdown);
+#ifdef __ANDROID__
+	if (state != VMState::Running)
+		PanelSync::Stop();
+#endif
 	SetTimerResolutionIncreased(state == VMState::Running);
 	s_state.store(state, std::memory_order_release);
 
@@ -906,10 +1070,36 @@ void VMManager::ReloadInputBindings(bool force)
 	LoadInputBindings(*si, lock);
 }
 
+// Caller holds the settings lock. A saved trial has the same key as a manual
+// setting. Its Change record identifies who put the current value there.
+static bool GovernorClaim(bool pacing)
+{
+	const auto key = AutoTune::KeyForLever(AutoTuneLever::EeGovernor);
+	const SettingsInterface* game = Host::Internal::GetGameSettingsLayer();
+	const SettingsInterface* trial = Host::Internal::GetAutoTuneSettingsLayer();
+	if (!pacing)
+		return (game && game->ContainsValue(key.section, key.key)) || (trial && trial->ContainsValue(key.section, key.key));
+
+	if (!game || !game->GetBoolValue(key.section, key.key, false))
+		return false;
+	for (const AutoTune::Change& change : AutoTune::ReadChanges(*game))
+	{
+		if (change.lever == AutoTuneLever::EeGovernor && change.section == key.section && change.key == key.key &&
+			AutoTune::SameValue(change.value, "true"))
+			return false;
+	}
+	return true;
+}
+
 void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+#if defined(__ANDROID__)
+	// Android chooses presentation automatically. Ignore old VSync choices in
+	// both the base and game layers, including legacy CRC-only game files.
+	EmuConfig.GS.VsyncEnable = false;
+#endif
 
 	// A game file's UserHackOverrides replaces the base mask outright, and the
 	// player's global claims still stand here.
@@ -921,27 +1111,14 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	// below spare it, so the value survives long enough for the database to be told to
 	// leave it alone.
 	//
-	// The two cycle-rate claims come from the same read. They are key presence, not value
-	// comparison: a per-game EECycleRate equal to the global one is still an explicit
-	// per-game choice, and the dynamic governor must leave it alone.
+	// A per-game EECycleRate equal to the global one still pins the rate.
+	// The governor claim depends on the pacing decision in ApplyGameFixes.
 	EmuConfig.PerGameClaimsEECycleRate = false;
-	EmuConfig.PerGameClaimsDynamicEECycleRate = false;
 	if (const SettingsInterface* game_layer = Host::Internal::GetGameSettingsLayer())
 	{
 		const PerGameOverrides overrides = ComputePerGameOverrides(*game_layer);
 		EmuConfig.GS.UserHackOverrides |= overrides.gs_hacks;
 		EmuConfig.PerGameClaimsEECycleRate = overrides.Has(SpeedHack::EECycleRate);
-		EmuConfig.PerGameClaimsDynamicEECycleRate = overrides.Has(SpeedHack::DynamicEECycleRate);
-	}
-
-	// An auto-tune trial of the governor is the per-game key it becomes if kept: the keep writes it
-	// into the game's file, where it claims the governor over a pinned rate. The trial has to
-	// resolve the same way, or it would measure a governor the kept setting would not give.
-	if (const SettingsInterface* trial_layer = Host::Internal::GetAutoTuneSettingsLayer())
-	{
-		const AutoTune::LeverKey governor_key = AutoTune::KeyForLever(AutoTuneLever::EeGovernor);
-		if (trial_layer->ContainsValue(governor_key.section, governor_key.key))
-			EmuConfig.PerGameClaimsDynamicEECycleRate = true;
 	}
 
 	Patch::ApplyPatchSettingOverrides();
@@ -1067,12 +1244,24 @@ void VMManager::WarnAboutUnconfiguredController()
 #endif
 }
 
+// Caller holds the settings lock.
+static bool ResolveGamePacing()
+{
+	return GameDatabase::ResolveDynamicPacing(
+		GameDatabase::findGame(s_disc_serial), Host::Internal::GetGameSettingsLayer(), EmuConfig.EnableGameFixes);
+}
+
 void VMManager::ApplyGameFixes()
 {
 	// Cleared here rather than where it is set, because the setter only runs when a
 	// database entry exists. Every path out of this function has to leave the flag
 	// saying what THIS apply found, including the paths that find nothing.
 	EmuConfig.GameDBSetEECycleRate = false;
+
+	// Pacing starts at reset, before the ELF and the regular database pass. Only a game's own
+	// settings can override its default, so keep this key out of the global LoadSave path.
+	EmuConfig.Speedhacks.DynamicPacing = ResolveGamePacing();
+	EmuConfig.PerGameClaimsDynamicEECycleRate = GovernorClaim(EmuConfig.Speedhacks.DynamicPacing);
 
 	// An arcade game's own ELF comes off its dongle, after the boot program, so HasBootedELF() can stay
 	// false for the whole game. Its database entry is known from the gameid from the start, so it applies
@@ -1204,6 +1393,47 @@ void VMManager::ApplyCoreSettings()
 		ReleaseNonEssentialRuntimeResources(s_emulation_only_release_flags.load(std::memory_order_acquire));
 	AutoTune::OnSettingsApplied();
 	Placement::OnSettingsApplied();
+}
+
+// Outside the settings lock. Cancelling a trial restores the previous layer
+// value, so the switch read before cancellation can no longer be used.
+static void CancelPacedGovernorTrial()
+{
+	if (!AutoTune::CancelGovernorTrial())
+		return;
+	auto lock = Host::GetSettingsLock();
+	const auto key = AutoTune::KeyForLever(AutoTuneLever::EeGovernor);
+	EmuConfig.Speedhacks.DynamicEECycleRate = Host::GetSettingsInterface()->GetBoolValue(key.section, key.key, false);
+}
+
+void VMManager::ApplyDynamicPacing()
+{
+	pxAssert(Internal::IsOnCPUThread());
+	if (!HasValidVM())
+		return;
+
+	bool enabled, claim;
+	{
+		auto lock = Host::GetSettingsLock();
+		enabled = ResolveGamePacing();
+		claim = GovernorClaim(enabled);
+	}
+	const bool pacing_changed = enabled != EmuConfig.Speedhacks.DynamicPacing;
+	if (!pacing_changed && claim == EmuConfig.PerGameClaimsDynamicEECycleRate)
+		return;
+
+	IopThread::VmHold iop_hold;
+	if (THREAD_VU1)
+		vu1Thread.WaitVU();
+	if (MTGS::IsOpen())
+		MTGS::WaitGS(false);
+	EmuConfig.Speedhacks.DynamicPacing = enabled;
+	EmuConfig.PerGameClaimsDynamicEECycleRate = claim;
+	if (enabled)
+		CancelPacedGovernorTrial();
+	EECycleRateSampler::OnLifecycleReset("dynamic pacing");
+	if (pacing_changed)
+		GSPace::OnSettingsChanged();
 }
 
 bool VMManager::ReloadGameSettings()
@@ -2486,6 +2716,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	IopThread::SyncThread();
 
 	hwReset();
+	GSPace::OnBoot();
 
 	Console.WriteLn("VM subsystems initialized in %.2f ms", init_timer.GetTimeMilliseconds());
 	s_state.store(VMState::Paused, std::memory_order_release);
@@ -2531,6 +2762,9 @@ static void RestoreLimiterTimerSlack();
 
 void VMManager::Shutdown(bool save_resume_state)
 {
+#ifdef __ANDROID__
+	PanelSync::Stop();
+#endif
 	// we'll probably already be stopping (this is how Qt calls shutdown),
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
 	s_state.store(VMState::Stopping, std::memory_order_release);
@@ -2569,6 +2803,7 @@ void VMManager::Shutdown(bool save_resume_state)
 		}
 	}
 
+	GSPace::OnShutdown();
 	Autosave::OnShutdown();
 
 	// end input recording before clearing state
@@ -2671,6 +2906,9 @@ bool VMManager::RequestReset()
 
 void VMManager::Reset()
 {
+#ifdef __ANDROID__
+	PanelSync::Stop();
+#endif
 	pxAssert(HasValidVM());
 
 	// If we're running, we're probably going to be executing this at event test time,
@@ -2731,6 +2969,7 @@ void VMManager::Reset()
 	}
 
 	ResetFrameLimiter();
+	GSPace::OnBoot();
 	AutoTune::OnSceneChanged();
 	Placement::OnSceneChanged();
 
@@ -2827,12 +3066,16 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 		return false;
 	}
 
+#ifdef __ANDROID__
+	PanelSync::Retrain();
+#endif
 	Host::OnSaveStateLoading(filename);
 
 	if (!SaveState_UnzipFromDisk(filename, error))
 		return false;
 
 	Host::OnSaveStateLoaded(filename, true);
+	GSPace::OnStateLoaded();
 	PadScript::OnStateLoaded();
 	if (g_InputRecording.isActive())
 	{
@@ -3198,6 +3441,12 @@ void VMManager::UpdateTargetSpeed()
 	DevCon.WriteLn(fmt::format("Frame rate: {}, target speed: {}, target frame rate: {}, ticks per frame: {}", frame_rate, target_speed,
 		target_frame_rate, s_limiter_ticks_per_frame));
 
+#ifdef __ANDROID__
+	if (old_target_speed != target_speed || !PanelSync::Eligible())
+		PanelSync::Stop();
+	else if (old_limiter_ticks_per_frame != s_limiter_ticks_per_frame)
+		PanelSync::Retrain();
+#endif
 	if (s_target_speed != target_speed)
 	{
 		s_target_speed = target_speed;
@@ -3221,6 +3470,8 @@ void VMManager::UpdateTargetSpeed()
 	{
 		EECycleRateSampler::OnLifecycleReset("the frame limiter changed");
 	}
+	if (HasValidVM() && GSPace::Active())
+		GSPace::OnSettingsChanged();
 }
 
 bool VMManager::IsTargetSpeedAdjustedToHost()
@@ -3230,7 +3481,16 @@ bool VMManager::IsTargetSpeedAdjustedToHost()
 
 bool VMManager::IsUsingVSyncForTiming()
 {
-	return s_use_vsync_for_timing;
+	return s_use_vsync_for_timing || s_paced_by_frontend.load(std::memory_order_relaxed);
+}
+
+void VMManager::SetPacedByFrontend(bool paced)
+{
+#ifdef __ANDROID__
+	if (paced != s_paced_by_frontend.load(std::memory_order_relaxed))
+		PanelSync::request.Invalidate();
+#endif
+	s_paced_by_frontend.store(paced, std::memory_order_relaxed);
 }
 
 float VMManager::GetFrameRate()
@@ -3240,6 +3500,9 @@ float VMManager::GetFrameRate()
 
 void VMManager::ResetFrameLimiter()
 {
+#ifdef __ANDROID__
+	PanelSync::Stop();
+#endif
 	s_limiter_frame_start = GetCPUTicks();
 }
 
@@ -3260,9 +3523,37 @@ static void RestoreLimiterTimerSlack()
 }
 #endif
 
+s64 VMManager::Internal::GetLimiterTicksPerFrame()
+{
+	return s_limiter_ticks_per_frame;
+}
+
+u64 VMManager::Internal::GetLimiterFrameStart()
+{
+	return s_limiter_frame_start;
+}
+
 void VMManager::Internal::Throttle(bool vsync_start)
 {
-	if (s_target_speed == 0.0f || s_use_vsync_for_timing)
+	// The limiter's deadline means nothing across a change of who keeps time, and neither does what the
+	// cycle rate governor made of it.
+	static bool s_was_paced_by_frontend = false;
+	const bool paced_by_frontend = s_paced_by_frontend.load(std::memory_order_relaxed);
+	if (paced_by_frontend != s_was_paced_by_frontend)
+	{
+		s_was_paced_by_frontend = paced_by_frontend;
+		ResetFrameLimiter();
+		EECycleRateSampler::OnLifecycleReset("the frontend took over or gave back the frame pacing");
+		if (GSPace::Active())
+			GSPace::OnSettingsChanged();
+	}
+
+#ifdef __ANDROID__
+	const bool panel_eligible = PanelSync::Eligible();
+	if (!panel_eligible && PanelSync::beat.owner)
+		PanelSync::Stop();
+#endif
+	if (s_target_speed == 0.0f || s_use_vsync_for_timing || paced_by_frontend)
 	{
 		// Not frame-limiting this frame (unlimited / host-vsync pacing): invalidate the frame-work
 		// period so no wall-time-with-wait duration is measured.
@@ -3280,6 +3571,9 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	const u64 segment_ticks = PerformanceMetrics::OnFrameWorkSegmentComplete(iEnd, !vsync_start);
 	ScopedGuard begin_next_frame_work([]() { PerformanceMetrics::OnFrameWorkBegin(); });
 
+#ifdef __ANDROID__
+	const s64 panel_shift = (vsync_start && panel_eligible) ? PanelSync::Adjust() : 0;
+#endif
 	const u64 uExpectedEnd =
 		s_limiter_frame_start +
 		(vsync_start ? (s_limiter_ticks_per_frame * 0.9) : s_limiter_ticks_per_frame); // Compute when we would expect this frame to end, assuming everything goes perfectly perfect.
@@ -3300,6 +3594,18 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	else if (!vsync_start && sDeltaTime >= 0)
 		lateness = EECycleRateLateness::Late;
 	EECycleRateSampler::OnSegmentThrottled(segment_ticks, static_cast<u64>(s_limiter_ticks_per_frame), !vsync_start, lateness);
+
+	// Sample both segments even when dynamic pacing is off. Only its processor-late vote
+	// uses work time. Sleeping, missed fields and lag repayment use the real deadline.
+#ifdef __ANDROID__
+	const s64 work_delta = PanelSync::beat.work.sample(
+		vsync_start, segment_ticks, s_limiter_ticks_per_frame, sDeltaTime, panel_shift);
+#else
+	const s64 work_delta = sDeltaTime;
+#endif
+	if (GSPace::PacingOn() &&
+		GSPace::OnThrottle(vsync_start, sDeltaTime, work_delta, s_limiter_ticks_per_frame, uExpectedEnd, &s_limiter_frame_start))
+		return;
 
 	// If frame ran too long...
 	if (sDeltaTime >= s_limiter_ticks_per_frame)
@@ -4120,13 +4426,17 @@ bool VMManager::CpuChangeResetsCodeCaches(const Pcsx2Config& old_config, const P
 	Pcsx2Config::SpeedhackOptions speedhacks = new_config.Speedhacks;
 	speedhacks.iopThread = old_config.Speedhacks.iopThread;
 	speedhacks.DynamicEECycleRate = old_config.Speedhacks.DynamicEECycleRate;
+	speedhacks.DynamicPacing = old_config.Speedhacks.DynamicPacing;
 	return !(new_config.Cpu == old_config.Cpu && new_config.Gamefixes == old_config.Gamefixes && speedhacks == old_config.Speedhacks &&
 			 new_config.Profiler == old_config.Profiler);
 }
 
 void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 {
-	if (EmuConfig.Cpu == old_config.Cpu && EmuConfig.Gamefixes == old_config.Gamefixes &&
+	const bool governor_changed = EmuConfig.Speedhacks.DynamicEECycleRate != old_config.Speedhacks.DynamicEECycleRate ||
+		EmuConfig.Speedhacks.DynamicPacing != old_config.Speedhacks.DynamicPacing ||
+		EmuConfig.PerGameClaimsDynamicEECycleRate != old_config.PerGameClaimsDynamicEECycleRate;
+	if (!governor_changed && EmuConfig.Cpu == old_config.Cpu && EmuConfig.Gamefixes == old_config.Gamefixes &&
 		EmuConfig.Speedhacks == old_config.Speedhacks && EmuConfig.Profiler == old_config.Profiler)
 	{
 		return;
@@ -4142,7 +4452,7 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 		}
 		// The governor on or off: the player's rate back (patched in place, as the governor's own steps are) and the
 		// governor started afresh on the new setting. The code stays.
-		if (EmuConfig.Speedhacks.DynamicEECycleRate != old_config.Speedhacks.DynamicEECycleRate)
+		if (governor_changed)
 		{
 			Console.WriteLn("Updating the EE cycle-rate governor...");
 			EECycleRateSampler::OnLifecycleReset("settings apply");
@@ -4196,6 +4506,12 @@ void VMManager::CheckForGSConfigChanges(const Pcsx2Config& old_config)
 	if (EmuConfig.GS == old_config.GS)
 		return;
 
+#ifdef __ANDROID__
+	if (EmuConfig.GS.LsfgEnabled != old_config.GS.LsfgEnabled ||
+		EmuConfig.GS.VsyncQueueSize != old_config.GS.VsyncQueueSize ||
+		EmuConfig.GS.Renderer != old_config.GS.Renderer)
+		PanelSync::Stop();
+#endif
 	Console.WriteLn("Updating GS configuration...");
 
 	// We could just check whichever NTSC or PAL is appropriate for our current mode,
@@ -4203,7 +4519,7 @@ void VMManager::CheckForGSConfigChanges(const Pcsx2Config& old_config)
 	if (EmuConfig.GS.FramerateNTSC != old_config.GS.FramerateNTSC ||
 		EmuConfig.GS.FrameratePAL != old_config.GS.FrameratePAL)
 	{
-		UpdateVSyncRate(false);
+		UpdateVSyncRate();
 		UpdateTargetSpeed();
 	}
 	else if (EmuConfig.GS.VsyncEnable != old_config.GS.VsyncEnable ||
@@ -4352,8 +4668,18 @@ void VMManager::CheckForConfigChanges(const Pcsx2Config& old_config)
 
 	if (HasValidVM())
 	{
+		if (EmuConfig.Speedhacks.DynamicPacing)
+			CancelPacedGovernorTrial();
 		CheckForCPUConfigChanges(old_config);
 		CheckForEmulationSpeedConfigChanges(old_config);
+		if (EmuConfig.Speedhacks.DynamicPacing != old_config.Speedhacks.DynamicPacing)
+		{
+			// Running settings changes already drained VU1. A paused VM may
+			// have queued more work since the pause.
+			if (GetState() != VMState::Running && THREAD_VU1)
+				vu1Thread.WaitVU();
+			GSPace::OnSettingsChanged();
+		}
 		CheckForPatchConfigChanges(old_config);
 		SPU2::CheckForConfigChanges(old_config);
 		CheckForDEV9ConfigChanges(old_config);
