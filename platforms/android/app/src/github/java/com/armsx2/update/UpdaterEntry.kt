@@ -6,6 +6,7 @@ import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,6 +48,7 @@ import com.armsx2.ui.common.SettingSwitchRow
 import com.armsx2.ui.settings.controllerFocusable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -209,38 +211,24 @@ fun UpdaterEntry() {
         }
     }
 
+    // ARMSX2's own overlay, not a dialog window: a controller works it (Later under the cursor),
+    // and the notes scroll with Up and Down.
     (state as? UpdateState.Available)?.let { avail ->
-        AlertDialog(
-            onDismissRequest = { state = UpdateState.Idle },
-            title = { Text("${str("update.available")}  ${avail.version}") },
-            text = {
-                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                    Text(
-                        avail.notes.ifBlank { str("update.notesUnavailable") },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+        val install = {
+            scope.launch {
+                state = UpdateState.Downloading(0)
+                try {
+                    downloadAndInstall(context, lifecycle, avail) { pct -> state = UpdateState.Downloading(pct) }
+                    state = UpdateState.Idle
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    state = UpdateState.Error("$downloadFailedPrefix: ${e.message}")
                 }
-            },
-            confirmButton = {
-                SonyPadKeysHere()
-                TextButton(onClick = {
-                    scope.launch {
-                        state = UpdateState.Downloading(0)
-                        try {
-                            downloadAndInstall(context, lifecycle, avail) { pct -> state = UpdateState.Downloading(pct) }
-                            state = UpdateState.Idle
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            state = UpdateState.Error("$downloadFailedPrefix: ${e.message}")
-                        }
-                    }
-                }) { Text(str("update.install")) }
-            },
-            dismissButton = {
-                TextButton(onClick = { state = UpdateState.Idle }) { Text(str("action.cancel")) }
-            },
-        )
+            }
+            Unit
+        }
+        UpdateOfferOverlay(avail, str("action.cancel"), onLater = { state = UpdateState.Idle }, onInstall = install, idPrefix = "update.offer.manual")
     }
 }
 
@@ -250,19 +238,36 @@ fun UpdaterEntry() {
  * ONLY if a newer release exists — no "up to date" popup, no noise on every boot. Reuses the exact
  * check/download/install path as the manual button. Follows this package's own channel.
  */
+/**
+ * The check on launch, kept by the process rather than a window: TV mode (and DeX) reopen the app
+ * in a new window, which closed the first one mid-check (in PS2 Mode the check waits for the boot),
+ * and the new window never asked again. Whichever window is showing takes up the result.
+ */
+private object LaunchCheck {
+    var started = false
+    val state = mutableStateOf<UpdateState>(UpdateState.Idle)
+    val scope = kotlinx.coroutines.MainScope()
+}
+
 @Composable
 fun AutoUpdateGate() {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
+    var state by LaunchCheck.state
     val checkFailedPrefix = str("update.checkFailed")
     val downloadFailedPrefix = str("update.downloadFailed")
+    var progressHidden by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        if (MainActivityRuntime.prefs.getBoolean("update.checkOnLaunch", false)) {
+        // Once per start of the app, not per window (see LaunchCheck).
+        if (LaunchCheck.started) return@LaunchedEffect
+        LaunchCheck.started = true
+        if (MainActivityRuntime.prefs.getBoolean("update.checkOnLaunch", false)) LaunchCheck.scope.launch {
             val result = checkForUpdate(checkFailedPrefix)
-            if (result is UpdateState.Available) state = result  // stay silent on up-to-date / errors
+            android.util.Log.i("ARMSX2", "Update: check on launch found ${(result as? UpdateState.Available)?.version ?: result::class.simpleName}")
+            // Offered at once, in PS2 Mode before its boot plays (the boot waits for the answer).
+            if (result is UpdateState.Available) LaunchCheck.state.value = result  // silent on up-to-date / errors
         }
     }
 
@@ -271,62 +276,43 @@ fun AutoUpdateGate() {
         Ps2UpdatePrompt(state, { state = it }, I18n.get("update.downloadFailed"), later = true)
         return
     }
-    val s = state
-    if (s is UpdateState.Available || s is UpdateState.Downloading) {
-        val avail = s as? UpdateState.Available
-        AlertDialog(
-            onDismissRequest = { if (state !is UpdateState.Downloading) state = UpdateState.Idle },
-            title = {
-                Text(
-                    if (state is UpdateState.Downloading) str("update.downloading")
-                    else "${str("update.available")}  ${avail?.version.orEmpty()}",
-                )
-            },
-            text = {
-                when (val cur = state) {
-                    is UpdateState.Available -> Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
-                        Text(cur.notes.ifBlank { str("update.notesUnavailable") }, style = MaterialTheme.typography.bodySmall)
+    // ARMSX2's own overlays, not dialog windows, so a controller works them.
+    when (val s = state) {
+        is UpdateState.Available -> {
+            val install = {
+                scope.launch {
+                    state = UpdateState.Downloading(0)
+                    // Caught here: an exception left to the coroutine closes the app.
+                    state = try {
+                        downloadAndInstall(context, lifecycle, s) { pct -> state = UpdateState.Downloading(pct) }
+                        UpdateState.Idle
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        UpdateState.Error("$downloadFailedPrefix: ${e.message}")
                     }
-                    is UpdateState.Downloading -> Column {
-                        Text("${cur.pct}%", style = MaterialTheme.typography.bodySmall)
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(progress = { cur.pct / 100f }, modifier = Modifier.fillMaxWidth())
-                    }
-                    else -> {}
                 }
-            },
-            confirmButton = {
-                SonyPadKeysHere()
-                if (avail != null) {
-                    TextButton(onClick = {
-                        scope.launch {
-                            state = UpdateState.Downloading(0)
-                            // Caught here: an exception left to the coroutine closes the app.
-                            state = try {
-                                downloadAndInstall(context, lifecycle, avail) { pct -> state = UpdateState.Downloading(pct) }
-                                UpdateState.Idle
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                UpdateState.Error("$downloadFailedPrefix: ${e.message}")
-                            }
-                        }
-                    }) { Text(str("update.install")) }
-                }
-            },
-            dismissButton = {
-                if (state is UpdateState.Available) {
-                    TextButton(onClick = { state = UpdateState.Idle }) { Text(str("update.later")) }
-                }
-            },
+                Unit
+            }
+            UpdateOfferOverlay(s, str("update.later"), onLater = { state = UpdateState.Idle }, onInstall = install, idPrefix = "update.offer")
+        }
+        is UpdateState.Downloading -> if (!progressHidden) {
+            // Closing it only hides it: the download goes on, and the installer opens when it is done.
+            com.armsx2.ui.common.NotifyOverlay(
+                title = str("update.downloading"),
+                message = "${s.pct}%",
+                onDismiss = { progressHidden = true },
+                buttonLabel = str("action.close"),
+                idPrefix = "update.progress",
+            )
+        }
+        is UpdateState.Error -> com.armsx2.ui.common.NotifyOverlay(
+            title = str("update.title"),
+            message = s.msg,
+            onDismiss = { state = UpdateState.Idle },
+            idPrefix = "update.error",
         )
-    } else if (s is UpdateState.Error) {
-        AlertDialog(
-            onDismissRequest = { state = UpdateState.Idle },
-            title = { Text(str("update.title")) },
-            text = { Text(s.msg, style = MaterialTheme.typography.bodySmall) },
-            confirmButton = { SonyPadKeysHere(); TextButton(onClick = { state = UpdateState.Idle }) { Text(str("action.ok")) } },
-        )
+        else -> {}
     }
 }
 
@@ -592,27 +578,59 @@ private fun Ps2UpdatePrompt(state: UpdateState, setState: (UpdateState) -> Unit,
     }
     LaunchedEffect(state is UpdateState.Available) {
         val avail = state as? UpdateState.Available ?: return@LaunchedEffect
-        controller.dialog = com.armsx2.ui.ps2.Ps2Controller.Dialog(
-            "${I18n.get("update.available")}  ${avail.version}\n" + avail.notes.ifBlank { I18n.get("update.notesUnavailable") }.take(600),
-            listOf(
-                com.armsx2.ui.ps2.Ps2Option(I18n.get("update.install")) {
-                    scope.launch {
-                        setState(UpdateState.Downloading(0))
-                        try {
-                            downloadAndInstall(context, lifecycle, avail) { pct -> setState(UpdateState.Downloading(pct)) }
-                            setState(UpdateState.Idle)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            setState(UpdateState.Error("$downloadFailedPrefix: ${e.message}"))
-                        }
+        // As ARMSX3's XMB offers it: a page of its own, Download and Install and Later at the top,
+        // then the release notes with their pictures, as PS2 Mode's News shows a release. Down
+        // past the buttons scrolls the notes.
+        val install: () -> Unit = {
+            scope.launch {
+                setState(UpdateState.Downloading(0))
+                try {
+                    downloadAndInstall(context, lifecycle, avail) { pct -> setState(UpdateState.Downloading(pct)) }
+                    setState(UpdateState.Idle)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    setState(UpdateState.Error("$downloadFailedPrefix: ${e.message}"))
+                }
+            }
+        }
+        var installing = false
+        val blocks = com.armsx2.News.blocksFrom(avail.notes)
+        val page = com.armsx2.ui.ps2.Ps2Node.Folder(
+            "update.offer", "${I18n.get("update.available")}  ${avail.version}",
+            sub = "${I18n.get("update.currentVersion")}: ${BuildConfig.VERSION_NAME}",
+            layout = com.armsx2.ui.ps2.Ps2Layout.TEXT,
+            // Leaving the page is Later; Install leaves it too, with the download under way.
+            onClose = { if (!installing) setState(UpdateState.Idle) },
+        ) {
+            buildList {
+                add(com.armsx2.ui.ps2.Ps2Node.Action("update.offer.install", I18n.get("update.install")) {
+                    installing = true
+                    controller.back()
+                    install()
+                })
+                add(com.armsx2.ui.ps2.Ps2Node.Action("update.offer.later", I18n.get(if (later) "update.later" else "action.cancel")) {
+                    controller.back()
+                })
+                if (blocks.isEmpty()) {
+                    addAll(com.armsx2.ui.ps2.ps2Paragraphs("update.offer.notes", readableNotes(avail.notes).ifBlank { I18n.get("update.notesUnavailable") }))
+                }
+                blocks.forEachIndexed { i, block ->
+                    when (block) {
+                        is com.armsx2.News.Block.Text -> addAll(com.armsx2.ui.ps2.ps2Paragraphs("update.offer.text$i", readableNotes(block.text)))
+                        is com.armsx2.News.Block.Image -> add(
+                            com.armsx2.ui.ps2.Ps2Node.Line(
+                                "update.offer.image$i", "", com.armsx2.ui.ps2.Ps2LineStyle.IMAGE,
+                                com.armsx2.ui.ps2.Ps2Art.Image("news:${block.url}") { com.armsx2.ui.ps2.netPicture(context, block.url) },
+                            ),
+                        )
                     }
-                },
-                com.armsx2.ui.ps2.Ps2Option(I18n.get(if (later) "update.later" else "action.cancel")) { setState(UpdateState.Idle) },
-            ),
-            focus = 0,
-            onDismiss = { setState(UpdateState.Idle) },
-        )
+                }
+            }
+        }
+        // Once: PS2 Mode's lists outlive a window, so a window opened over it (TV mode) finds it there.
+        if (controller.levels.none { it.node.key == "update.offer" }) controller.open(page)
+        android.util.Log.i("ARMSX2", "Update: offer page open in PS2 Mode (${controller.levels.size} deep)")
     }
     LaunchedEffect(state is UpdateState.Downloading) {
         if (state !is UpdateState.Downloading) return@LaunchedEffect
@@ -624,4 +642,104 @@ private fun Ps2UpdatePrompt(state: UpdateState, setState: (UpdateState) -> Unit,
         }
     }
     (state as? UpdateState.Downloading)?.let { d -> controller.progress?.fraction = d.pct / 100f }
+}
+
+/**
+ * Release notes as text to read: the GitHub release body is Markdown with HTML in it (screenshots
+ * as <img> tags), which the dialogs showed as it was, link addresses and all.
+ */
+internal fun readableNotes(raw: String): String = raw
+    .replace(Regex("(?s)<!--.*?-->"), "")
+    .replace(Regex("(?s)<[^>]*>"), "")
+    .replace(Regex("!\\[[^\\]]*]\\([^)]*\\)"), "")
+    .replace(Regex("\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+    .replace(Regex("(?m)^\\s*https?://\\S+\\s*$"), "")
+    .replace(Regex("(?m)^#{1,6}\\s*"), "")
+    .replace("**", "").replace("__", "")
+    .replace(Regex("(?m)^\\s*[-*]\\s+"), "• ")
+    .replace(Regex("[ \\t]+\\n"), "\n")
+    .replace(Regex("\\n{3,}"), "\n\n")
+    .trim()
+
+/**
+ * An update on offer, in ARMSX2's own overlay (a controller works it): the release notes as News
+ * shows them, pictures and all, scrolling with Up and Down, over Later (under the cursor) and
+ * Install. ARMSX3's XMB offers it the same way.
+ */
+@Composable
+private fun UpdateOfferOverlay(
+    avail: UpdateState.Available,
+    laterLabel: String,
+    onLater: () -> Unit,
+    onInstall: () -> Unit,
+    idPrefix: String,
+) {
+    val layer = "update-offer:$idPrefix"
+    val bodyScroll = rememberScrollState()
+    val blocks = remember(avail.notes) { com.armsx2.News.blocksFrom(avail.notes) }
+    val none = str("update.notesUnavailable")
+    com.armsx2.ui.common.PadModal(
+        key = layer,
+        onDismiss = onLater,
+        initialFocusId = "$layer.later",
+        scrollState = bodyScroll,
+    ) {
+        androidx.compose.material3.Surface(
+            modifier = Modifier.padding(24.dp).widthIn(max = 560.dp),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+            tonalElevation = 6.dp,
+        ) {
+            Column(Modifier.padding(20.dp)) {
+                Text(
+                    "${str("update.available")}  ${avail.version}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                )
+                Text(
+                    "${str("update.currentVersion")}: ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    Modifier.heightIn(max = 380.dp).verticalScroll(bodyScroll),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
+                ) {
+                    if (blocks.isEmpty()) {
+                        Text(readableNotes(avail.notes).ifBlank { none }, style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    blocks.forEach { block ->
+                        when (block) {
+                            is com.armsx2.News.Block.Text -> Text(readableNotes(block.text), style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            is com.armsx2.News.Block.Image -> com.armsx2.ui.news.NotePicture(block)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(18.dp))
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp, Alignment.End),
+                ) {
+                    com.armsx2.ui.common.ConfirmButton(
+                        label = laterLabel,
+                        id = "$layer.later",
+                        onClick = onLater,
+                        container = MaterialTheme.colorScheme.surfaceVariant,
+                        content = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    com.armsx2.ui.common.ConfirmButton(
+                        label = str("update.install"),
+                        id = "$layer.install",
+                        onClick = onInstall,
+                        container = MaterialTheme.colorScheme.primaryContainer,
+                        content = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+    }
 }

@@ -1,5 +1,6 @@
 package com.armsx2.ui.emulation
 
+import androidx.compose.ui.draw.alpha
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.EaseIn
@@ -1684,6 +1685,32 @@ private fun PerformancePane(viewModel: EmulationMenuViewModel) {
     }
     MenuSwitchRow(str("perf.hack.waitLoop"), settings.cpu.waitLoop, field = "waitLoop") {
         viewModel.updateSettings { current -> current.copy(cpu = current.cpu.copy(waitLoop = it)) }
+    }
+    // Underclocking (AynClocks), above frame generation as in ARMSX3: the setting in use now, the
+    // TV's while ARMSX2 is on a TV. Only where the firmware has the clock service; elsewhere the
+    // quick menu leaves it out, and the Underclocking page in the drawer says why.
+    if (com.armsx2.runtime.AynClocks.supported) {
+        val clockModes = listOf(
+            str("underclock.off"), str("underclock.light"), str("underclock.medium"),
+            str("underclock.strong"), str("underclock.auto"),
+        )
+        val onTv = com.armsx2.runtime.TvMode.active.value || com.armsx2.runtime.TvMode.appOnTv
+        val clockMode = if (onTv) com.armsx2.runtime.AynClocks.tvMode.intValue else com.armsx2.runtime.AynClocks.mode.intValue
+        MenuCycleRow(
+            title = if (onTv) str("underclock.tvMode.label") else str("underclock.mode.label"),
+            valueLabel = clockModes[clockMode],
+        ) { step ->
+            // From the setting as it is now: a step can run before this card is composed again.
+            val now = if (onTv) com.armsx2.runtime.AynClocks.tvMode.intValue else com.armsx2.runtime.AynClocks.mode.intValue
+            val n = clockModes.size
+            val next = ((now + step) % n + n) % n
+            if (onTv) com.armsx2.runtime.AynClocks.setTvMode(next) else com.armsx2.runtime.AynClocks.setMode(next)
+        }
+        MenuSwitchRow(
+            str("underclock.notices.label"),
+            com.armsx2.runtime.AynClocks.notices.value,
+            description = str("underclock.notices.desc"),
+        ) { com.armsx2.runtime.AynClocks.setNotices(it) }
     }
     // Frame generation, in its own card: it changes what is PRESENTED rather than what is
     // emulated, so it does not belong among the speedhacks above. Github flavour only — the

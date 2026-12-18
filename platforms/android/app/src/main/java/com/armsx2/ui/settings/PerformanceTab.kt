@@ -204,7 +204,8 @@ fun PerformanceTab(state: MutableState<Settings>) {
                 label = str("perf.sustainedPerformance.label"),
                 options = listOf(str("common.off"), str("common.on")),
                 selectedIndex = if (sustained.value) 1 else 0,
-                description = str("perf.sustainedPerformance.description"),
+                description = str("perf.sustainedPerformance.description") +
+                    if (com.armsx2.runtime.AynClocks.capping()) "\n\n" + str("underclock.sustainedNote") else "",
                 onChange = {
                     val on = it == 1
                     sustained.value = on

@@ -303,6 +303,9 @@ internal fun Ps2Overlay(home: com.armsx2.ui.home.HomeViewModel, settings: com.ar
     val browserPage = underBrowser && !anyList
     val room = when {
         c.levels.isEmpty() -> Ps2Room.Kind.NONE
+        // The update offer on launch comes before the boot: nothing drawn behind it, so the scene
+        // holds (the boot plays once it is answered).
+        top?.key == "update.offer" -> Ps2Room.Kind.NONE
         top?.layout == Ps2Layout.CD || top?.layout == Ps2Layout.CD_PLAY -> Ps2Room.Kind.CD
         top?.layout == Ps2Layout.DVD || top?.layout == Ps2Layout.DVD_SETUP -> Ps2Room.Kind.NONE
         cardsPage -> Ps2Room.Kind.CARDS
@@ -1957,6 +1960,23 @@ private fun editorSpans(font: Ps2ComposeFont, e: Ps2Controller.Editing, cx: Floa
 
 // ---- dialogs and options ----
 
+// What fits between the top of the frame and the buttons: a longer message (release notes)
+// scrolls rather than running off the screen and pushing the buttons out of it.
+private const val DIALOG_MAX_LINES = 12
+
+private fun dialogLines(font: Ps2ComposeFont, d: Ps2Controller.Dialog): List<String> {
+    val all = d.message.split('\n').flatMap { wrap(font, it, 420f, 0.7f) }
+    if (all.size <= DIALOG_MAX_LINES) { d.maxScroll = 0; return all }
+    // A window on the message, Up and Down moving it; "..." at an edge says there is more that way.
+    val max = all.size - DIALOG_MAX_LINES
+    d.maxScroll = max
+    val from = d.scroll.coerceIn(0, max)
+    val shown = all.subList(from, from + DIALOG_MAX_LINES).toMutableList()
+    if (from > 0) shown[0] = "..."
+    if (from < max) shown[shown.size - 1] = "..."
+    return shown
+}
+
 /** A question or a notice, and a focused item's options, over whatever is showing. */
 @Composable
 private fun Ps2DialogLayer(font: Ps2ComposeFont) {
@@ -1970,7 +1990,7 @@ private fun Ps2DialogLayer(font: Ps2ComposeFont) {
                 detectTapGestures { p ->
                     val fx = p.x / unit; val fy = p.y / unit
                     if (d != null) {
-                        val lines = d.message.split('\n').flatMap { wrap(font, it, 420f, 0.7f) }
+                        val lines = dialogLines(font, d)
                         val by = 200f + lines.size * 13f + 20f
                         if (fy in by - 6f..by + 34f) {
                             val i = buttonAt(font, d.buttons.map { it.title }, fx)
@@ -1987,7 +2007,7 @@ private fun Ps2DialogLayer(font: Ps2ComposeFont) {
             Canvas(Modifier.fillMaxSize()) {
                 if (d != null) {
                     drawRect(Color.Black.copy(alpha = 0.55f))
-                    val lines = d.message.split('\n').flatMap { wrap(font, it, 420f, 0.7f) }
+                    val lines = dialogLines(font, d)
                     val top = 200f - lines.size * 13f
                     for ((k, line) in lines.withIndex()) ps2TextCentred(font, line, 320f, top + k * 26f, unit, Ps2Colors.Text, 0.7f)
                     val by = 200f + lines.size * 13f + 20f
