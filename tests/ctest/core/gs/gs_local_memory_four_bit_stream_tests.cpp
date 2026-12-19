@@ -322,6 +322,40 @@ namespace
 	// By hand: the rule on the smallest transfers that show it.
 	// ---------------------------------------------------------------------------------------------------------------
 
+	// The swizzle table repeats every 2048 columns. The transfer cursor still counts every pixel.
+	TEST_F(GSLocalMemoryFourBitStream, WideRowsWrapTheColumnAndKeepTheAbsoluteCursor)
+	{
+		for (const Geometry& g : {
+				 Geometry{PSMT4, 0x80, 32, 2046, 3, 2054, 3},
+				 Geometry{PSMT4, 0x80, 32, 2047, 3, 2053, 3},
+				 Geometry{PSMT4HL, 0x80, 16, 2047, 3, 2053, 3},
+				 Geometry{PSMT4HH, 0x80, 16, 2047, 3, 2053, 3}})
+		{
+			const auto bytes = RandomBytes(g.Total());
+			LayGround(*m_model);
+			for (int n = 0; n < g.w * g.h; n++)
+				WriteNibble(*m_model, g, (g.x0 + n % g.w) & 2047, g.y0 + n / g.w,
+					(bytes[n / 2] >> ((n & 1) * 4)) & 15);
+
+			for (bool split : {false, true})
+			{
+				SCOPED_TRACE(g.Describe());
+				LayGround(*m_mem);
+				Transfer t(*m_mem, g);
+				if (split)
+				{
+					t.Deliver(bytes.data(), 1025);
+					EXPECT_EQ(t.Tx(), g.x0 + 2050);
+					EXPECT_EQ(t.Ty(), g.y0);
+				}
+				t.Deliver(bytes.data() + t.Delivered(), bytes.size() - t.Delivered());
+				EXPECT_EQ(t.Tx(), g.x0);
+				EXPECT_EQ(t.Ty(), g.y0 + g.h);
+				EXPECT_EQ(FirstDifference(*m_mem, *m_model), "");
+			}
+		}
+	}
+
 	TEST_F(GSLocalMemoryFourBitStream, AnOddWidthRowHandsTheOtherHalfOfItsLastByteToTheNextRow)
 	{
 		for (const u32 psm : kFourBitPsms)
@@ -620,5 +654,43 @@ namespace
 	TEST_F(GSLocalMemoryFourBitStream, EveryEvenWidthPSMT4TransferIncludingTheOddStartXOfTheWideOnesIsPinned)
 	{
 		EXPECT_EQ(EvenWidthHash(PSMT4), 934949934108528768ull) << "PSMT4";
+	}
+
+	// Check only the host buffer bounds. The console rows above describe uploads.
+	TEST_F(GSLocalMemoryFourBitStream, DownloadRespectsByteLimit)
+	{
+		std::memset(m_mem->m_vm8, 0, GSLocalMemory::m_vmsize);
+		for (const u32 psm : kFourBitPsms)
+		{
+			for (const int width : {1, 2, 3, 6})
+			{
+				const Geometry g{psm, 0, BwFor(psm, 1), 3, 1, width, 6 / width};
+				SCOPED_TRACE(g.Describe());
+				GIFRegBITBLTBUF blit = {};
+				blit.SPSM = psm;
+				blit.SBW = g.bw;
+				GIFRegTRXPOS pos = {};
+				pos.SSAX = g.x0;
+				pos.SSAY = g.y0;
+				GIFRegTRXREG reg = {};
+				reg.RRW = width;
+				reg.RRH = g.h;
+
+				for (const int len : {1, 3})
+				{
+					SCOPED_TRACE(len);
+					int x = g.x0;
+					int y = g.y0;
+					// Allow space for one byte per pixel even on an overrun.
+					u8 bytes[8];
+					std::memset(bytes, 0xa5, sizeof(bytes));
+					m_mem->ReadImageX(x, y, bytes + 1, len, blit, pos, reg);
+					EXPECT_EQ(bytes[0], 0xa5);
+					EXPECT_EQ(bytes[1], 0);
+					for (size_t i = 1 + len; i < sizeof(bytes); i++)
+						EXPECT_EQ(bytes[i], 0xa5) << i;
+				}
+			}
+		}
 	}
 } // namespace

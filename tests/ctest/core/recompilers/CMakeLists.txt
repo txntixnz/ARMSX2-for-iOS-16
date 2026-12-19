@@ -23,6 +23,7 @@ add_pcsx2_test(recompiler_tests
 	iop_alu_tests.cpp
 	iop_jit_fuzz_tests.cpp
 	iop_shift_tests.cpp
+	ps1_cd_tests.cpp
 	iop_muldiv_tests.cpp
 	iop_loadstore_tests.cpp
 	iop_load_fastpath_tests.cpp
@@ -112,6 +113,7 @@ add_pcsx2_test(recompiler_tests
 	ee_rec_unaligned_store_tests.cpp
 	ee_timer_count_read_race_tests.cpp
 	rcnt_vsync_rate_tests.cpp
+	tlb_restore_tests.cpp
 	vtlb_get_guest_address_tests.cpp
 	vif_unpack_dynarec_tests.cpp
 	vif_unpack_sweep_tests.cpp

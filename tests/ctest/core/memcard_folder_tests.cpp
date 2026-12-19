@@ -20,6 +20,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -220,6 +221,63 @@ namespace
 		TestCard m_card;
 	};
 } // namespace
+
+TEST_F(FolderCardTest, ImportsCompactAndRawCards)
+{
+	for (const u32 stride : {512u, 528u})
+	{
+		const u32 size = FolderMemoryCard::TotalPages * stride;
+		std::vector<u8> source(size, 0xff);
+		for (u32 page = 0; page < FolderMemoryCard::TotalPages; page++)
+			m_card.ReadPage(page, source.data() + page * stride);
+
+		const fs::path dest = m_temp.Path() / std::to_string(stride);
+		TestCard imported;
+		imported.Open(dest.string(), {"", true, MemoryCardType::Folder}, 0, false, "", true);
+		ASSERT_TRUE(FileMcd_CopyToFolder(imported, source, [](u32) {}));
+		imported.Close();
+		EXPECT_FALSE(fs::exists(dest));
+
+		imported.Open(dest.string(), {"", true, MemoryCardType::Folder}, 0, false, "");
+		ASSERT_TRUE(imported.IsPresent());
+		u32 copied = 0;
+		ASSERT_TRUE(FileMcd_CopyToFolder(imported, source, [&](u32 n) { copied = n; }));
+		EXPECT_EQ(copied, size);
+		imported.Close();
+		EXPECT_EQ(ReadHostFile(dest / SAVE_DIR / "a.bin"), std::string(FILE_SIZE, '\x11'));
+	}
+}
+
+TEST_F(FolderCardTest, RejectsImportDuringABlockRewrite)
+{
+	std::vector<u8> source(FolderMemoryCard::TotalSizeRaw, 0xff);
+	for (u32 page = 0; page < FolderMemoryCard::TotalPages; page++)
+		m_card.ReadPage(page, source.data() + page * FolderMemoryCard::PageSizeRaw);
+
+	const u32 block = m_card.BlockOfDataCluster(kFileCluster);
+	constexpr u32 backup2 = 1022;
+	std::memcpy(source.data() + backup2 * FolderMemoryCard::BlockSizeRaw, &block, sizeof(block));
+
+	const fs::path dest = m_temp.Path() / "interrupted";
+	TestCard imported;
+	for (const bool simulate : {true, false})
+	{
+		imported.Open(dest.string(), {"", true, MemoryCardType::Folder}, 0, false, "", simulate);
+		ASSERT_TRUE(imported.IsPresent());
+		EXPECT_FALSE(FileMcd_CopyToFolder(imported, source, [](u32) {})) << "simulate = " << simulate;
+		imported.Close(false);
+		if (simulate)
+			EXPECT_FALSE(fs::exists(dest));
+	}
+}
+
+TEST_F(FolderCardTest, RejectsPartialImportBeforeWriting)
+{
+	const std::vector<u8> source(2 * 528 - 1);
+	EXPECT_FALSE(FileMcd_CopyToFolder(m_card, source, [](u32) {}));
+	EXPECT_FALSE(m_card.IsPageCached(0));
+	m_card.Close(false);
+}
 
 // A new file's data written before the FAT and directory entry that place it, with a flush in
 // between, reaches the host file once the entry is written.
@@ -502,3 +560,211 @@ TEST_F(FolderCardTest, FailedOpenIsReportedOnceAndRetriedAfterTheNextFlush)
 	m_card.ReadPage(m_card.DataPage(kFileCluster, 1), page);
 	EXPECT_EQ(PageString(page), std::string(sizeof(page), '\x11'));
 }
+
+class FileCardConversion : public testing::Test
+{
+protected:
+	ScopedTempDir dir;
+	decltype(EmuConfig.Mcd) slots{};
+	std::string previousDirectory;
+
+	void SetUp() override
+	{
+		std::swap(slots, EmuConfig.Mcd);
+		previousDirectory = std::exchange(EmuFolders::MemoryCards, dir.Path().string());
+		EmuConfig.Mcd[0] = {"card.bin", true, MemoryCardType::File};
+	}
+
+	void TearDown() override
+	{
+		FileMcd_EmuClose();
+		EmuFolders::MemoryCards = previousDirectory;
+		std::swap(slots, EmuConfig.Mcd);
+	}
+};
+
+TEST_F(FileCardConversion, GeneratesParityAndPreservesBothPages)
+{
+	std::string data(1024, '\0');
+	data[0] = 1;
+	data[511] = 1;
+	data[1023] = 42;
+	WriteHostFile(dir.Path() / "card.bin", data);
+	FileMcd_EmuOpen();
+	ASSERT_TRUE(FileMcd_IsPresent(0, 0));
+	u8 raw[2 * 528];
+	ASSERT_TRUE(FileMcd_Read(0, 0, raw, 0, sizeof(raw)));
+	// A single low bit in byte i gives column parity 0x70 and seven-bit lines i and ~i.
+	const u8 spare[] = {0x70, 0x00, 0x7f, 0x77, 0x7f, 0x7f, 0x77, 0x7f, 0x7f, 0x70, 0x7f, 0x00, 0xff, 0xff, 0xff, 0xff};
+	for (size_t i = 0; i < sizeof(spare); i++)
+		EXPECT_EQ(raw[512 + i], spare[i]) << i;
+	EXPECT_EQ(std::memcmp(raw + 528, data.data() + 512, 512), 0);
+	FileMcd_EmuClose();
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin"), data);
+	EXPECT_FALSE(fs::exists(dir.Path() / "card.binx"));
+}
+
+TEST_F(FileCardConversion, PreservesExistingRawFileOnOpen)
+{
+	for (const size_t size : {1024u, 1025u})
+	{
+		WriteHostFile(dir.Path() / "card.bin", std::string(size, 'x'));
+		WriteHostFile(dir.Path() / "card.binx", "unsaved data");
+		FileMcd_EmuOpen();
+		EXPECT_FALSE(FileMcd_IsPresent(0, 0));
+		FileMcd_EmuClose();
+		EXPECT_EQ(ReadHostFile(dir.Path() / "card.binx"), "unsaved data");
+	}
+}
+
+TEST_F(FileCardConversion, RejectsPartialPageWithoutTruncatingSource)
+{
+	const std::string data(1025, 'x');
+	WriteHostFile(dir.Path() / "card.bin", data);
+	FileMcd_EmuOpen();
+	EXPECT_FALSE(FileMcd_IsPresent(0, 0));
+	FileMcd_EmuClose();
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin").size(), data.size());
+}
+
+TEST_F(FileCardConversion, PreservesBothCardsWhenWritebackCannotStart)
+{
+	const std::string data(1024, 'x');
+	WriteHostFile(dir.Path() / "card.bin", data);
+	FileMcd_EmuOpen();
+	ASSERT_TRUE(FileMcd_IsPresent(0, 0));
+	WriteHostFile(dir.Path() / "card.bin.part", "existing file");
+	FileMcd_EmuClose();
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin"), data);
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin.part"), "existing file");
+	EXPECT_TRUE(fs::exists(dir.Path() / "card.binx"));
+}
+
+#ifndef _WIN32
+TEST_F(FileCardConversion, RejectsMissingRawPageWithoutReplacingSource)
+{
+	const std::string data(3 * 512, 'x');
+	WriteHostFile(dir.Path() / "card.bin", data);
+	FileMcd_EmuOpen();
+	ASSERT_TRUE(FileMcd_IsPresent(0, 0));
+	fs::resize_file(dir.Path() / "card.binx", 2 * 528);
+	FileMcd_EmuClose();
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin"), data);
+	EXPECT_TRUE(fs::exists(dir.Path() / "card.binx"));
+}
+
+TEST_F(FileCardConversion, RejectsPartialRawPageWithoutReplacingSource)
+{
+	const std::string data(1536, 'x');
+	WriteHostFile(dir.Path() / "card.bin", data);
+	FileMcd_EmuOpen();
+	ASSERT_TRUE(FileMcd_IsPresent(0, 0));
+	fs::resize_file(dir.Path() / "card.binx", 3 * 528 - 1);
+	FileMcd_EmuClose();
+	EXPECT_EQ(ReadHostFile(dir.Path() / "card.bin").size(), data.size());
+	EXPECT_TRUE(fs::exists(dir.Path() / "card.binx"));
+}
+
+TEST(CardMounts, FirstEnabledSlotOwnsTheFile)
+{
+	ScopedTempDir dir;
+	WriteHostFile(dir.Path() / "first.ps2", "save");
+	fs::create_hard_link(dir.Path() / "first.ps2", dir.Path() / "second.ps2");
+	fs::create_symlink("first.ps2", dir.Path() / "alias.ps2");
+	for (const char* other : {"first.ps2", "./first.ps2", "alias.ps2", "second.ps2"})
+	{
+		Pcsx2Config config;
+		config.Mcd[0].Filename = "first.ps2";
+		config.Mcd[1].Filename = other;
+		FileMcd_ValidateSlots(config, dir.Path().string(), "");
+		EXPECT_TRUE(config.Mcd[0].Enabled);
+		EXPECT_FALSE(config.Mcd[1].Enabled);
+		EXPECT_EQ(config.Mcd[1].Type, MemoryCardType::Empty);
+		config.Mcd[0].Enabled = false;
+		config.Mcd[1].Enabled = true;
+		FileMcd_ValidateSlots(config, dir.Path().string(), "");
+		EXPECT_TRUE(config.Mcd[1].Enabled);
+	}
+}
+
+TEST(CardMounts, OnlyActiveMultitapSlotsCanOwnACard)
+{
+	ScopedTempDir dir;
+	WriteHostFile(dir.Path() / "card.ps2", "save");
+	fs::create_hard_link(dir.Path() / "card.ps2", dir.Path() / "alias.ps2");
+	for (const bool first_port : {false, true})
+	{
+		Pcsx2Config config;
+		config.Mcd[0].Enabled = config.Mcd[1].Enabled = false;
+		config.Pad.MultitapPort0_Enabled = first_port;
+		config.Pad.MultitapPort1_Enabled = true;
+		config.Mcd[2].Enabled = config.Mcd[5].Enabled = config.Mcd[7].Enabled = true;
+		config.Mcd[2].Filename = "card.ps2";
+		config.Mcd[5].Filename = "alias.ps2";
+		config.Mcd[7].Filename = "missing.ps2";
+		FileMcd_ValidateSlots(config, dir.Path().string(), "");
+		EXPECT_TRUE(config.Mcd[2].Enabled);
+		EXPECT_EQ(config.Mcd[5].Enabled, !first_port);
+		EXPECT_FALSE(config.Mcd[7].Enabled);
+	}
+}
+
+TEST(CardMounts, FailedLookupIsNotFirstRun)
+{
+	ScopedTempDir dir;
+	fs::create_symlink("mcd001.ps2", dir.Path() / "mcd001.ps2");
+	Pcsx2Config config;
+	config.Mcd[0].Filename = "mcd001.ps2";
+	FileMcd_ValidateSlots(config, dir.Path().string(), "");
+	EXPECT_FALSE(config.Mcd[0].Enabled);
+	EXPECT_TRUE(config.Mcd[1].Enabled);
+}
+
+TEST(CardMounts, CreateOnlyFactoryAndSerialCards)
+{
+	ScopedTempDir dir;
+	Pcsx2Config config;
+	config.Mcd[0].Filename = "mcd001.ps2";
+	config.Mcd[1].Filename = "custom.ps2";
+	FileMcd_ValidateSlots(config, dir.Path().string(), "");
+	EXPECT_TRUE(config.Mcd[0].Enabled);
+	EXPECT_FALSE(config.Mcd[1].Enabled);
+	EXPECT_EQ(config.Mcd[1].Filename, "custom.ps2");
+
+	WriteHostFile(dir.Path() / "mcd001.ps2", "");
+	WriteHostFile(dir.Path() / "custom.ps2", "restored");
+	config.Mcd[1].Enabled = true;
+	FileMcd_ValidateSlots(config, dir.Path().string(), "");
+	EXPECT_TRUE(config.Mcd[0].Enabled);
+	EXPECT_TRUE(config.Mcd[1].Enabled);
+
+	config.Mcd[0].Filename = "SLUS-12345.ps2";
+	FileMcd_ValidateSlots(config, dir.Path().string(), "SLUS-12345");
+	EXPECT_TRUE(config.Mcd[0].Enabled);
+	fs::create_symlink("gone", dir.Path() / "SLUS-12345.ps2");
+	FileMcd_ValidateSlots(config, dir.Path().string(), "SLUS-12345");
+	EXPECT_FALSE(config.Mcd[0].Enabled);
+}
+#endif
+
+#ifndef _WIN32
+TEST(CardMounts, RequireReadableFolderMarker)
+{
+	ScopedTempDir dir;
+	fs::create_directory(dir.Path() / "card");
+	const auto marker = dir.Path() / "card" / "_pcsx2_superblock";
+	const auto usable = [&] {
+		Pcsx2Config config;
+		config.Mcd[0].Filename = "card";
+		FileMcd_ValidateSlots(config, dir.Path().string(), "");
+		return config.Mcd[0].Enabled;
+	};
+	EXPECT_FALSE(usable());
+	WriteHostFile(marker, "");
+	EXPECT_TRUE(usable());
+	WriteHostFile(marker, "truncated");
+	EXPECT_FALSE(usable());
+	WriteHostFile(marker, FormattedSuperblock());
+	EXPECT_TRUE(usable());
+}
+#endif
