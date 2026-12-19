@@ -51,7 +51,7 @@ struct GameplayOverlayHost: View {
                 .presentationDetents([.medium, .large])
             }
             .sheet(item: overlay.reportRequestBinding) {
-                ReportSheet(request: $0)
+                ReportSheet(request: $0, capture: overlay.gsCapture)
                     .presentationDetents([.medium, .large])
             }
             .overlay {
@@ -83,7 +83,7 @@ struct GameplayOverlayHost: View {
         if case .paused = overlay.overlayRoute {
             // Only in `.paused`: a child covers the screen, and the card returns when it closes.
             GameOverlayContainer(
-                onTapOutside: { overlay.overlayRoute = .hidden },
+                onTapOutside: { overlay.resumeGameplayAfterControllerRelease(controllerInput: nil) },
                 frameMode: .landscapePanel,
                 // Room for the controller shortcut bar, which shows while this card is up.
                 bottomReserve: controllerInput?.hasConnectedController == true
@@ -107,6 +107,8 @@ struct GameplayOverlayHost: View {
                     activePadLayoutName: activePadLayoutDisplayName,
                     activeControllerSkinName:
                         effectivePadSkinDescriptor.displayName,
+                    capture: overlay.pauseCapture,
+                    captureFinishing: overlay.pauseCaptureResumeRefused,
                     onCycleOSD: { cycleOsdPreset() },
                     onOpen: { destination in
                         overlay.openPauseMenuChild(destination, gameMenuAvailable: gameMenuAvailable)
@@ -130,8 +132,18 @@ struct GameplayOverlayHost: View {
                     onResume: {
                         if settings.controller.hapticFeedback { GameEventHaptics.shared.light.impactOccurred() }
                         overlay.resumeGameplayAfterControllerRelease(controllerInput: controllerInput)
+                    },
+                    onCapture: { action in
+                        overlay.pauseCaptureAction(action) { [controllerInput] in controllerInput?.anyButtonPressed == true }
+                        if action == .report {
+                            overlay.openPauseMenuChild(.reportProblem, gameMenuAvailable: gameMenuAvailable)
+                        }
                     }
                 )
+                .sheet(item: Bindable(overlay).pauseCaptureSharing) { item in
+                    ActivityShareSheet(activityItems: (try? FileManager.default.contentsOfDirectory(
+                        at: item.url, includingPropertiesForKeys: nil)) ?? [item.url])
+                }
             }
         }
     }
@@ -294,7 +306,7 @@ struct GameplayOverlayHost: View {
             case .reportProblem where appState.hingePartiallyOpen:
                 if let request = overlay.reportRequest {
                     GameOverlayContainer(frameMode: .landscapePanel) { _ in
-                        ReportSheet(request: request, onClose: {
+                        ReportSheet(request: request, capture: overlay.gsCapture, onClose: {
                             overlay.reportRequest = nil
                             overlay.overlayRoute = .paused
                         })
