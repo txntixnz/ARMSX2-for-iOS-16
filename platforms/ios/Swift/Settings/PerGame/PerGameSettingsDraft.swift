@@ -34,6 +34,10 @@ final class PerGameSettingsDraft {
             values[key(section, name)] as? NSNumber
         }
 
+        func string(_ section: String, _ name: String) -> String? {
+            values[key(section, name)] as? String
+        }
+
     }
 
     let game: ISOEntry
@@ -44,6 +48,20 @@ final class PerGameSettingsDraft {
 
     var upscaleMultiplier: Float
     var aspectRatio: String
+    var perGameCustomAspectRatio: Float
+    /// "" is the same as all games, like aspectRatio.
+    var perGameFMVAspectRatio: String
+    var perGameDisplayFiltering: Int
+    var perGameStretchY: Float
+    var perGameCropLeft: Int
+    var perGameCropTop: Int
+    var perGameCropRight: Int
+    var perGameCropBottom: Int
+    var perGameTextureUpscale: Int
+    var perGameAutoFlush: Int
+    var perGameIOPThread: Int
+    /// Only a game can have it: with no key the game database decides.
+    var perGameDynamicPacing: Int
     var textureFiltering: Int
     /// Tri-state: useGlobalSentinel, 0 off, 1 on. Was a Bool, which had no room to say "inherit".
     var hardwareMipmapping: Int
@@ -236,6 +254,18 @@ final class PerGameSettingsDraft {
         eeCycleSkip = Self.loadedPerGameInt("EmuCore/Speedhacks", "EECycleSkip", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameWidescreen = Self.loadedPerGameBool("EmuCore", "EnableWideScreenPatches", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameNoInterlace = Self.loadedPerGameBool("EmuCore", "EnableNoInterlacingPatches", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameCustomAspectRatio = Self.loadedPerGameFloat("EmuCore/GS", "CustomAspectRatio", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameFMVAspectRatio = Self.loadedPerGameString("EmuCore/GS", "FMVAspectRatioSwitch", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameDisplayFiltering = Self.loadedPerGameInt("EmuCore/GS", "linear_present_mode", globalDefault: 1, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameStretchY = Self.loadedPerGameFloat("EmuCore/GS", "StretchY", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameCropLeft = Self.clampedPerGameInt(Self.loadedPerGameInt("EmuCore/GS", "CropLeft", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot), to: SettingsStore.cropRange)
+        perGameCropTop = Self.clampedPerGameInt(Self.loadedPerGameInt("EmuCore/GS", "CropTop", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot), to: SettingsStore.cropRange)
+        perGameCropRight = Self.clampedPerGameInt(Self.loadedPerGameInt("EmuCore/GS", "CropRight", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot), to: SettingsStore.cropRange)
+        perGameCropBottom = Self.clampedPerGameInt(Self.loadedPerGameInt("EmuCore/GS", "CropBottom", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot), to: SettingsStore.cropRange)
+        perGameTextureUpscale = Self.loadedPerGameInt("EmuCore/GS", "TextureUpscale", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameAutoFlush = Self.loadedPerGameInt("EmuCore/GS", "UserHacks_AutoFlushLevel", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameIOPThread = Self.loadedPerGameInt("EmuCore/Speedhacks", "IOPThreadChoice", globalDefault: 0, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
+        perGameDynamicPacing = Self.loadedPerGameBool("EmuCore/Speedhacks", "DynamicPacing", useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameShadeBoostBrightness = Self.loadedPerGameInt("EmuCore/GS", "ShadeBoost_Brightness", globalDefault: 50, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameShadeBoostContrast = Self.loadedPerGameInt("EmuCore/GS", "ShadeBoost_Contrast", globalDefault: 50, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
         perGameShadeBoostSaturation = Self.loadedPerGameInt("EmuCore/GS", "ShadeBoost_Saturation", globalDefault: 50, useCurrent: useCurrent, iso: perGameISO, snapshot: iniSnapshot)
@@ -296,6 +326,18 @@ final class PerGameSettingsDraft {
         var hasher = Hasher()
         hasher.combine(upscaleMultiplier)
         hasher.combine(aspectRatio)
+        hasher.combine(perGameCustomAspectRatio)
+        hasher.combine(perGameFMVAspectRatio)
+        hasher.combine(perGameDisplayFiltering)
+        hasher.combine(perGameStretchY)
+        hasher.combine(perGameCropLeft)
+        hasher.combine(perGameCropTop)
+        hasher.combine(perGameCropRight)
+        hasher.combine(perGameCropBottom)
+        hasher.combine(perGameTextureUpscale)
+        hasher.combine(perGameAutoFlush)
+        hasher.combine(perGameIOPThread)
+        hasher.combine(perGameDynamicPacing)
         hasher.combine(textureFiltering)
         hasher.combine(hardwareMipmapping)
         hasher.combine(blendingAccuracy)
@@ -421,6 +463,38 @@ final class PerGameSettingsDraft {
         return Int(ARMSX2Bridge.getPerGameINIInt(section, key: key, defaultValue: globalDefault, forISO: target))
     }
 
+    /// Reads a per-game float override; returns -1 ("use global") when no per-game key is set.
+    private static func loadedPerGameFloat(
+        _ section: String,
+        _ key: String,
+        useCurrent: Bool,
+        iso: String,
+        snapshot: PerGameINISnapshot? = nil
+    ) -> Float {
+        if let snapshot {
+            return snapshot.number(section, key)?.floatValue ?? -1
+        }
+        let target = targetISO(useCurrent: useCurrent, iso: iso)
+        guard ARMSX2Bridge.hasPerGameINIValue(section, key: key, forISO: target) else { return -1 }
+        return ARMSX2Bridge.getPerGameINIFloat(section, key: key, defaultValue: -1, forISO: target)
+    }
+
+    /// Reads a per-game string override; returns "" ("use global") when no per-game key is set.
+    private static func loadedPerGameString(
+        _ section: String,
+        _ key: String,
+        useCurrent: Bool,
+        iso: String,
+        snapshot: PerGameINISnapshot? = nil
+    ) -> String {
+        if let snapshot {
+            return snapshot.string(section, key) ?? ""
+        }
+        let target = targetISO(useCurrent: useCurrent, iso: iso)
+        guard ARMSX2Bridge.hasPerGameINIValue(section, key: key, forISO: target) else { return "" }
+        return ARMSX2Bridge.getPerGameINIString(section, key: key, defaultValue: "", forISO: target)
+    }
+
     /// Pin a loaded value to what its control can show. The sentinel is not a value, so it is
     /// left alone; anything else has to fit or the stepper and the stored number disagree.
     private static func clampedPerGameInt(_ value: Int, to range: ClosedRange<Int>) -> Int {
@@ -521,7 +595,7 @@ final class PerGameSettingsDraft {
 
     private static func normalizedAspect(_ value: String?) -> String {
         switch value {
-        case "Stretch", "4:3", "16:9", "10:7":
+        case "Stretch", "4:3", "16:9", "10:7", "21:9", "20:9", "19.5:9", "Custom":
             return value ?? "Auto 4:3/3:2"
         default:
             return "Auto 4:3/3:2"
