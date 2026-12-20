@@ -276,8 +276,14 @@ add_subdirectory(3rdparty/librashader)
 # be built, ARMSX2_HAVE_FFMPEG stays off and the players play what Android's own player plays.
 add_subdirectory(3rdparty/ffmpeg)
 
-# LSFG: Lossless Scaling frame generation, github flavour only — ARMSX2_ENABLE_LSFG defaults
-# OFF and only the github flavour turns it on, so a play build compiles the feature out.
+# DXBC -> SPIR-V, for the frame generation shaders in the user's own Lossless.dll: Lossless Scaling
+# 3.3 ships them as D3D11 only, and LSFG 4 never shipped any other way. See 3rdparty/dxbc.
+if(ARMSX2_ENABLE_LSFG)
+	add_subdirectory(3rdparty/dxbc EXCLUDE_FROM_ALL)
+endif()
+
+# LSFG: Lossless Scaling frame generation. ARMSX2_ENABLE_LSFG defaults OFF; both Android flavours
+# turn it on (app/build.gradle.kts), desktop builds never do.
 #
 # ★ There is no 3rdparty/lsfg subdirectory any more. The implementation was replaced by the
 # port of Eden's (eden-emu PR #4263), which runs as ordinary compute on the emulator's own

@@ -108,6 +108,16 @@ namespace GSLsfg
 	/// validate that it IS Lossless Scaling — only that it is a readable PE image.
 	bool LooksLikeLosslessDll(const std::string& path);
 
+	/// Whether the DLL at [path] has LSFG 4, which came with Lossless Scaling 3.3. Reads the whole
+	/// file, so the settings screen asks once per import, off the main thread. False when frame
+	/// generation is not compiled in.
+	bool DllHasLsfg4(const std::string& path);
+
+	/// Reads and translates every shader in the DLL at [path], as an import check. Returns the
+	/// shader count (0 when the file has no usable shaders), with bit 16 set when LSFG 4 is among
+	/// them. Slow; never on the main thread. 0 when frame generation is not compiled in.
+	u32 InspectDll(const std::string& path);
+
 	/// Whether a new swap chain should be built for frame generation: FIFO, with its extra images.
 	/// Only when it is switched on AND can run, so a GPU it is unavailable on keeps the user's
 	/// present mode. Needs NoteRendererCapability for this device to have run.
@@ -170,6 +180,21 @@ namespace GSLsfg
 		s32 src[4] = {};                ///< the visible area in it: left, top, right, bottom
 		float draw[4] = {};             ///< where the present drew it, in swap chain pixels
 		bool linear = false;            ///< the present's filter: bilinear, else nearest
+		/// The RetroArch shader chain ran on [image] before the present. Each generated frame then
+		/// goes through the chain too, at [shade_size], and [shade_src] of the result is drawn to
+		/// [draw]: the generated frames get their scanlines and masks drawn fresh, as the real one
+		/// did, instead of interpolated.
+		bool shade = false;
+		u32 shade_size[2] = {};
+		/// The size the chain reads its input at. Below 100% Shader Resolution the real frame is
+		/// shrunk to this before the chain; a generated frame must be too. Presets size their passes
+		/// from the input, so a different size each call makes them rebuild those passes and treat
+		/// the frame as a resolution switch (koko-aio blanks the picture for it).
+		u32 shade_in_size[2] = {};
+		float shade_src[4] = {}; ///< left, top, right, bottom, in the chain's output
+		/// The size the game drew at, for the automatic motion detail, when [image] is not the game's
+		/// own (the finished screen, taken before the overlay); zero when it is.
+		u32 guest[2] = {};
 	};
 
 	/// Frame generation on the game's own image rather than the finished screen: copies [frame]

@@ -162,6 +162,8 @@ void GSRenderer::UpdateRenderFixes()
 template <GSRenderer::MergeMode merge_mode>
 bool GSRenderer::Merge(int field)
 {
+	// Before anything below can reallocate the target it points at or return early.
+	g_gs_device->ClearShaderChainSource();
 	GSVector2i fs(0, 0);
 	GSTexture* tex[3] = { nullptr, nullptr, nullptr };
 	float tex_scale[3] = { 0.0f, 0.0f, 0.0f };
@@ -1396,12 +1398,12 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 				g_gs_device->NotePresentHasNewFrame();
 				// Frame generation repeats this blit for its generated frames, so it needs the present
 				// to be only that blit: the upscalers and CAS above draw it themselves, a TV shader
-				// filters it, rotation turns it.
+				// filters it. A turned present is fine: frame generation turns its frames the same way.
 				g_gs_device->NotePresentGeometry(src_rect, draw_rect, GSConfig.LinearPresent != GSPostBilinearMode::Off,
 					GSConfig.Upscaler == GSUpscaler::Off && GSConfig.CASMode == GSCASMode::Disabled &&
 						s_tv_shader_indices[GSConfig.TVShader] == PresentShader::COPY && !s_sbs_vr &&
 						GSConfig.LinearPresent != GSPostBilinearMode::BilinearSharp &&
-						g_gs_device->GetPresentRotation() == DisplayRotation::Rot0 && !g_gs_device->UsesLowerLeftOrigin());
+						!g_gs_device->UsesLowerLeftOrigin());
 			}
 
 			EndPresentFrame();

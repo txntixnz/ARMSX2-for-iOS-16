@@ -902,6 +902,28 @@ private:
 	void DoFXAA(GSTexture* sTex, GSTexture* dTex) final;
 	bool DoApplyShaderChain(GSTexture* sTex, GSTexture* dTex) override;
 
+public:
+	/// Runs the loaded shader chain on a frame generation produced, recorded into [cmd] (frame
+	/// generation's own command buffer, not the device's). [in] is in SHADER_READ_ONLY_OPTIMAL and
+	/// [out] in COLOR_ATTACHMENT_OPTIMAL, where the chain leaves it. False when no chain is loaded,
+	/// or it failed: the caller shows the frame unshaded.
+	/// Where a pixel of the ImGui overlay lands on the swap chain image, turned as RenderImGui turns
+	/// it under a rotated present. Returns false, writing nothing, when the present is not turned.
+	bool OverlayPixelToSwapChain(float lx, float ly, float& px, float& py) const;
+
+	/// The present's copy pipeline, for frame generation's draw of a generated frame on a rotated present.
+	VkPipeline GetPresentCopyPipeline() const { return m_present[static_cast<int>(PresentShader::COPY)]; }
+
+	/// The present's quad for [draw] (presentation pixels): its corners top-left, top-right, bottom-left,
+	/// bottom-right in swap chain NDC, turned as DrawStretchRect turns the real frame's. False when the
+	/// present is not turned.
+	bool PresentQuadNDC(const float draw[4], float ndc[8]) const;
+
+	bool ShadeGeneratedFrame(VkCommandBuffer cmd, VkImage in, VkFormat in_format, u32 in_w, u32 in_h,
+		VkImage out, VkFormat out_format, u32 out_w, u32 out_h);
+
+private:
+
 	/// librashader filter chain state. The handle is void* rather than
 	/// libra_vk_filter_chain_t so this header doesn't need librashader.h — that header
 	/// only exists when the Rust toolchain built the lib (ARMSX2_HAS_LIBRASHADER).
