@@ -19,7 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
@@ -40,32 +39,20 @@ enum class OverrideMark {
     /** The value is what the game database sets for the game being edited. */
     GameDb,
 
-    /** On a game's screen, the game's own value. On the global screen, a value that is not what it
+    /** On a game's screen, a change from the inherited value. On the global screen, a value that is not what it
      *  was when the app was installed. */
     User,
 }
 
-/**
- * Which mark a row gets. A row always shows what the game really runs.
- *
- * Purple when that value comes from the game database. Red when the player put their own value
- * where the database would have set another ([overridesDatabase]).
- *
- * Otherwise, on a game's screen ([gamesOwn] not null), red when the game has its own value for the
- * setting, whatever the value, and no mark when it follows the global setting, whatever that is.
- * A game's own value can equal the factory default or the global value, and an inherited one can
- * differ from both, so neither comparison can tell the two apart. On the global screen, red when
- * the value is not the factory default.
- */
 internal fun decideMark(
+    field: String,
     gameDbSetsIt: Boolean,
-    overridesDatabase: Boolean,
-    differsFromDefault: Boolean,
-    gamesOwn: Boolean? = null,
+    shown: Any?,
+    inherited: Any?,
 ): OverrideMark = when {
+    field == "upscaleFloat" || field == "aspectRatio" || field == "displayBilinear" -> OverrideMark.None
     gameDbSetsIt -> OverrideMark.GameDb
-    overridesDatabase || gamesOwn == true -> OverrideMark.User
-    gamesOwn == null && differsFromDefault -> OverrideMark.User
+    valueDiffers(shown, inherited) -> OverrideMark.User
     else -> OverrideMark.None
 }
 
@@ -82,7 +69,7 @@ internal fun decideMark(
  * database's values ([ConfigStore.resolveForDisplay]); which entries apply is decided on what is
  * stored.
  */
-internal class OverrideMarks private constructor(
+internal class OverrideMarks(
     private val settings: Settings,
     private val serial: String?,
     private val scope: SettingsScope,
@@ -101,16 +88,16 @@ internal class OverrideMarks private constructor(
     /** Whether the game database has anything to say about the game on screen. */
     val hasGameDb: Boolean get() = gameDb != null
 
-    /** Whether this is a game's screen, where the red mark is the game's own value. */
-    val forGame: Boolean get() = gameKey != null
+    private val global by lazy { ConfigStore.loadGlobal() }
+    private val globalJson by lazy { global.toJson() }
 
     fun markFor(field: String): OverrideMark = marks.getOrPut(field) {
-        decideMark(
-            gameDbSetsIt = gameDb?.drives(field) == true,
-            overridesDatabase = gameDb?.outranks(field) == true,
-            differsFromDefault = valueDiffers(json.opt(field), DEFAULTS.opt(field)),
-            gamesOwn = gameKey?.let { overrides?.has(field) == true },
-        )
+        val inherited = when {
+            gameKey == null -> DEFAULTS.opt(field)
+            overrides?.has(field) != true -> json.opt(field)
+            else -> gameDb?.inheritedValue(field) ?: globalJson.opt(field)
+        }
+        decideMark(field, gameDb?.drives(field) == true, json.opt(field), inherited)
     }
 
     /** What the database does to the game on screen. Null where it does nothing: global scope, no
@@ -120,29 +107,32 @@ internal class OverrideMarks private constructor(
         val entries = GameDbOverrides.entriesFor(key)
         if (entries.isEmpty()) return null
 
-        val stored = ConfigStore.resolveForGame(key)
+        val stored = overrides?.let { Settings.merge(global, it) } ?: global
         // Which keys the game's own settings claim depends on WHICH fields it has overrides for,
         // not on their values, so a slider drag does not redo the probing.
         val memo = memoFor(key)
         val overridden = overrides?.keys()?.asSequence()?.toSet().orEmpty()
         if (memo.overridden != overridden) {
-            memo.claimed = if (overridden.isEmpty()) emptySet()
-            else GameDbOverrides.keysClaimedBySettings(key, stored, ConfigStore.loadGlobal(), overrides)
+            memo.claims = overrides?.let {
+                runCatching { GameDbOverrides.fieldsDriving(it, stored, global) }.getOrNull()
+            }.orEmpty()
             memo.overridden = overridden
         }
 
+        val claims = memo.claims
+        val claimed = claims.values.flatten().toSet()
         val off = GameDbOverrides.switchedOff(overrides)
         val manualHardwareFixes = stored.anyUserHackEnabled()
         val inForce = HashSet<String>()
         val outranked = ArrayList<GameDbOverrides.Entry>()
         for (entry in entries) {
-            when (GameDbOverrides.stateOf(entry, off, memo.claimed, stored, manualHardwareFixes)) {
+            when (GameDbOverrides.stateOf(entry, off, claimed, stored, manualHardwareFixes)) {
                 GameDbOverrides.EntryState.InForce -> inForce.addAll(entry.keys)
                 GameDbOverrides.EntryState.YourSetting -> outranked.add(entry)
                 else -> Unit
             }
         }
-        return if (inForce.isEmpty() && outranked.isEmpty()) null else GameDbView(inForce, outranked)
+        return if (inForce.isEmpty() && outranked.isEmpty()) null else GameDbView(inForce, outranked, claims)
     }
 
     private inner class GameDbView(
@@ -150,9 +140,9 @@ internal class OverrideMarks private constructor(
         val inForce: Set<String>,
         /** Entries a setting the player chose for this game outranks. */
         val outranked: List<GameDbOverrides.Entry>,
+        val claims: Map<String, Set<String>>,
     ) {
         // Only needed when a field has not been looked up yet.
-        private val globalJson: JSONObject by lazy { ConfigStore.loadGlobal().toJson() }
         private val effective: Map<String, String> by lazy { settings.emittedKeys() }
 
         /** The database-contended keys [field] moves, or null if that could not be worked out. */
@@ -163,18 +153,26 @@ internal class OverrideMarks private constructor(
         fun drives(field: String): Boolean =
             inForce.isNotEmpty() && keysOf(field)?.any { it in inForce } == true
 
-        /** Whether the player's own value for [field] outranks a database entry that [field] drives. */
-        fun outranks(field: String): Boolean {
-            if (outranked.isEmpty() || overrides?.has(field) != true) return false
-            val keys = keysOf(field) ?: return false
-            return outranked.any { entry -> entry.keys.any { it in keys } }
+        // Release just this field. Other settings can still disable a fix or claim its keys.
+        fun inheritedValue(field: String): Any? {
+            val keys = claims[field] ?: return null
+            if (outranked.none { entry -> entry.keys.any { it in keys } }) return null
+            val remaining = JSONObject()
+            overrides?.let { saved ->
+                saved.keys().forEach { if (it != field) remaining.put(it, saved.get(it)) }
+            }
+            val stored = Settings.merge(global, remaining)
+            val claimed = claims.filterKeys { it != field }.values.flatten().toSet()
+            return GameDbOverrides.displayValues(
+                GameDbOverrides.entriesFor(gameKey), GameDbOverrides.switchedOff(remaining), claimed, stored,
+            )[field]
         }
     }
 
     /** What survives a change of value for one game: which keys its overrides claim. */
     private class Memo(val serial: String) {
         var overridden: Set<String>? = null
-        var claimed: Set<String> = emptySet()
+        var claims: Map<String, Set<String>> = emptyMap()
     }
 
     companion object {
@@ -282,15 +280,15 @@ private fun DrawScope.drawMarker(mark: OverrideMark, color: Color, center: Offse
 /** One line saying what the marks mean. The database mark is only listed where there is a database
  *  entry in force to explain. */
 @Composable
-internal fun OverrideLegend(modifier: Modifier = Modifier, inset: Dp = 8.dp) {
+internal fun OverrideLegend() {
     val marks = OverrideMarks.current()
     Row(
-        modifier.fillMaxWidth().padding(horizontal = inset, vertical = 2.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (marks.hasGameDb) LegendItem(OverrideMark.GameDb, str("legend.gameDb"), Modifier.weight(1f, fill = false))
-        LegendItem(OverrideMark.User, str(if (marks.forGame) "legend.gameOwn" else "legend.changed"), Modifier.weight(1f, fill = false))
+        LegendItem(OverrideMark.User, str("legend.changed"), Modifier.weight(1f, fill = false))
     }
 }
 

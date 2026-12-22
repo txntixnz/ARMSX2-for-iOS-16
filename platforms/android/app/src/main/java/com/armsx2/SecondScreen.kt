@@ -451,6 +451,9 @@ object SecondScreen {
             // unplugging the display are the ways out.
             setCancelable(false)
             setCanceledOnTouchOutside(false)
+            // A tap here must not take the input focus from the main screen: Android cancels every key held there,
+            // and the game would lose the controller until the main screen is touched again.
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             dp = resources.displayMetrics.density
             val pad = (dp * 14).toInt()
 
@@ -848,8 +851,7 @@ object SecondScreen {
                     )
                 }
                 SecondScreenTile.SLOT ->
-                    MainActivityRuntime.currentSaveSlot.intValue =
-                        (MainActivityRuntime.currentSaveSlot.intValue + 1) % 10
+                    MainActivityRuntime.cycleQuickSlot(1)
                 SecondScreenTile.HIDE ->
                     MainActivityRuntime.instance?.let { SecondScreen.set(it.applicationContext, false) }
                 else -> Unit
@@ -1025,7 +1027,8 @@ object SecondScreen {
                         I18n.get(tile.labelKey),
                     )
                     SecondScreenTile.SLOT ->
-                        tileFace(tile.icon, MainActivityRuntime.currentSaveSlot.intValue.toString())
+                        tileFace(tile.icon, if (MainActivityRuntime.rotateQuickStates.value) I18n.get("savestate.quick.rotateChoice")
+                            else (MainActivityRuntime.currentSaveSlot.intValue + 1).toString())
                     SecondScreenTile.ASPECT -> tileFace(
                         tile.icon,
                         aspectLabel(com.armsx2.ui.InGameOverlay.settingsState.value.output.aspectRatio),
@@ -1146,6 +1149,16 @@ object SecondScreen {
         @Deprecated("Dialog.onBackPressed", ReplaceWith(""))
         override fun onBackPressed() {
             // Intentionally nothing — the panel is not dismissable from the second screen.
+        }
+
+        /** The system can refuse the window after [onStart] has run. Then nothing else calls [onStop]. */
+        override fun show() {
+            try {
+                super.show()
+            } catch (e: Exception) {
+                onStop()
+                throw e
+            }
         }
 
         override fun onStart() {

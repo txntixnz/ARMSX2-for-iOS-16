@@ -1291,7 +1291,7 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	if (const SettingsInterface* game_layer = Host::Internal::GetGameSettingsLayer())
 	{
 		const PerGameOverrides overrides = ComputePerGameOverrides(*game_layer);
-		EmuConfig.GS.UserHackOverrides |= overrides.gs_hacks;
+		ApplyGSHardwareClaims(EmuConfig.GS, si, overrides);
 		EmuConfig.PerGameClaimsEECycleRate = overrides.Has(SpeedHack::EECycleRate);
 	}
 
@@ -1301,7 +1301,11 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 	EnforceAchievementsChallengeModeSettings();
 
 	// Remove any user-specified hacks in the config (we don't want stale/conflicting values when it's globally disabled).
+#if defined(__ANDROID__)
+	EmuConfig.GS.MaskUserHacks(true, si.GetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", false));
+#else
 	EmuConfig.GS.MaskUserHacks();
+#endif
 	EmuConfig.GS.MaskUpscalingHacks();
 
 	// DEBUG (ARM64): the microVU1-vs-interpreter shadow differential needs VU1 to run
@@ -3028,10 +3032,11 @@ void VMManager::Shutdown(bool save_resume_state)
 	// Everything below touches the devices the IOP owns; the thread is gone before any of them close.
 	IopThread::VmHold iop_hold;
 
-	// sync everything
+	// sync everything. The GS is closed already when a libretro frontend took its GL context away first.
 	if (THREAD_VU1)
 		vu1Thread.WaitVU();
-	MTGS::WaitGS();
+	if (MTGS::IsOpen())
+		MTGS::WaitGS();
 
 	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state)
 	{
@@ -3452,6 +3457,21 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 	return;
 }
 
+// Android labels files 00 through 09 as slots 1 through 10. Keep the file index for OSD keys.
+static constexpr s32 DisplaySaveSlot(s32 slot)
+{
+#ifdef __ANDROID__
+	return slot >= 0 && slot < VMManager::NUM_SAVE_STATE_SLOTS ? slot + 1 : slot;
+#else
+	return slot;
+#endif
+}
+
+#ifdef __ANDROID__
+static_assert(DisplaySaveSlot(0) == 1 && DisplaySaveSlot(9) == 10);
+static_assert(DisplaySaveSlot(VMManager::SAVESTATE_SLOT_AUTOSAVE) == VMManager::SAVESTATE_SLOT_AUTOSAVE);
+#endif
+
 void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 	std::unique_ptr<SaveStateScreenshotData> screenshot, const char* filename,
 	s32 slot_for_message, std::function<void(const std::string&)> error_callback)
@@ -3468,7 +3488,7 @@ void VMManager::ZipSaveState(std::unique_ptr<ArchiveEntryList> elist,
 	if (slot_for_message >= 0 && VMManager::HasValidVM())
 	{
 		Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot_for_message), ICON_FA_FLOPPY_DISK,
-			fmt::format(TRANSLATE_FS("VMManager", "Saved state to slot {}."), slot_for_message),
+			fmt::format(TRANSLATE_FS("VMManager", "Saved state to slot {}."), DisplaySaveSlot(slot_for_message)),
 			Host::OSD_QUICK_DURATION);
 	}
 	else if (slot_for_message < 0)
@@ -3598,16 +3618,21 @@ bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 	if (!DoLoadState(filename.c_str(), error))
 		return false;
 
+#ifdef __ANDROID__
+	if (slot < 0)
+		return true;
+#endif
+
 	if (backup)
 	{
 		Host::AddIconOSDMessage("LoadStateFromSlot", ICON_FA_FOLDER_OPEN,
-			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from backup slot {}."), slot),
+			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from backup slot {}."), DisplaySaveSlot(slot)),
 			Host::OSD_QUICK_DURATION);
 	}
 	else
 	{
 		Host::AddIconOSDMessage("LoadStateFromSlot", ICON_FA_FOLDER_OPEN,
-			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from slot {}."), slot),
+			fmt::format(TRANSLATE_FS("VMManager", "Loaded state from slot {}."), DisplaySaveSlot(slot)),
 			Host::OSD_QUICK_DURATION);
 	}
 
@@ -3643,9 +3668,13 @@ void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void
 		return;
 	}
 
-	// if it takes more than a minute.. well.. wtf.
-	Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot), ICON_FA_FLOPPY_DISK,
-		fmt::format(TRANSLATE_FS("VMManager", "Saving state to slot {}..."), slot), 60.0f);
+#ifdef __ANDROID__
+	if (slot >= 0)
+#endif
+	{
+		Host::AddIconOSDMessage(fmt::format("SaveStateSlot{}", slot), ICON_FA_FLOPPY_DISK,
+			fmt::format(TRANSLATE_FS("VMManager", "Saving state to slot {}..."), DisplaySaveSlot(slot)), 60.0f);
+	}
 
 	auto callback = [error_callback = std::move(error_callback), slot](const std::string& error) {
 		Host::RemoveKeyedOSDMessage(fmt::format("SaveStateSlot{}", slot));
@@ -4014,8 +4043,20 @@ bool VMManager::Internal::IsFrameAdvancing()
 	return s_frame_advance_count > 0;
 }
 
+#ifdef __ANDROID__
+void VMManager::SetAndroidFrameCap(u32 fps)
+{
+	const u64 interval = (fps && fps < GetFrameRate() - 0.5f) ? GetTickFrequency() / fps : 0;
+	GSSetMaxPresentFps(fps, interval);
+}
+#endif
+
 void VMManager::Internal::FrameRateChanged()
 {
+#ifdef __ANDROID__
+	// A saved cap can become effective or ineffective when the game changes video mode.
+	SetAndroidFrameCap(GSGetMaxPresentFps());
+#endif
 	UpdateTargetSpeed();
 }
 

@@ -10,6 +10,7 @@
 #include "GS/Renderers/Common/GSInterlaceModePolicy.h"
 #include "GS/Renderers/Common/GSPresentationPolicy.h"
 #include "GS/Renderers/Common/GSSnapshotPolicy.h"
+#include "GS/Renderers/Common/LibretroHandoff.h"
 #include "GS/DriverReport/GSDriverReport.h"
 #include "GS/GSDump.h"
 #include "GS/GSDumpBundle.h"
@@ -21,6 +22,9 @@
 #ifdef ENABLE_VULKAN
 #include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKLibretro.h"
+#endif
+#ifdef ENABLE_OPENGL
+#include "GS/Renderers/OpenGL/GLLibretro.h"
 #endif
 #include "Host.h"
 #include "PerformanceMetrics.h"
@@ -1092,6 +1096,19 @@ static GSVector4 RemotePlayArea(const GSVector4& draw_rect)
 }
 #endif
 
+static bool HasLibretroCanvas()
+{
+#ifdef ENABLE_VULKAN
+	if (VKLibretro::Active)
+		return true;
+#endif
+#ifdef ENABLE_OPENGL
+	if (GLLibretro::Active)
+		return true;
+#endif
+	return false;
+}
+
 void GSRenderer::ShowField(const GSFieldShow::Field& show)
 {
 	const u32 field = show.field;
@@ -1283,14 +1300,13 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		bool metalfx_ran = false;
 		if (current && !blank_frame)
 		{
-#ifdef ENABLE_VULKAN
 			// Libretro: the output canvas is a backbuffer this side sizes, not
 			// a real window, so track the merged frame — expanded to the target
 			// aspect ratio (the internal-resolution screenshot rule) and
 			// clamped to the geometry advertised to the frontend — so internal
 			// upscale survives the present pass. Resize before the draw rect
 			// below is computed so the whole frame stays consistent.
-			if (VKLibretro::Active)
+			if (HasLibretroCanvas())
 			{
 				const float aspect = GetCurrentAspectRatioFloat(GetVideoMode() == GSVideoMode::SDTV_480P);
 				float fwidth = static_cast<float>(current->GetWidth());
@@ -1300,8 +1316,8 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 				else
 					fwidth = fheight * aspect;
 				const float clamp_scale = std::min({1.0f,
-					static_cast<float>(VKLibretro::kMaxCanvasWidth) / fwidth,
-					static_cast<float>(VKLibretro::kMaxCanvasHeight) / fheight});
+					static_cast<float>(LIBRETRO_MAX_CANVAS_WIDTH) / fwidth,
+					static_cast<float>(LIBRETRO_MAX_CANVAS_HEIGHT) / fheight});
 				const u32 canvas_width = std::max(1, static_cast<int>(std::lround(fwidth * clamp_scale)));
 				const u32 canvas_height = std::max(1, static_cast<int>(std::lround(fheight * clamp_scale)));
 				if (canvas_width != static_cast<u32>(g_gs_device->GetWindowWidth()) ||
@@ -1311,7 +1327,6 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 					ImGuiManager::WindowResized();
 				}
 			}
-#endif
 
 			src_rect = CalculateDrawSrcRect(current, m_real_size);
 			src_uv = GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy();

@@ -114,12 +114,46 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
     // a refresh bump so the slot tiles re-probe and show the imported save immediately.
     var notice by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
+    // Slots that hold a previous save, the state a save overwrote (`<slot file>.backup`): offered
+    // after the slots when loading, so a save over the wrong slot can be taken back.
+    val previousSaves by produceState(initialValue = emptyList<Pair<Int, java.io.File>>(), mode, refreshKey) {
+        value = if (mode != SaveMode.Load) emptyList() else withContext(Dispatchers.IO) {
+            runCatching {
+                (0 until SLOTS).mapNotNull { slot ->
+                    val path = NativeApp.getGamePathSlot(slot)
+                    if (path.isNullOrBlank()) null
+                    else java.io.File("$path.backup").takeIf { it.isFile }?.let { slot to it }
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
     // Slot pending deletion, confirmed before anything is removed.
     var deleteSlot by remember { mutableStateOf<Int?>(null) }
     // Delete MODE. Long-press works, but it is invisible and a controller cannot long-press —
     // both reported. With this armed, choosing a slot deletes it instead of loading/saving, so
     // the D-pad + A reaches deletion through the same path everything else uses.
     var deleteMode by remember { mutableStateOf(false) }
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val quickHistory by produceState(emptyList<java.io.File>(), mode, MainActivityRuntime.quickStateRevision.intValue) {
+        value = if (mode == SaveMode.Load) withContext(Dispatchers.IO) {
+            MainActivityRuntime.quickHistoryFiles()
+        } else emptyList()
+    }
+    fun confirmedLoad(action: () -> Boolean) {
+        if (busy || deleteMode) return
+        pendingAction = {
+            busy = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { runCatching(action).getOrDefault(false) }
+                busy = false
+                if (ok) onBack() else {
+                    failureReason = runCatching { NativeApp.getLastStateLoadError() }.getOrNull().orEmpty()
+                    failure = if (NativeApp.isHardcoreMode()) "savestate.error.hardcore" else "savestate.error.load"
+                }
+            }
+        }
+    }
     val importContext = androidx.compose.ui.platform.LocalContext.current
     val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
@@ -140,13 +174,13 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
             ArmsTopBar(
                 title = if (mode == SaveMode.Save) str("savestate.title.save")
                 else str("savestate.title.loadManage"),
-                leading = { RoundAction("←", str("action.back"), onBack, controllerId = "save.back") },
+                leading = { RoundAction("←", str("action.back"), { if (!busy) onBack() }, controllerId = "save.back") },
                 actions = {
-                    RoundAction("⤓", str("savestate.import"), onClick = { importLauncher.launch(arrayOf("*/*")) }, controllerId = "save.import")
+                    RoundAction("⤓", str("savestate.import"), onClick = { if (!busy) importLauncher.launch(arrayOf("*/*")) }, controllerId = "save.import")
                     RoundAction(
                         "🗑",
                         str("savestate.delete.mode"),
-                        onClick = { deleteMode = !deleteMode; notice = null; failure = null },
+                        onClick = { if (!busy) { deleteMode = !deleteMode; notice = null; failure = null } },
                         selected = deleteMode,
                         controllerId = "save.deleteMode",
                     )
@@ -176,21 +210,16 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
-            // Scrollable body: the Load screen stacks the auto-save options ABOVE the
-            // slot grid, and the interval-autosave row made that block tall enough to
-            // squeeze a weight(1f) grid — the two rows of tiles shrank to fit and looked
-            // squished (the reported scaling bug). Give the grid a FIXED height so the
-            // tiles are always full-size, and let the column scroll when options + grid
-            // together exceed a short screen. The Save screen has no options block, so it
-            // just shows the same full-size grid as before.
+            // Keep the latest saves visible when asynchronous history arrives.
+            val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+            androidx.compose.runtime.LaunchedEffect(quickHistory) {
+                if (quickHistory.isNotEmpty()) grid.scrollToItem(0)
+            }
             Column(
                 Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
             ) {
-                if (mode == SaveMode.Load) {
-                    AutoOptions(Modifier.fillMaxWidth().padding(horizontal = 8.dp))
-                    Spacer(Modifier.height(10.dp))
-                }
                 LazyHorizontalGrid(
+                    state = grid,
                     rows = GridCells.Fixed(2),
                     // Two comfortable rows of TILE_WIDTH_DP-wide tiles. Fixed, not
                     // weight — a bounded height is also required for a horizontal grid
@@ -200,21 +229,25 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                if (mode == SaveMode.Load) {
+                    items(quickHistory, key = { "quick_" + it.parentFile?.name }) { file ->
+                        QuickHistoryTile(
+                            file = file,
+                            latest = file == quickHistory.firstOrNull(),
+                            enabled = !busy && !deleteMode,
+                            onPick = { confirmedLoad { NativeApp.loadStateFromFile(file.absolutePath) == 1 } },
+                        )
+                    }
+                }
                 if (mode == SaveMode.Load && hasAutosave) {
                     item(key = "autosave") {
-                        AutosaveTile {
-                            scope.launch(Dispatchers.IO) {
-                                NativeApp.loadAutosaveState()
-                                withContext(Dispatchers.Main) { onBack() }
-                            }
+                        AutosaveTile(enabled = !busy && !deleteMode) {
+                            confirmedLoad { NativeApp.loadAutosaveState() }
                         }
                     }
                     items(olderAutosaves, key = { "autosave_$it" }) { n ->
-                        AutosaveTile(n) {
-                            scope.launch(Dispatchers.IO) {
-                                NativeApp.loadAutosaveStateAt(n)
-                                withContext(Dispatchers.Main) { onBack() }
-                            }
+                        AutosaveTile(n, enabled = !busy && !deleteMode) {
+                            confirmedLoad { NativeApp.loadAutosaveStateAt(n) }
                         }
                     }
                 }
@@ -224,15 +257,18 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                             mode,
                             refreshKey,
                             deleteMode = deleteMode,
-                            onDelete = { deleteSlot = it },
+                            onDelete = { if (!busy) deleteSlot = it },
                         ) { selected ->
                             // Armed for deletion: choosing a slot deletes it, so the pad reaches
                             // deletion through the same confirm press it uses everywhere else.
+                            if (busy) return@SlotTile
                             if (deleteMode) {
                                 deleteSlot = selected
                                 return@SlotTile
                             }
-                            scope.launch(Dispatchers.IO) {
+                            val action = {
+                                busy = true
+                                scope.launch(Dispatchers.IO) {
                                 // The result used to be discarded and onBack() called either way, so
                                 // a refused save closed the picker looking exactly like a successful
                                 // one — no state written, no warning. That is the reported "closes
@@ -241,7 +277,7 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                                     SaveMode.Save -> NativeApp.saveStateToSlot(selected)
                                     SaveMode.Load -> NativeApp.loadStateFromSlot(selected)
                                 }
-                                val busy = !ok && mode == SaveMode.Save &&
+                                val memcardBusy = !ok && mode == SaveMode.Save &&
                                     runCatching { NativeApp.isMemcardBusy() }.getOrDefault(false)
                                 val hardcore = !ok &&
                                     runCatching { NativeApp.isHardcoreMode() }.getOrDefault(false)
@@ -249,6 +285,7 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                                     runCatching { NativeApp.getLastStateLoadError() }.getOrNull().orEmpty().trim()
                                 } else ""
                                 withContext(Dispatchers.Main) {
+                                    busy = false
                                     failureReason = reason
                                     if (ok) {
                                         failure = null
@@ -263,10 +300,37 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                                             // this JNI logs — so it surfaced as a bare "couldn't
                                             // load that slot" with nothing in logcat. Name it.
                                             hardcore -> "savestate.error.hardcore"
-                                            busy -> "savestate.error.memcardBusy"
+                                            memcardBusy -> "savestate.error.memcardBusy"
                                             mode == SaveMode.Save -> "savestate.error.save"
                                             else -> "savestate.error.load"
                                         }
+                                    }
+                                }
+                                }
+                                Unit
+                            }
+                            if (mode == SaveMode.Load || NativeApp.getGamePathSlot(selected)
+                                    ?.let { java.io.File(it).isFile } == true) {
+                                pendingAction = action
+                            } else action()
+                        }
+                    }
+                    if (!deleteMode) items(previousSaves, key = { "previous_${it.first}" }) { (slot, file) ->
+                        PreviousTile(slot, file) {
+                            scope.launch(Dispatchers.IO) {
+                                val ok = runCatching {
+                                    val copy = SaveCatalog.previousCopy(importContext, file)
+                                    NativeApp.loadStateFromFile(copy.absolutePath) == 1
+                                }.getOrDefault(false)
+                                val reason = if (ok) "" else
+                                    runCatching { NativeApp.getLastStateLoadError() }.getOrNull().orEmpty().trim()
+                                withContext(Dispatchers.Main) {
+                                    failureReason = reason
+                                    if (ok) {
+                                        failure = null
+                                        onBack()
+                                    } else {
+                                        failure = "savestate.error.load"
                                     }
                                 }
                             }
@@ -275,6 +339,17 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    pendingAction?.let { action ->
+        com.armsx2.ui.common.ConfirmOverlay(
+            title = str(if (mode == SaveMode.Save) "savestate.title.save" else "touch.stateAction.load"),
+            message = str(if (mode == SaveMode.Save) "savestate.confirm.overwrite" else "savestate.confirm.load"),
+            destructive = true,
+            idPrefix = "save.confirm",
+            onDismiss = { pendingAction = null },
+            onConfirm = { pendingAction = null; action() },
+        )
     }
 
     // Delete confirmation for a long-pressed slot. ConfirmOverlay (not a Dialog) so the pad can
@@ -314,7 +389,7 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
 /** Auto-save-on-exit + auto-load-last-state-on-boot persistence toggles, and the
  *  interval autosave that writes the same slot while you play. */
 @Composable
-private fun AutoOptions(modifier: Modifier = Modifier) {
+internal fun AutoOptions(modifier: Modifier = Modifier, advanced: Boolean = false) {
     val prefs = MainActivityRuntime.prefs
     var autoSave by remember { mutableStateOf(prefs.getBoolean("autoSaveOnExit", false)) }
     var autoLoad by remember { mutableStateOf(prefs.getBoolean("autoLoadOnBoot", false)) }
@@ -325,13 +400,16 @@ private fun AutoOptions(modifier: Modifier = Modifier) {
     // str() is @Composable; valueFormatter is a plain lambda, so resolve up-front.
     val offLabel = str("savestate.autoSaveInterval.off")
     val everyLabel = str("savestate.autoSaveInterval.every")
+    if (!advanced) {
+        ToggleRow("save.opt.autoSave", str("pause.saveExit"), autoSave) { value ->
+            autoSave = value
+            prefs.edit().putBoolean("autoSaveOnExit", value).apply()
+        }
+        return
+    }
     GlassPanel(modifier = modifier, contentPadding = 12.dp) {
         Column {
-            ToggleRow("save.opt.autoSave", str("savestate.autoSaveOnExit"), autoSave) { value ->
-                autoSave = value
-                prefs.edit().putBoolean("autoSaveOnExit", value).apply()
-            }
-            Spacer(Modifier.height(6.dp))
+            Text(str("savestate.auto.scope"), style = MaterialTheme.typography.titleSmall)
             ToggleRow("save.opt.autoLoad", str("savestate.autoLoadOnBoot"), autoLoad) { value ->
                 autoLoad = value
                 prefs.edit().putBoolean("autoLoadOnBoot", value).apply()
@@ -401,9 +479,40 @@ private fun ToggleRow(controllerId: String, label: String, checked: Boolean, onC
     }
 }
 
+// The core can use compression methods java.util.zip does not support.
+internal fun readStateThumbnail(file: java.io.File): android.graphics.Bitmap? = runCatching {
+    NativeApp.getSaveStateImage(file.absolutePath)?.let { bytes ->
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+}.getOrNull()
+
+@Composable
+private fun QuickHistoryTile(file: java.io.File, latest: Boolean, enabled: Boolean, onPick: () -> Unit) {
+    val image by produceState<android.graphics.Bitmap?>(null, file) {
+        value = withContext(Dispatchers.IO) { readStateThumbnail(file) }
+    }
+    TileFrame(
+        controllerId = if (enabled) "save.quick." + file.parentFile?.name else null,
+        borderColor = MaterialTheme.colorScheme.primary,
+        backgroundColor = MaterialTheme.colorScheme.surfaceVariant,
+        enabled = enabled,
+        onClick = onPick,
+    ) {
+        image?.let {
+            Image(it.asImageBitmap(), str("savestate.quick.preview"), Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop)
+        }
+        BottomLabel(
+            title = str(if (latest) "savestate.quick.latest" else "savestate.quick.older"),
+            subtitle = formatSlotStamp(file.lastModified()),
+            titleColor = Color.White,
+        )
+    }
+}
+
 /** The [n]th newest autosave's tile: 1 the newest, 2 the one before it, and so on. */
 @Composable
-private fun AutosaveTile(n: Int = 1, onPick: () -> Unit) {
+private fun AutosaveTile(n: Int = 1, enabled: Boolean = true, onPick: () -> Unit) {
     val gamePath by produceState<String?>(initialValue = null, n) {
         value = withContext(Dispatchers.IO) {
             runCatching { if (n == 1) NativeApp.getAutosaveGamePath() else NativeApp.getAutosavePathAt(n) }.getOrNull()
@@ -425,7 +534,8 @@ private fun AutosaveTile(n: Int = 1, onPick: () -> Unit) {
         }
     }
     TileFrame(
-        controllerId = if (n == 1) "save.autosave" else "save.autosave.$n",
+        controllerId = if (!enabled) null else if (n == 1) "save.autosave" else "save.autosave.$n",
+        enabled = enabled,
         borderColor = Color(0xFFFFB347).copy(alpha = 0.7f),
         backgroundColor = Color(0xFF2F2820),
         onClick = onPick,
@@ -472,7 +582,7 @@ private fun SlotTile(
             runCatching { java.io.File(path).takeIf { it.isFile }?.lastModified() ?: 0L }.getOrDefault(0L)
         }
     }
-    val empty = gamePath.isNullOrEmpty()
+    val empty = stamp <= 0L
     // Load: empty slots disabled. Save: any slot is a valid target. Delete mode overrides both —
     // only an OCCUPIED slot can be deleted, whichever screen you came in on.
     val enabled = if (deleteMode) !empty else (mode == SaveMode.Save || !empty)
@@ -567,5 +677,31 @@ internal fun BoxScope.BottomLabel(title: String, subtitle: String?, titleColor: 
                 )
             }
         }
+    }
+}
+
+/** A slot's previous save: the state the last save to that slot replaced. */
+@Composable
+private fun PreviousTile(slot: Int, file: java.io.File, onPick: () -> Unit) {
+    val image by produceState<android.graphics.Bitmap?>(initialValue = null, file.path) {
+        value = withContext(Dispatchers.IO) { runCatching { com.armsx2.ui.ps2.statePicture(file.absolutePath) }.getOrNull() }
+    }
+    val stamp by produceState(initialValue = 0L, file.path) {
+        value = withContext(Dispatchers.IO) { runCatching { file.lastModified() }.getOrDefault(0L) }
+    }
+    TileFrame(
+        controllerId = "save.previous.$slot",
+        borderColor = Color(0xFF9FA8DA).copy(alpha = 0.7f),
+        backgroundColor = Color(0xFF23252F),
+        onClick = onPick,
+    ) {
+        image?.let {
+            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
+        BottomLabel(
+            title = "${str("savestate.previous")} · ${str("memcard.slot1").substringBefore(' ')} ${slot + 1}",
+            subtitle = formatSlotStamp(stamp),
+            titleColor = Color(0xFF9FA8DA),
+        )
     }
 }

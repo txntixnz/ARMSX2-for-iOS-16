@@ -159,15 +159,32 @@ class ThreadChoiceSettingTest {
         assertEquals(Triple(auto, on, on), resolved.threadChoices())
         assertEquals("1", ConfigStore.loadGlobal().emittedKeys()[vu1Key])
         assertEquals("0", resolved.emittedKeys()[vu1Key])
-        // The row is marked as the game's own although Auto is the factory default.
-        assertEquals(
-            com.armsx2.ui.settings.OverrideMark.User,
-            com.armsx2.ui.settings.decideMark(
-                gameDbSetsIt = false, overridesDatabase = false, differsFromDefault = false,
-                gamesOwn = storedForGame().has("vu1ThreadChoice"),
-            ),
-        )
+        // The row is marked as the game's own because Auto differs from global's On, even though
+        // Auto is the factory default.
+        assertEquals(com.armsx2.ui.settings.OverrideMark.User, vu1RowMark())
     }
+
+    @Test
+    fun aGameScreenSetBackToGlobalKeepsTheKeyAndLosesTheMark() {
+        ConfigStore.saveGlobal(choices(on, on, on))
+
+        saveOnGameScreen { it.copy(cpu = it.cpu.copy(vu1ThreadChoice = auto)) }
+        saveOnGameScreen { it.copy(cpu = it.cpu.copy(vu1ThreadChoice = on)) }
+
+        assertEquals(on, storedForGame().getInt("vu1ThreadChoice"))
+        assertEquals(com.armsx2.ui.settings.OverrideMark.None, vu1RowMark())
+
+        // Global moves on, the game stays where it was put, and the row says so again.
+        ConfigStore.saveGlobal(choices(auto, on, on))
+        assertEquals(on, ConfigStore.resolveForGame(gameKey).cpu.vu1ThreadChoice)
+        assertEquals(com.armsx2.ui.settings.OverrideMark.User, vu1RowMark())
+    }
+
+    /** The mark on the game's VU1 thread row, from what is stored. */
+    private fun vu1RowMark(): com.armsx2.ui.settings.OverrideMark =
+        com.armsx2.ui.settings.OverrideMarks(
+            ConfigStore.resolveForGame(gameKey), gameKey, SettingsScope.Game,
+        ).markFor("vu1ThreadChoice")
 
     @Test
     fun aChoiceSetForAGameStaysItsOwnWhenGlobalComesToEqualIt() {
@@ -267,13 +284,34 @@ class ThreadChoiceSettingTest {
     }
 
     @Test
+    fun clampingAndRoundingResetIndependently() {
+        val defaults = Settings()
+        val changed = defaults.copy(
+            cpu = defaults.cpu.copy(eeClampMode = 2, vuClampMode = 2, vu1ClampMode = 2),
+            emuCore = defaults.emuCore.copy(eeFpuRoundMode = 0, vu0RoundMode = 0, vu1RoundMode = 0),
+        )
+        val speed = changed.resetCategory(SettingsCategory.Performance)
+        assertEquals(changed.cpu, speed.cpu)
+        assertEquals(defaults.emuCore.eeFpuRoundMode, speed.emuCore.eeFpuRoundMode)
+        assertEquals(defaults.emuCore.vu0RoundMode, speed.emuCore.vu0RoundMode)
+        assertEquals(defaults.emuCore.vu1RoundMode, speed.emuCore.vu1RoundMode)
+        val fixes = changed.resetCategory(SettingsCategory.Advanced)
+        assertEquals(defaults.cpu.eeClampMode, fixes.cpu.eeClampMode)
+        assertEquals(defaults.cpu.vuClampMode, fixes.cpu.vuClampMode)
+        assertEquals(defaults.cpu.vu1ClampMode, fixes.cpu.vu1ClampMode)
+        assertEquals(changed.emuCore.eeFpuRoundMode, fixes.emuCore.eeFpuRoundMode)
+        assertEquals(changed.emuCore.vu0RoundMode, fixes.emuCore.vu0RoundMode)
+        assertEquals(changed.emuCore.vu1RoundMode, fixes.emuCore.vu1RoundMode)
+    }
+
+    @Test
     fun resetGivesAuto() {
         val forced = choices(off, on, on)
         val perf = forced.resetCategory(SettingsCategory.Performance)
         assertEquals(auto, perf.cpu.vu1ThreadChoice)
         assertEquals(auto, perf.cpu.iopThreadChoice)
-        assertEquals("the Performance tab does not own the GS split", on, perf.display.gsSplitChoice)
-        assertEquals(auto, forced.resetCategory(SettingsCategory.Graphics).display.gsSplitChoice)
+        assertEquals(auto, perf.display.gsSplitChoice)
+        assertEquals("Speed owns all three thread choices", on, forced.resetCategory(SettingsCategory.Graphics).display.gsSplitChoice)
     }
 
     @Test

@@ -145,8 +145,9 @@ fun ShaderChainSection(
     onParamsChange: (Map<String, Map<String, Float>>) -> Unit,
     scale: Int,
     onScaleChange: (Int) -> Unit,
+    showPresetControl: Boolean = true,
 ) {
-    ToggleRow(
+    if (showPresetControl) ToggleRow(
         str("renderer.shaderChain.label"),
         enabled,
         description = str("renderer.shaderChain.description"),
@@ -159,7 +160,7 @@ fun ShaderChainSection(
     // controller focus registry rather than parking focus on something inert.
     if (enabled) {
         SettingsDivider()
-        ShaderPresetPicker(preset, onPresetChange)
+        if (showPresetControl) ShaderPresetPicker(preset, onPresetChange)
         // Same gate one level down: with no preset there is nothing to enumerate, and the
         // section would be a row that opens onto an empty list.
         if (preset.isNotBlank()) {
@@ -297,10 +298,16 @@ private fun ShaderParamPicker(
 }
 
 @Composable
-private fun ShaderPresetPicker(preset: String, onPresetChange: (String) -> Unit) {
+internal fun ShaderPresetPicker(
+    preset: String,
+    onPresetChange: (String) -> Unit,
+    revision: Int = 0,
+    tools: (@Composable () -> Unit)? = null,
+) {
     // PS2 Mode: the presets as lists, a folder at a time.
     com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
         Ps2ShaderPresets(c, preset, onPresetChange)
+        tools?.invoke()
         return
     }
     val context = LocalContext.current
@@ -317,7 +324,7 @@ private fun ShaderPresetPicker(preset: String, onPresetChange: (String) -> Unit)
     // stale. Off the UI thread — a slang-shaders pack is a deep tree of thousands of files,
     // and the costing/grouping/sorting rides the same IO hop rather than landing in
     // composition.
-    LaunchedEffect(expanded.value) {
+    LaunchedEffect(expanded.value, revision) {
         if (!expanded.value) return@LaunchedEffect
         scanning.value = true
         try {
@@ -391,7 +398,7 @@ private fun ShaderPresetPicker(preset: String, onPresetChange: (String) -> Unit)
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    str("renderer.shaderChain.preset.label"),
+                    str(if (tools == null) "renderer.shaderChain.preset.label" else "renderer.shaderChain.label"),
                     color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 18.sp,
                     lineHeight = 23.sp,
@@ -462,6 +469,7 @@ private fun ShaderPresetPicker(preset: String, onPresetChange: (String) -> Unit)
             if (root?.count == 0 && !scanning.value) {
                 HelpText(str("renderer.shaderChain.empty") + "\n\n" + scan.value?.dir.orEmpty())
             }
+            tools?.invoke()
         }
     }
 }

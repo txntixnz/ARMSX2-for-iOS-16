@@ -27,6 +27,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -69,13 +70,13 @@
 #include "pcsx2/Achievements.h"
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/GS.h"
+#include "pcsx2/GS/Renderers/Common/LibretroHandoff.h"
 #ifdef ENABLE_VULKAN
 #include "pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "pcsx2/GS/Renderers/Vulkan/VKLibretro.h"
 #endif
 #ifdef ENABLE_OPENGL
 #include "pcsx2/GS/Renderers/OpenGL/GLLibretro.h"
-#include "pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.h"
 #endif
 #include "pcsx2/GameList.h"
 #include "pcsx2/Host.h"
@@ -86,6 +87,7 @@
 #include "pcsx2/ImGui/ImGuiManager.h"
 #include "pcsx2/Input/InputManager.h"
 #include "pcsx2/MTGS.h"
+#include "pcsx2/MTVU.h"
 #include "pcsx2/PerformanceMetrics.h"
 #include "pcsx2/SaveState.h"
 #include "pcsx2/Memory.h"
@@ -150,6 +152,8 @@ namespace LibretroCore
 	static bool InitializeConfig();
 	static void CPUThreadMain(VMBootParameters initial_params);
 	static void DrainCPUThreadQueue();
+	static void WaitForGLContext();
+	static bool IsGLContextLost();
 
 	// Placeholder frame while there is no real presentation path (M2).
 	static constexpr u32 kFrameWidth = 640;
@@ -172,6 +176,9 @@ namespace LibretroCore
 	static bool s_hw_render_gl = false;
 	static std::atomic<bool> s_cpu_thread_initialized{false};
 	static std::atomic<bool> s_context_ready{false};
+	// The CPU thread is in WaitForGLContext() with the GS closed. Under s_cpu_queue_lock, as the changes of
+	// s_context_ready are with GL.
+	static bool s_waits_for_gl_context = false;
 } // namespace LibretroCore
 
 // Settings persistence (INI under the frontend's system directory).
@@ -516,6 +523,8 @@ void Host::PumpMessagesOnCPUThread()
 {
 	if (s_shutdown_requested.load(std::memory_order_acquire) && VMManager::HasValidVM())
 		VMManager::SetState(VMState::Stopping);
+	else if (LibretroCore::IsGLContextLost() && VMManager::GetState() == VMState::Running)
+		VMManager::SetState(VMState::Paused); // back to CPUThreadMain, which closes the GS
 
 	LibretroCore::DrainCPUThreadQueue();
 }
@@ -531,22 +540,17 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block)
 			return;
 		}
 
-		std::mutex done_lock;
-		std::condition_variable done_cv;
-		bool done = false;
-		auto wrapped = [&function, &done_lock, &done_cv, &done]() {
-			function();
-			std::lock_guard<std::mutex> lk(done_lock);
-			done = true;
-			done_cv.notify_all();
-		};
+		auto task = std::make_shared<std::packaged_task<void()>>(std::move(function));
+		const std::future<void> done = task->get_future();
 		{
 			std::lock_guard<std::mutex> lock(s_cpu_queue_lock);
-			s_cpu_queue.emplace_back(std::move(wrapped));
+			if (!LibretroCore::s_vm_thread_running.load(std::memory_order_acquire))
+				return;
+			s_cpu_queue.emplace_back([task = std::move(task)]() { (*task)(); });
 		}
 		s_cpu_queue_cv.notify_all();
-		std::unique_lock<std::mutex> lk(done_lock);
-		done_cv.wait(lk, [&done]() { return done; });
+		// Over too when the CPU thread ends and drops what is still queued.
+		done.wait();
 		return;
 	}
 
@@ -709,6 +713,58 @@ END_HOTKEY_LIST()
 // CPU thread
 //////////////////////////////////////////////////////////////////////////
 
+bool LibretroCore::IsGLContextLost()
+{
+	return s_hw_render_gl && !s_context_ready.load(std::memory_order_acquire);
+}
+
+// The GS draws in a context that shares the frontend's, so it can only be open while the frontend has one. When the
+// frontend takes its context away, to unload the game or to rebuild its video, this closes the GS and keeps its state,
+// and the game waits here for the next context. A game that has not booted yet waits here for the first one.
+void LibretroCore::WaitForGLContext()
+{
+	const bool was_open = MTGS::IsOpen();
+	std::vector<u8> gs_state;
+	freezeData fd = {};
+	MTGS::FreezeData freeze = {&fd, 0};
+	if (was_open)
+	{
+		if (VMManager::GetState() == VMState::Running)
+			VMManager::SetState(VMState::Paused);
+		if (THREAD_VU1)
+			vu1Thread.WaitVU();
+
+		MTGS::Freeze(FreezeAction::Size, freeze);
+		gs_state.resize(fd.size);
+		fd.data = gs_state.data();
+		MTGS::Freeze(FreezeAction::Save, freeze);
+		MTGS::WaitForClose();
+	}
+
+	{
+		std::unique_lock<std::mutex> lock(s_cpu_queue_lock);
+		s_waits_for_gl_context = true;
+		s_cpu_queue_cv.notify_all();
+		// What is queued meanwhile stays queued: a save state needs the GS.
+		while (IsGLContextLost() && !s_shutdown_requested.load(std::memory_order_acquire))
+			s_cpu_queue_cv.wait_for(lock, std::chrono::milliseconds(100));
+		s_waits_for_gl_context = false;
+	}
+
+	if (!was_open || s_shutdown_requested.load(std::memory_order_acquire))
+		return;
+
+	if (!MTGS::WaitForOpen())
+	{
+		Console.Error("The GS could not open on the frontend's new GL context.");
+		s_shutdown_requested.store(true, std::memory_order_release);
+		return;
+	}
+	MTGS::Freeze(FreezeAction::Load, freeze);
+	if (VMManager::GetState() == VMState::Paused)
+		VMManager::SetState(VMState::Running);
+}
+
 void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 {
 	Threading::SetNameOfCurrentThread("CPU Thread");
@@ -729,12 +785,13 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 
 	// With Vulkan HW render the boot has to wait for the frontend's context
 	// negotiation + context_reset; booting earlier would open MTGS before
-	// VKLibretro::Init holds the shared instance.
-	while ((s_hw_render_vulkan || s_hw_render_gl) && !s_context_ready.load(std::memory_order_acquire) &&
+	// VKLibretro::Init holds the shared instance. With GL it waits too, in the
+	// loop below.
+	while (s_hw_render_vulkan && !s_context_ready.load(std::memory_order_acquire) &&
 			!s_shutdown_requested.load(std::memory_order_acquire))
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-	std::fprintf(stderr, "[libretro] CPU thread: context ready, entering VM state machine (boot file: %s)\n",
+	std::fprintf(stderr, "[libretro] CPU thread: entering VM state machine (boot file: %s)\n",
 		initial_params.filename.c_str());
 
 	std::optional<VMBootParameters> pending_boot = std::move(initial_params);
@@ -742,6 +799,11 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 	while (!s_shutdown_requested.load(std::memory_order_acquire))
 	{
 		DrainCPUThreadQueue();
+		if (IsGLContextLost())
+		{
+			WaitForGLContext();
+			continue;
+		}
 
 		const VMState state = VMManager::GetState();
 		switch (state)
@@ -815,7 +877,12 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 
 	VMManager::Internal::CPUThreadShutdown();
 	s_cpu_thread_id.store(std::thread::id{}, std::memory_order_release);
-	s_vm_thread_running.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(s_cpu_queue_lock);
+		s_vm_thread_running.store(false, std::memory_order_release);
+		s_cpu_queue.clear();
+	}
+	s_cpu_queue_cv.notify_all();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1715,46 +1782,40 @@ static void OnGLContextReset(void)
 	}
 
 	s_gl_present_fbo = 0;
-	LibretroCore::s_context_ready.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(s_cpu_queue_lock);
+		LibretroCore::s_context_ready.store(true, std::memory_order_release);
+	}
+	s_cpu_queue_cv.notify_all();
 	SetFramePacing(true);
 }
 
 static void OnGLContextDestroy(void)
 {
 	// Runs on: the frontend's video thread, before the frontend destroys its
-	// context, while the GS thread keeps going. Stop the handoff first so the
-	// GS thread cannot park waiting for a retro_run that is not coming, then
-	// have it let go of its own context.
+	// context, while the game keeps going. Stop the handoff first so the GS
+	// thread cannot park waiting for a retro_run that is not coming, then have
+	// the CPU thread close the GS.
 	//
-	// That last part has to happen HERE rather than when the device is torn
-	// down later: the GS thread's context shares an EGL display with the
-	// frontend's, and the frontend ends by terminating it - after which every
-	// handle the GS thread holds points into freed driver state, and even
-	// unbinding the context is a fault inside the driver. This is the last
-	// moment those handles are still good.
+	// That has to be over before this returns: the GS thread's context shares
+	// an EGL display with the frontend's, and the frontend ends by terminating
+	// it - after which every handle the GS thread holds points into freed
+	// driver state.
 	SetFramePacing(false);
-	LibretroCore::s_context_ready.store(false, std::memory_order_release);
-
-	if (MTGS::IsOpen())
 	{
-		// Through Host::RunOnGSThread rather than MTGS::RunOnGSThread: this is
-		// the frontend's thread, and the ring takes packets from the CPU thread
-		// only.
-		//
-		// The flag is shared rather than a local by reference, because the wait
-		// below gives up after two seconds: a callback that ran after that
-		// would be writing through a reference to a stack slot that is gone.
-		auto gs_released = std::make_shared<std::atomic_bool>(false);
-		Host::RunOnGSThread([gs_released]() {
-			if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::OpenGL)
-				static_cast<GSDeviceOGL*>(g_gs_device.get())->AbandonContext(true);
-			gs_released->store(true, std::memory_order_release);
+		std::unique_lock<std::mutex> lock(s_cpu_queue_lock);
+		LibretroCore::s_context_ready.store(false, std::memory_order_release);
+		s_cpu_queue_cv.notify_all();
+		s_cpu_queue_cv.wait(lock, []() {
+			return LibretroCore::s_waits_for_gl_context ||
+				!LibretroCore::s_vm_thread_running.load(std::memory_order_acquire);
 		});
-		for (int i = 0; i < 2000 && !gs_released->load(std::memory_order_acquire); i++)
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		if (!gs_released->load(std::memory_order_acquire))
-			log_cb(RETRO_LOG_ERROR, "The GS thread did not let go of its GL context in time.\n");
 	}
+
+	// A picture nobody took has no texture any more, and its fence goes with
+	// the context.
+	GLLibretro::Frame frame;
+	GLLibretro::TakeFrame(&frame, std::chrono::milliseconds(0));
 
 	// The FBO went with the context; a new one gets made against whatever
 	// context_reset hands over next.
@@ -1992,18 +2053,48 @@ RETRO_API void retro_get_system_info(struct retro_system_info* info)
 	info->block_extract = true;
 }
 
+// The size of the last picture handed to the frontend; 0 until there is one. The GS sizes its canvas to the picture,
+// already at its aspect ratio (GSRenderer::ShowField), so it changes with the game's video mode and internal resolution.
+static u32 s_picture_width = 0;
+static u32 s_picture_height = 0;
+
+static retro_game_geometry GetGeometry()
+{
+	const bool known = (s_picture_width != 0);
+	retro_game_geometry geometry = {};
+	geometry.base_width = known ? s_picture_width : LibretroCore::kFrameWidth;
+	geometry.base_height = known ? s_picture_height : LibretroCore::kFrameHeight;
+	geometry.max_width = LIBRETRO_MAX_CANVAS_WIDTH;
+	geometry.max_height = LIBRETRO_MAX_CANVAS_HEIGHT;
+	geometry.aspect_ratio =
+		known ? static_cast<float>(s_picture_width) / static_cast<float>(s_picture_height) : 4.0f / 3.0f;
+	return geometry;
+}
+
+// Hands over the picture that waits in the frontend's context, or repeats the last one. A repeat has the size of the
+// picture it repeats: RetroArch computes its integer scaling from the size it gets here, not from the geometry.
+static void ShowPicture(u32 width, u32 height)
+{
+	if (width != s_picture_width || height != s_picture_height)
+	{
+		s_picture_width = width;
+		s_picture_height = height;
+		retro_game_geometry geometry = GetGeometry();
+		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
+	}
+	video_cb(RETRO_HW_FRAME_BUFFER_VALID, width, height, 0);
+}
+
+static void RepeatPicture()
+{
+	const retro_game_geometry geometry = GetGeometry();
+	video_cb(nullptr, geometry.base_width, geometry.base_height, 0);
+}
+
 RETRO_API void retro_get_system_av_info(struct retro_system_av_info* info)
 {
 	std::memset(info, 0, sizeof(*info));
-	info->geometry.base_width = LibretroCore::kFrameWidth;
-	info->geometry.base_height = LibretroCore::kFrameHeight;
-	info->geometry.max_width = LibretroCore::kFrameWidth;
-	info->geometry.max_height = LibretroCore::kFrameHeight;
-#ifdef ENABLE_VULKAN
-	info->geometry.max_width = VKLibretro::kMaxCanvasWidth;
-	info->geometry.max_height = VKLibretro::kMaxCanvasHeight;
-#endif
-	info->geometry.aspect_ratio = 4.0f / 3.0f;
+	info->geometry = GetGeometry();
 	info->timing.fps = kInitialFrameRate;
 	info->timing.sample_rate = 48000.0;
 }
@@ -2361,6 +2452,7 @@ RETRO_API void retro_unload_game(void)
 	s_base_settings.reset();
 	s_secrets_settings.reset();
 	LibretroCore::s_content_path.clear();
+	s_picture_width = s_picture_height = 0;
 	s_disk_images.clear();
 	s_disk_index = 0;
 	s_disk_ejected = false;
@@ -2447,14 +2539,6 @@ RETRO_API void retro_run(void)
 #ifdef ENABLE_VULKAN
 	if (LibretroCore::s_hw_render_vulkan)
 	{
-		// A frontend reads the picture size from this callback on every frame,
-		// duplicates included, and RetroArch computes its integer scaling from
-		// that number rather than from the geometry the core announces. So a
-		// duplicate must not report a different size than the frame it repeats:
-		// the size the last real frame went out at is carried here for it.
-		static u32 last_frame_width = LibretroCore::kFrameWidth;
-		static u32 last_frame_height = LibretroCore::kFrameHeight;
-
 		// M2: consume the newest GS frame (if any) and hand it to the
 		// frontend. The retro_vulkan_image storage must outlive this call --
 		// the frontend keeps the pointer for cached-frame replays.
@@ -2462,24 +2546,6 @@ RETRO_API void retro_run(void)
 		auto* vulkan = static_cast<retro_hw_render_interface_vulkan*>(VKLibretro::GetHWRenderInterface());
 		if (VKLibretro::TakeFrame(&frame, vsync_wait) && vulkan)
 		{
-			// The GS present path sizes the canvas to the (aspect-expanded)
-			// merged frame, so it changes with the internal resolution — keep
-			// the frontend's geometry in sync so scaling stays correct.
-			static u32 last_geometry_width = 0;
-			static u32 last_geometry_height = 0;
-			if (frame.width != last_geometry_width || frame.height != last_geometry_height)
-			{
-				last_geometry_width = frame.width;
-				last_geometry_height = frame.height;
-				retro_game_geometry geometry = {};
-				geometry.base_width = frame.width;
-				geometry.base_height = frame.height;
-				geometry.max_width = VKLibretro::kMaxCanvasWidth;
-				geometry.max_height = VKLibretro::kMaxCanvasHeight;
-				// The canvas is already aspect-corrected; display it 1:1.
-				geometry.aspect_ratio = static_cast<float>(frame.width) / static_cast<float>(frame.height);
-				environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
-			}
 			static retro_vulkan_image vkimage;
 			vkimage = {};
 			vkimage.image_view = frame.view;
@@ -2491,13 +2557,11 @@ RETRO_API void retro_run(void)
 					VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
 				{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
 			vulkan->set_image(vulkan->handle, &vkimage, 0, nullptr, vulkan->queue_index);
-			last_frame_width = frame.width;
-			last_frame_height = frame.height;
-			video_cb(RETRO_HW_FRAME_BUFFER_VALID, frame.width, frame.height, 0);
+			ShowPicture(frame.width, frame.height);
 		}
 		else
 		{
-			video_cb(nullptr, last_frame_width, last_frame_height, 0);
+			RepeatPicture();
 		}
 	}
 	else
@@ -2508,8 +2572,6 @@ RETRO_API void retro_run(void)
 		// This thread has the frontend's context current and the GS thread's
 		// context shares its objects, so the texture the GS just published can
 		// be read straight into the frontend's framebuffer.
-		static u32 last_gl_width = LibretroCore::kFrameWidth;
-		static u32 last_gl_height = LibretroCore::kFrameHeight;
 		GLLibretro::Frame frame;
 		if (s_gl_hw_render.get_current_framebuffer && GLLibretro::TakeFrame(&frame, vsync_wait))
 		{
@@ -2545,16 +2607,12 @@ RETRO_API void retro_run(void)
 			// frame.width x frame.height of its framebuffer - which is exactly
 			// where a GL blit to (0,0) lands.
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, target_fbo);
-			last_gl_width = frame.width;
-			last_gl_height = frame.height;
-			video_cb(RETRO_HW_FRAME_BUFFER_VALID, frame.width, frame.height, 0);
+			ShowPicture(frame.width, frame.height);
 		}
 		else
 		{
-			// Nothing new - still booting, or a duplicate frame. Repeat at the
-			// size the last real one arrived at, so a frontend that scales by
-			// integers does not recompute its viewport in between.
-			video_cb(nullptr, last_gl_width, last_gl_height, 0);
+			// Nothing new - still booting, or a duplicate frame.
+			RepeatPicture();
 		}
 #endif
 	}
@@ -2619,7 +2677,7 @@ RETRO_API size_t retro_serialize_size(void)
 
 RETRO_API bool retro_serialize(void* data, size_t size)
 {
-	if (!VMManager::HasValidVM())
+	if (!VMManager::HasValidVM() || LibretroCore::IsGLContextLost())
 		return false;
 
 	// The state freeze needs the GS thread to respond.
@@ -2662,7 +2720,7 @@ RETRO_API bool retro_serialize(void* data, size_t size)
 
 RETRO_API bool retro_unserialize(const void* data, size_t size)
 {
-	if (!VMManager::HasValidVM() || size < sizeof(u64))
+	if (!VMManager::HasValidVM() || LibretroCore::IsGLContextLost() || size < sizeof(u64))
 		return false;
 
 	u64 zip_size;

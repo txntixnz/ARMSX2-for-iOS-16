@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -109,8 +111,8 @@ import androidx.core.content.edit
  * tab uses.
  *
  * A row that edits a [com.armsx2.config.Settings] field names it with `field`, the key
- * Settings.toJson uses. That is what tints the row (see [OverrideMarks]): green where the game
- * database sets it for the game, soft red where it is not at a default. Each also gets a small marker,
+ * Settings.toJson uses. That is what tints the row (see [OverrideMarks]): purple where the game
+ * database sets it for the game, soft red where it differs from the inherited value or global default. Each also gets a small marker,
  * a diamond for the database and a circle for the player, so it does not rest on colour alone. A row with no
  * `field` (an app preference, a preset, a picker over several fields) is never tinted.
  */
@@ -1556,6 +1558,43 @@ fun SegmentedRow(
             }
         }
     }
+}
+
+/** One choice as a chip of its own, highlighted as [SegmentedRow] highlights the option in force. */
+@Composable
+internal fun ChoiceChip(
+    label: String,
+    selected: Boolean,
+    controllerId: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    val colors = MaterialTheme.colorScheme
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                label,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        modifier = modifier.controllerFocusable(controllerId, shape, onConfirm = onClick),
+        shape = shape,
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = colors.primaryContainer,
+            selectedLabelColor = colors.primary,
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            selectedBorderColor = colors.primary,
+            selectedBorderWidth = 1.dp,
+        ),
+    )
 }
 
 /** Multi-row variant for longer option lists. Keeps deinterlacing / hardware

@@ -59,27 +59,16 @@ internal fun AutoTuneSection(state: MutableState<Settings>) {
     val lines by produceState(initialValue = emptyList<String>(), settingsKey, version) {
         value = withContext(Dispatchers.IO) { AutoTuneStore.describe(settingsKey) }
     }
-    var confirming by remember { mutableStateOf(false) }
+    var confirming by remember(settingsKey) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
-        Text(
-            str("autotune.changes.title"),
-            color = MaterialTheme.colorScheme.primary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(6.dp))
-        if (lines.isEmpty()) {
-            Text(str("autotune.changes.none"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
-        } else {
-            lines.forEach { line ->
-                Text(line, color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp, lineHeight = 22.sp)
-            }
+    if (lines.isEmpty()) return
+    CollapsibleSection("${str("pause.tuningResults")} (${lines.size})") {
+        lines.forEach { line ->
+            HelpText(line)
+            SettingsDivider()
         }
-    }
-    if (lines.isNotEmpty()) {
         val ask = { confirming = true }
         Surface(
             onClick = ask,
@@ -119,8 +108,10 @@ internal fun AutoTuneSection(state: MutableState<Settings>) {
                     val outcome = AutoTuneStore.reset(settingsKey)
                     // What the screens show is the stored settings again, without the values auto-tune put there.
                     val shown = withContext(Dispatchers.IO) { ConfigStore.resolveForDisplay(settingsKey) }
-                    state.value = shown
-                    InGameOverlay.settingsState.value = shown
+                    if (InGameOverlay.editingGame && InGameOverlay.currentSerial.value == settingsKey) {
+                        state.value = shown
+                        InGameOverlay.settingsState.value = shown
+                    }
                     version++
                     val text = when {
                         outcome == null || !outcome.hadRecord -> I18n.get("autotune.reset.nothing")
