@@ -998,6 +998,11 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
 		{{"Automatic", nullptr}, {"Off", nullptr}, {"Weave TFF", nullptr}, {"Weave BFF", nullptr},
 			{"Bob TFF", nullptr}, {"Bob BFF", nullptr}, {"Blend TFF", nullptr}, {"Blend BFF", nullptr},
 			{"Adaptive TFF", nullptr}, {"Adaptive BFF", nullptr}, {nullptr, nullptr}}, "Automatic"},
+	{"armsx2_pcrtc_antiblur", "PCRTC Anti-Blur", "PCRTC Anti-Blur",
+		"Some games blend each line with the one below it, to reduce flicker on a TV. Anti-Blur removes "
+		"that blend for a sharper picture. Disabled shows the picture as the PS2 did.",
+		nullptr, "video",
+		{{"enabled", nullptr}, {"disabled", nullptr}, {nullptr, nullptr}}, "enabled"},
 	{"armsx2_no_interlacing_patches", "No-Interlacing Patches (restart)", "No-Interlacing Patches (restart)",
 		"Patches supported games to render progressive instead of interlaced — sharper than any deinterlacer.",
 		nullptr, "video",
@@ -1123,6 +1128,7 @@ static struct retro_variable kCoreVariables[] = {
 	{"armsx2_upscale", "Internal resolution; 1x|2x|3x|4x"},
 	{"armsx2_aspect_ratio", "Aspect ratio; Auto 4:3/3:2|4:3|16:9|Stretch"},
 	{"armsx2_deinterlacing", "Deinterlacing; Automatic|Off|Weave TFF|Weave BFF|Bob TFF|Bob BFF|Blend TFF|Blend BFF|Adaptive TFF|Adaptive BFF"},
+	{"armsx2_pcrtc_antiblur", "PCRTC anti-blur; enabled|disabled"},
 	{"armsx2_no_interlacing_patches", "No-interlacing patches (restart); disabled|enabled"},
 	{"armsx2_widescreen_patches", "Widescreen patches (restart); disabled|enabled"},
 	{"armsx2_blending_accuracy", "Blending accuracy; Basic|Minimum|Medium|High|Full|Maximum"},
@@ -1349,6 +1355,10 @@ static void ApplyCoreOptions(bool startup)
 				}
 			}
 		}
+
+		var = {"armsx2_pcrtc_antiblur", nullptr};
+		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+			s_base_settings->SetBoolValue("EmuCore/GS", "pcrtc_antiblur", std::strcmp(var.value, "disabled") != 0);
 
 		var = {"armsx2_no_interlacing_patches", nullptr};
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -2059,7 +2069,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
 	{
 		params.source_type = CDVD_SourceType::NoDisc;
 	}
-	params.fast_boot = true;
+	// fast_boot stays unset: a value here would override the armsx2_fast_boot option.
 
 	s_shutdown_requested.store(false, std::memory_order_release);
 

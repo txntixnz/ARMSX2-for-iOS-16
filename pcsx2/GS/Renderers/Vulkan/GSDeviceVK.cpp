@@ -1226,13 +1226,13 @@ bool GSDeviceVK::ProcessDeviceExtensions()
 
 	// Mali r44p1 loses the device under an in-pass self-read. This alone does not avoid it: the
 	// driver-bug database also puts r44p1 on the render-target copy road.
-	// Imagination's driver: the self-read goes through a subpass input attachment instead of the
+	// Imagination's driver and V3DV: the self-read goes through a subpass input attachment instead of the
 	// feedback-loop layout, so it stays in tile memory (see VulkanDeviceRules).
 	if (m_device_rules.avoid_feedback_loop_layout)
 	{
-		if (IsDevicePowerVR())
-			Console.WriteLn("PowerVR: not using the attachment-feedback-loop layout; the in-pass self-read uses a "
-							"subpass input attachment.");
+		if (m_device_rules.ordered_input_attachment_read)
+			Console.WriteLn("%s: not using the attachment-feedback-loop layout; the in-pass self-read uses a "
+							"subpass input attachment.", IsDevicePowerVR() ? "PowerVR" : "V3DV");
 		else
 			Console.WriteLn("Mali r44p1: disabling attachment-feedback-loop blend path (DEVICE_LOST workaround).");
 		m_optional_extensions.vk_ext_attachment_feedback_loop_layout = false;
@@ -2690,6 +2690,7 @@ VkRenderPass GSDeviceVK::CreateCachedRenderPass(RenderPassCacheKey requested)
 	// road is expected to issue an in-pass barrier (offset reads are copied, and the depth feedback
 	// loop stays off without rasterization-order depth access), so this is a no-cost guard that keeps
 	// any barrier that does reach SendHWDraw valid rather than undefined.
+	// V3DV needs it: a draw that reads its own depth keeps its barriers there.
 	const bool self_dependency = !m_features.framebuffer_fetch ||
 	                             !m_optional_extensions.vk_ext_rasterization_order_attachment_access;
 	std::array<VkSubpassDependency, 3> subpass_dependency;
@@ -4623,6 +4624,7 @@ GSSelfReadRoadDecision GSDeviceVK::ResolveSelfReadRoad()
 	//     destination read is a barrier per primitive.
 	//   Adreno: on wherever the extension is, on every OS, except the parts the database denies and
 	//     the Adreno 8xx Qualcomm driver.
+	//   V3DV: on where the device rules say its input-attachment read is ordered.
 	//   Other vendors: trusted on Android builds only.
 	const bool is_mali_vk = IsDeviceMali();
 	const bool is_adreno = IsDeviceAdreno();
@@ -4655,6 +4657,7 @@ GSSelfReadRoadDecision GSDeviceVK::ResolveSelfReadRoad()
 	fetch_inputs.user_disabled = GSConfig.DisableFramebufferFetch;
 	fetch_inputs.is_mali = is_mali_vk;
 	fetch_inputs.is_adreno = is_adreno;
+	fetch_inputs.is_broadcom = IsDeviceBroadcom();
 	fetch_inputs.is_xclipse = is_xclipse_vk;
 	fetch_inputs.is_adreno8xx_proprietary = is_adreno8xx_proprietary;
 	fetch_inputs.broken_destination_read = roaa_destination_read_is_broken;
@@ -4662,7 +4665,7 @@ GSSelfReadRoadDecision GSDeviceVK::ResolveSelfReadRoad()
 #ifdef __ANDROID__
 	fetch_inputs.any_vendor_trusted = true;
 #endif
-	// PowerVR on Imagination's driver orders a single-sample subpassLoad in tile memory without the
+	// PowerVR on Imagination's driver and V3DV order a single-sample subpassLoad in tile memory without the
 	// extension (VulkanDeviceRules::ordered_input_attachment_read). Only where the layout extension
 	// is off, so the read is spelled subpassLoad: the ordering says nothing about a sampler read.
 	fetch_inputs.ordered_without_roaa = m_device_rules.ordered_input_attachment_read &&
@@ -4691,7 +4694,8 @@ GSSelfReadRoadDecision GSDeviceVK::ResolveSelfReadRoad()
 	road_inputs.driver_orders_declared_loop = GetMobileDriverProfile().orders_declared_feedback_loop &&
 		(!order_on_request || m_optional_extensions.vk_ext_rasterization_order_attachment_access);
 	// The database saying this part belongs on the declared loop with our own barriers kept: Turnip on
-	// Adreno 730 and up, the 722 and every 8xx part, where the copy road renders wrong or costs passes.
+	// Adreno 730 and up, the 725, the 722 and every 8xx part, where the copy road renders wrong or costs
+	// passes.
 	road_inputs.driver_prefers_declared_loop_with_barriers =
 		GetMobileDriverProfile().prefers_declared_loop_with_barriers;
 	// Turnip on the Adreno 613: the copy road, with the destination-alpha draws alone in a declared loop.
@@ -5074,7 +5078,7 @@ void GSDeviceVK::LogResolvedFeatures(const GSSelfReadRoadDecision& road, bool de
 				"TRUSTED" :
 				"NOT trusted on this part -- generation 1 covers Turnip on Adreno 6xx gen2 and later "
 				"(621, 623, 640, 643, 644, 650, 660, 663, 680, 690), "
-				"generation 2 adds Adreno 730 and up");
+				"generation 2 adds Adreno 730 and up and the 725");
 	}
 	// Printed whenever the profile carries the rule, in effect or not.
 	if (GetMobileDriverProfile().prefers_declared_loop_with_barriers)
