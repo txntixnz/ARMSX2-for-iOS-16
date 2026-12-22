@@ -258,6 +258,23 @@ add_pcsx2_test(recompiler_tests
 	vu_mul_deficit_tests.cpp
 )
 
+if(ENABLE_PINE_DEBUGGER)
+	target_sources(recompiler_tests PRIVATE
+		ee_debugger_tests.cpp
+		ee_retire_tests.cpp
+		pine_step_tests.cpp
+		pine_control_proof_tests.cpp
+		pine_trace_proof_tests.cpp
+		pine_ee_slot_tests.cpp
+		pine_iop_slot_tests.cpp
+		pine_int_slot_tests.cpp
+		pine_access_tests.cpp
+		pine_code_tests.cpp
+		pine_dispatch_tests.cpp
+		pine_module_tests.cpp
+		iop_debugger_tests.cpp)
+endif()
+
 target_include_directories(recompiler_tests PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}
 	${CMAKE_CURRENT_SOURCE_DIR}/..

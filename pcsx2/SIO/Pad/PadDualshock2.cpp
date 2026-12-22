@@ -968,6 +968,9 @@ bool PadDualshock2::CapturePlayerInput(PadScript::PadFrame* out)
 
 void PadDualshock2::SetHeldInput(const PadScript::PadFrame* state)
 {
+#ifdef ENABLE_PINE_DEBUGGER
+	observeHeld = false;
+#endif
 	if (!state)
 	{
 		// The player's taps under the hold were not for the guest.
@@ -991,6 +994,24 @@ void PadDualshock2::SetHeldInput(const PadScript::PadFrame* state)
 	held.ry = state->ry;
 	held.on = true;
 }
+
+#ifdef ENABLE_PINE_DEBUGGER
+bool PadDualshock2::ObserveHeldInput(const PadScript::PadFrame& expected)
+{
+	if (!held.on || held.lx != expected.lx || held.ly != expected.ly ||
+		held.rx != expected.rx || held.ry != expected.ry)
+		return false;
+	const u32 buttons = held.buttons.Load();
+	for (u32 i = 0; i < PadScript::NUM_BUTTONS; i++)
+	{
+		if (IsButtonBitSet(buttons, bitmaskMapping[i]) != bool(expected.pressed & (1u << i)) ||
+			held.pressure[i] != expected.pressure[i])
+			return false;
+	}
+	observeHeld = true;
+	return true;
+}
+#endif
 
 bool PadDualshock2::IsAnalogLightEnabled() const
 {
@@ -1083,6 +1104,10 @@ u8 PadDualshock2::SendCommandByte(u8 commandByte)
 			}
 	}
 
+#ifdef ENABLE_PINE_DEBUGGER
+	if (observeHeld && currentCommand == Pad::Command::POLL) [[unlikely]]
+		PadScript::OnDebuggerPollByte(unifiedSlot, commandBytesReceived, ret);
+#endif
 	this->commandBytesReceived++;
 	return ret;
 }

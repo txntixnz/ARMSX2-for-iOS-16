@@ -29,10 +29,16 @@
 #include "IopThread/IopBridge.h"
 #include "IopThread/OwnerAsserts.h"
 
+#include "DebugTools/PineCode.h"
+#include "DebugTools/PineStep.h"
+#include "DebugTools/PinePoint.h"
+#include "DebugTools/PineRetire.h"
 #include "DebugTools/Breakpoints.h"
+#include "DebugTools/Debug.h"
 #include "DebugTools/MIPSAnalyst.h"
 #include "DebugTools/SymbolGuardian.h"
 #include "R5900OpcodeTables.h"
+#include "vtlb.h"
 
 #include "fmt/format.h"
 
@@ -118,6 +124,12 @@ __ri void cpuException(u32 code, u32 bd)
 	bool errLevel2, checkStatus;
 	u32 offset = 0;
 
+#ifdef ENABLE_PINE_DEBUGGER
+	if (PineCode::Active())
+		PineCode::Internal::Cancel();
+	PineRetire::Cancel();
+	PinePoint::Cancel(BREAKPOINT_EE);
+#endif
 	// The interpreter's path ends here; the handler starts a new one.
 	intIssuePathBreak();
 
@@ -188,6 +200,9 @@ __ri void cpuException(u32 code, u32 bd)
 
 	cpuRegs.cycle += kExceptionEntryCycles;
 
+#ifdef ENABLE_PINE_DEBUGGER
+	PineStep::Exception(BREAKPOINT_EE);
+#endif
 	cpuUpdateOperationMode();
 }
 
@@ -423,6 +438,15 @@ void iopRunSliceOnIopThread()
 		iopEventAction = false;
 	}
 
+#ifdef ENABLE_PINE_DEBUGGER
+	// Hand the actual stopped PC back to the EE before a pending interrupt
+	// can replace it with the exception vector.
+	if (IopThread::g_pause_requested.load(std::memory_order_relaxed)) [[unlikely]]
+	{
+		IopThread::DeferLockstepEvent();
+		return;
+	}
+#endif
 	iopEventTest();
 }
 
@@ -490,7 +514,11 @@ static __fi void iopRunSliceForEE()
 		iopEventAction = false;
 	}
 
-	iopEventTest();
+#if defined(ENABLE_PINE_DEBUGGER) || defined(ENABLE_QT_DEBUGGER)
+	// Keep an interrupt from replacing the stopped IOP program counter.
+	if (VMManager::GetState() != VMState::Paused)
+#endif
+		iopEventTest();
 }
 
 // The EE sets when it comes back from how far behind the IOP is and when the IOP's next
@@ -1083,3 +1111,171 @@ int isMemcheckNeeded(u32 pc)
 
 	return 0;
 }
+
+#if defined(ENABLE_PINE_DEBUGGER) || defined(ENABLE_QT_DEBUGGER)
+static u32 TouchedBytes(u32 op, u32& address)
+{
+	const auto& opcode = GetInstruction(op);
+	u32 size;
+	switch (opcode.flags & MEMTYPE_MASK)
+	{
+		case MEMTYPE_BYTE: size = 1; break;
+		case MEMTYPE_HALF: size = 2; break;
+		case MEMTYPE_WORD: size = 4; break;
+		case MEMTYPE_DWORD: size = 8; break;
+		case MEMTYPE_QWORD: size = 16; break;
+		default: return 0;
+	}
+
+	if (size == 16)
+		address &= ~15u;
+	// The left/right opcodes merge only the addressed part of the aligned word.
+	switch (op >> 26)
+	{
+		case 0x1a: case 0x22: case 0x2a: case 0x2c: // LDL, LWL, SWL, SDL
+			size = (address & (size - 1)) + 1;
+			address -= size - 1;
+			break;
+		case 0x1b: case 0x26: case 0x2e: case 0x2d: // LDR, LWR, SWR, SDR
+			size -= address & (size - 1);
+			break;
+	}
+	return size;
+}
+
+#ifdef ENABLE_PINE_DEBUGGER
+static bool EEPhysical(u32 va, u32& address)
+{
+	const auto page = vtlb_private::vtlbdata.vmap[va >> vtlb_private::VTLB_PAGE_BITS];
+	if (page.isHandler(va))
+		return false;
+	const uptr offset = page.assumePtr(va) - reinterpret_cast<uptr>(eeMem->Main);
+	if (offset >= Ps2MemSize::ExposedRam)
+		return false;
+	address = static_cast<u32>(offset);
+	return true;
+}
+
+void PinePoint::PrepareEE(u32 pc, u32 word, u32 va)
+{
+	Cancel(BREAKPOINT_EE);
+	const u32 size = TouchedBytes(word, va);
+	u32 address;
+	if (size && EEPhysical(va, address))
+		Stage(BREAKPOINT_EE, pc, word, va, address, size,
+			(GetInstruction(word).flags & IS_STORE) ? MEMCHECK_WRITE : MEMCHECK_READ);
+}
+#endif
+
+static bool CheckEEDataAccess(u32 pc, bool annulled)
+{
+	const int offset = isMemcheckNeeded(pc);
+	if (!offset || (offset == 2 && annulled))
+		return false;
+
+	// A slot and its branch leave execution together. Check a possible slot
+	// access at the branch, before either instruction has run.
+	const u32 op = memRead32(offset == 2 ? pc + 4 : pc);
+	const OPCODE& opcode = GetInstruction(op);
+	const bool store = (opcode.flags & IS_STORE) != 0;
+
+	const u32 base = (op >> 21) & 31;
+	u32 value = cpuRegs.GPR.r[base].UL[0];
+	if (offset == 2 && base)
+	{
+		const u32 branch = memRead32(pc);
+		const u32 major = branch >> 26;
+		if ((major == 0 && (branch & 63) == 9 && ((branch >> 11) & 31) == base) ||
+			(base == 31 && (major == 3 || (major == 1 && ((branch >> 16) & 28) == 16))))
+			value = pc + 8;
+	}
+
+	u32 address = value + static_cast<s16>(op);
+	const u32 size = TouchedBytes(op, address);
+	if (!size)
+		return false;
+
+	const u32 effective = address;
+	for (const auto& check : CBreakPoints::GetMemChecks(BREAKPOINT_EE))
+	{
+#ifdef ENABLE_PINE_DEBUGGER
+		if (check.pineChange || check.pineAfterAccess)
+			continue;
+		if (check.pine)
+		{
+			if (!EEPhysical(effective, address))
+				continue;
+		}
+		else
+#endif
+			address = standardizeBreakpointAddress(effective);
+		if (!check.result || !(check.memCond & (store ? MEMCHECK_WRITE : MEMCHECK_READ)))
+			continue;
+		if (address >= check.end || static_cast<u64>(address) + size <= check.start)
+			continue;
+		if (!check.pine && check.hasCond && !check.cond.Evaluate())
+			continue;
+		if (CBreakPoints::HandleMemCheckHit(BREAKPOINT_EE, check.start, check.end, offset == 2 ? pc + 4 : pc,
+				address, size, store ? MEMCHECK_WRITE : MEMCHECK_READ, effective) && (check.result & MEMCHECK_BREAK))
+		{
+			CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_EE, check.pine,
+				store ? MEMCHECK_WRITE : MEMCHECK_READ, address);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CheckEEDebugStop(u32 pc)
+{
+#ifdef ENABLE_PINE_DEBUGGER
+	PinePoint::Dispatch dispatch(BREAKPOINT_EE, pc);
+#endif
+	if (CBreakPoints::CheckSkipFirst(BREAKPOINT_EE, pc))
+	{
+		CBreakPoints::ClearSkipFirst(BREAKPOINT_EE);
+		CBreakPoints::CommitClearSkipFirst(BREAKPOINT_EE);
+		return false;
+	}
+
+#ifdef ARCH_ARM64
+	if (Cpu == &recCpu)
+	{
+		while (memRead32(pc) == 0x42000039)
+		{
+			if (CBreakPoints::IsAddressBreakPoint(BREAKPOINT_EE, pc))
+			{
+				const auto* condition = CBreakPoints::GetBreakPointCondition(BREAKPOINT_EE, pc);
+				if ((!condition || condition->pine || condition->Evaluate()) && CBreakPoints::HandleBreakpointHit(BREAKPOINT_EE, pc))
+				{
+					CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_EE,
+						CBreakPoints::IsPineBreakpoint(BREAKPOINT_EE, pc));
+					return true;
+				}
+			}
+			pc += 4;
+		}
+	}
+#endif
+	const auto& opcode = GetInstruction(memRead32(pc));
+	const bool annulled = (opcode.flags & IS_BRANCH) && (opcode.flags & IS_LIKELY) &&
+		!MIPSAnalyst::GetOpcodeInfo(&r5900Debug, pc).conditionMet;
+	const int points = isBreakpointNeeded(pc) & (annulled ? 1 : 3);
+	for (u32 index = 0; index < 2; index++)
+	{
+		if (!(points & (1 << index)))
+			continue;
+		const u32 target = pc + index * 4;
+		const auto* condition = CBreakPoints::GetBreakPointCondition(BREAKPOINT_EE, target);
+		if (condition && !condition->pine && !condition->Evaluate())
+			continue;
+		if (CBreakPoints::HandleBreakpointHit(BREAKPOINT_EE, target))
+		{
+			CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_EE,
+				CBreakPoints::IsPineBreakpoint(BREAKPOINT_EE, target));
+			return true;
+		}
+	}
+	return CheckEEDataAccess(pc, annulled);
+}
+#endif

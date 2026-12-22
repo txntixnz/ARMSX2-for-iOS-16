@@ -6,6 +6,10 @@
 
 #include "SIO/Sio0.h"
 #include "Sif.h"
+#include "DebugTools/PineStep.h"
+#include "DebugTools/PineModules.h"
+#include "DebugTools/PinePoint.h"
+#include "IopThread/IopThreadMode.h"
 #include "DebugTools/Breakpoints.h"
 #include "R5900OpcodeTables.h"
 #include "IopCounters.h"
@@ -40,6 +44,9 @@ alignas(16) psxRegisters psxRegs;
 
 void psxReset()
 {
+#ifdef ENABLE_PINE_DEBUGGER
+	PineDebug::Modules::IopReset();
+#endif
 	std::memset(&psxRegs, 0, sizeof(psxRegs));
 
 	psxRegs.pc = 0xbfc00000; // Start in bootstrap
@@ -92,6 +99,14 @@ void psxException(u32 code, u32 bd)
 	// Set the Status
 	psxRegs.CP0.n.Status = (psxRegs.CP0.n.Status &~0x3f) |
 						  ((psxRegs.CP0.n.Status & 0xf) << 2);
+
+#ifdef ENABLE_PINE_DEBUGGER
+	if (PinePoint::Serialized())
+	{
+		PineStep::Exception(BREAKPOINT_IOP);
+		PinePoint::Cancel(BREAKPOINT_IOP);
+	}
+#endif
 
 	/*if ((((PSXMu32(psxRegs.CP0.n.EPC) >> 24) & 0xfe) == 0x4a)) {
 		// "hokuto no ken" / "Crash Bandicot 2" ... fix

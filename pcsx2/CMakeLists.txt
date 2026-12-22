@@ -13,6 +13,22 @@ target_compile_features(PCSX2_FLAGS INTERFACE cxx_std_17)
 target_compile_definitions(PCSX2_FLAGS INTERFACE "${PCSX2_DEFS}")
 target_compile_options(PCSX2_FLAGS INTERFACE "${PCSX2_WARNINGS}")
 
+if(ENABLE_QT_UI AND ENABLE_QT_DEBUGGER)
+	target_compile_definitions(PCSX2_FLAGS INTERFACE ENABLE_QT_DEBUGGER)
+endif()
+
+# Multi-configuration generators share this option across all build types.
+set(_pine_debugger_default OFF)
+if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE MATCHES "^(Debug|Devel)$")
+	set(_pine_debugger_default ON)
+endif()
+option(ENABLE_PINE_DEBUGGER "Compile the PINE debugger, execution probes and evidence recorders. Standard PINE commands are always available." ${_pine_debugger_default})
+
+if(ENABLE_PINE_DEBUGGER)
+	target_compile_definitions(PCSX2_FLAGS INTERFACE ENABLE_PINE_DEBUGGER)
+	target_compile_definitions(PCSX2 INTERFACE ENABLE_PINE_DEBUGGER)
+endif()
+
 if(ENABLE_RECOMPILER_TEST_HOOKS)
 	target_compile_definitions(PCSX2_FLAGS INTERFACE PCSX2_RECOMPILER_TESTS)
 endif()
@@ -240,6 +256,7 @@ set(pcsx2Headers
 	IopThread/SharedWord.h
 	LayeredSettingsInterface.h
 	PINE.h
+	PineWire.h
 	Mdec.h
 	MTGS.h
 	MTVU.h
@@ -718,7 +735,8 @@ set(pcsx2GSHeaders
 	GS/GSExtra.h
 	GS/GSFieldShow.h
 	GS/PanelClock.h
-	GS/PanelRequest.h
+	GS/PanelRecord.h
+	GS/PanelSync.h
 	GS/PanelWorkClock.h
 	GS/GSGL.h
 	GS/GSRegs.h
@@ -997,7 +1015,6 @@ if(USE_VULKAN)
 		GS/Renderers/Vulkan/VKShaderCache.h
 		GS/Renderers/Vulkan/VKStreamBuffer.h
 		GS/Renderers/Vulkan/VKSwapChain.h
-		GS/Renderers/Vulkan/VKPanelPolicy.h
 	)
 	target_link_libraries(PCSX2_FLAGS INTERFACE vulkan-headers)
 	target_include_directories(PCSX2_FLAGS INTERFACE ${SHADERC_INCLUDE_DIR})
@@ -1212,6 +1229,10 @@ endif()
 # DebugTools sources
 set(pcsx2DebugToolsSources
 	DebugTools/DebugInterface.cpp
+	DebugTools/PineModules.cpp
+	DebugTools/PineMachine.cpp
+	DebugTools/PineInspect.cpp
+	DebugTools/PineSession.cpp
 	DebugTools/DisassemblyManager.cpp
 	DebugTools/ExpressionParser.cpp
 	DebugTools/MIPSAnalyst.cpp
@@ -1227,9 +1248,48 @@ set(pcsx2DebugToolsSources
 	DebugTools/DisVU1Micro.cpp
 	DebugTools/BiosDebugData.cpp)
 
+if(ENABLE_PINE_DEBUGGER)
+	list(APPEND pcsx2DebugToolsSources
+		DebugTools/PineArtifacts.cpp
+		DebugTools/PineFrames.cpp
+		DebugTools/PineDraw.cpp
+		DebugTools/PineGS.cpp
+		DebugTools/PineTrace.cpp
+		DebugTools/PineEntry.cpp
+		DebugTools/PineImage.cpp
+		DebugTools/PineCode.cpp
+		DebugTools/PinePacket.cpp
+		DebugTools/PineRegister.cpp
+		DebugTools/PineStep.cpp
+		DebugTools/PineOrder.cpp
+		DebugTools/PineCheckpoint.cpp
+		DebugTools/PineRetire.cpp
+		DebugTools/PineRun.cpp)
+endif()
+
 # DebugTools headers
 set(pcsx2DebugToolsHeaders
 	DebugTools/DebugInterface.h
+	DebugTools/PineArtifacts.h
+	DebugTools/PineFrames.h
+	DebugTools/PineModules.h
+	DebugTools/PineDraw.h
+	DebugTools/PineGS.h
+	DebugTools/PineTrace.h
+	DebugTools/PineEntry.h
+	DebugTools/PineImage.h
+	DebugTools/PineCode.h
+	DebugTools/PinePacket.h
+	DebugTools/PineRegister.h
+	DebugTools/PinePoint.h
+	DebugTools/PineStep.h
+	DebugTools/PineOrder.h
+	DebugTools/PineCheckpoint.h
+	DebugTools/PineRetire.h
+	DebugTools/PineRun.h
+	DebugTools/PineMachine.h
+	DebugTools/PineInspect.h
+	DebugTools/PineSession.h
 	DebugTools/DisassemblyManager.h
 	DebugTools/ExpressionParser.h
 	DebugTools/MIPSAnalyst.h

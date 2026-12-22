@@ -16,7 +16,7 @@
 #include "GS/Renderers/Vulkan/VKCalibratedTimestamps.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
-#include "GS/Renderers/Vulkan/VKPanelPolicy.h"
+#include "GS/PanelRecord.h"
 #include "GS/Renderers/Vulkan/VKLibretro.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 
@@ -2082,7 +2082,6 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
-		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -2243,7 +2242,6 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		LOG_VULKAN_ERROR(res, "vkQueueSubmit failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
-		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -2257,6 +2255,7 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// without going through BeginPresent at all, so a flag left set by the last real frame
 		// would tell frame generation that a cleared image was fresh game output.
 		const bool has_new_frame = std::exchange(m_present_has_new_frame, false);
+		const bool has_new_picture = std::exchange(m_present_has_new_picture, false);
 
 		// Frame generation replaces this present entirely: it consumes the rendering-finished
 		// semaphore for its own copy, then presents the interpolated frames and the real one in
@@ -2270,11 +2269,23 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 			return;
 		}
 
-		WaitForPresentBefore();
+		WaitForPresentBefore(has_new_picture);
 		if (m_last_submit_failed)
 			return;
 
-		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+		// With Panel Sync on, every present carries an ID and no desired time (a desired time halves the render rate
+		// of some compositors): the compositor's report of each one steers the panel lock's phase. Off, a present is
+		// as it was before there was a lock.
+		VkPresentTimeGOOGLE present_time = {};
+		const VkPresentTimesInfoGOOGLE present_times = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &present_time};
+#ifdef __ANDROID__
+		const bool timed = GSConfig.PanelSync && m_optional_extensions.vk_google_display_timing && vkGetPastPresentationTimingGOOGLE;
+		if (timed)
+			present_time.presentID = ++m_present_id;
+#else
+		constexpr bool timed = false;
+#endif
+		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, timed ? &present_times : nullptr, 1,
 			present_swap_chain->GetRenderingFinishedSemaphorePtr(), 1, present_swap_chain->GetSwapChainPtr(),
 			present_swap_chain->GetCurrentImageIndexPtr(), nullptr};
 
@@ -2291,7 +2302,6 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		}
 		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 		{
-			PanelSync::InvalidatePresentation();
 #ifdef __ANDROID__
 			// Keep surface loss ahead of an optional rebuild on the next frame.
 			if (res == VK_ERROR_SURFACE_LOST_KHR)
@@ -2310,10 +2320,13 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		// The surface turned (device rotated, window moved to a display mounted the other way):
 		// rebuild with the new pre-rotation next frame. Other SUBOPTIMALs keep the swap chain.
 		if (res == VK_SUBOPTIMAL_KHR && present_swap_chain->HasSurfaceRotationChanged())
-		{
-			PanelSync::InvalidatePresentation();
 			m_resize_requested = true;
-		}
+#ifdef __ANDROID__
+		if (timed)
+			FollowPresentation(present_swap_chain, present_time.presentID, has_new_picture);
+		else if (m_phase_chain != VK_NULL_HANDLE)
+			ResetPhaseLoop(VK_NULL_HANDLE);
+#endif
 
 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
@@ -2322,18 +2335,76 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 	}
 }
 
-void GSDeviceVK::WaitForPresentBefore()
+#ifdef __ANDROID__
+void GSDeviceVK::ResetPhaseLoop(VkSwapchainKHR chain)
 {
-	ScanForCommandBufferCompletion();
-	const u64 before = std::exchange(m_last_present_fence_counter, GetCurrentFenceCounter());
-	const bool unfinished = before > m_completed_fence_counter;
-	// An earlier chain wait can have completed the previous present.
-	const bool found_behind = std::exchange(m_chain_found_behind, false);
-	m_unfinished_presents = (m_unfinished_presents << 1) | ((unfinished || found_behind) ? 1u : 0u);
+	m_phase_chain = chain;
+	m_phase_loop = {};
+	PanelSync::phase_offset.store(0, std::memory_order_relaxed);
+	PanelSync::record.margin.store(0, std::memory_order_relaxed);
+	PanelSync::record.shown.store(0, std::memory_order_relaxed);
+	PanelSync::record.held.store(false, std::memory_order_relaxed);
+}
 
+void GSDeviceVK::FollowPresentation(VKSwapChain* swap_chain, u32 id, bool new_picture)
+{
+	// A new swap chain starts the phase again from the vsync; over a stop of the lock with the same chain, the
+	// offset stays (the loop drops it when the display's period changes).
+	if (const VkSwapchainKHR chain = swap_chain->GetSwapChain(); chain != m_phase_chain)
+		ResetPhaseLoop(chain);
+	const PanelSync::Follow follow = PanelSync::following.load(std::memory_order_relaxed);
+	m_phase_loop.present(id, new_picture, follow, static_cast<u64>(Common::Timer::GetCurrentValue()),
+		PanelSync::display_changes.load(std::memory_order_relaxed));
+	if (follow == PanelSync::Follow::No)
+	{
+		PanelSync::record.held.store(false, std::memory_order_relaxed);
+		return;
+	}
+
+	// The compositor reports a present a few refreshes after showing it; VK_INCOMPLETE keeps the rest for
+	// the next present.
+	VkPastPresentationTimingGOOGLE past[8];
+	u32 count = static_cast<u32>(std::size(past));
+	if (vkGetPastPresentationTimingGOOGLE(m_device, swap_chain->GetSwapChain(), &count, past) < 0)
+		return;
+	const s64 period = PanelSync::record.period.load(std::memory_order_relaxed);
+	for (u32 i = 0; i < count; i++)
+	{
+		if (m_phase_loop.record(past[i].presentID,
+				PanelSync::ShownMargin(static_cast<s64>(past[i].presentMargin), past[i].actualPresentTime, past[i].earliestPresentTime), period,
+				past[i].actualPresentTime))
+			PanelSync::phase_offset.store(m_phase_loop.offset, std::memory_order_relaxed);
+	}
+	PanelSync::record.margin.store(m_phase_loop.judged, std::memory_order_relaxed);
+	PanelSync::record.shown.store(m_phase_loop.to_screen, std::memory_order_relaxed);
+	PanelSync::record.held.store(m_phase_loop.held, std::memory_order_relaxed);
+}
+#endif
+
+void GSDeviceVK::WaitForPresentBefore(bool new_picture)
+{
+	// A present of the same picture again (a game that draws every second field and changes a display register on every
+	// field) comes right after its picture and always finds it unfinished. Counted, it would make a GPU that finishes
+	// each picture within the game's two fields look behind, and the GS thread would wait for every picture before it
+	// draws the next one, taking turns with the GPU.
+	bool unfinished = false;
+	bool found_behind = false;
+	if (new_picture)
+	{
+		ScanForCommandBufferCompletion();
+		unfinished = m_last_present_fence_counter > m_completed_fence_counter;
+		// An earlier chain wait can have completed the previous present.
+		found_behind = std::exchange(m_chain_found_behind, false);
+	}
+	const PresentJudgement judgement = JudgePresent(m_unfinished_presents, new_picture, unfinished, found_behind);
+	if (!judgement.counts)
+		return;
+
+	m_unfinished_presents = judgement.unfinished_presents;
+	const u64 before = std::exchange(m_last_present_fence_counter, GetCurrentFenceCounter());
 	// Not a GSPerfMon::GpuBlockingWaits, like the ring's wait in ActivateCommandBuffer, which it comes ahead of: the GPU
 	// keeps the frame just submitted to work on.
-	if (unfinished && IsGPUBehind(m_unfinished_presents))
+	if (judgement.waits)
 		WaitForSubmission(before);
 }
 
@@ -3099,7 +3170,6 @@ void GSDeviceVK::WaitForSpinCompletion(u32 index)
 		LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
 		if (res == VK_ERROR_DEVICE_LOST)
 			ReportDeviceFault();
-		PanelSync::InvalidatePresentation();
 		m_last_submit_failed = true;
 		return;
 	}
@@ -3362,10 +3432,7 @@ bool GSDeviceVK::HasSurface() const
 
 bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 {
-#ifdef __ANDROID__
-	PanelSync::request.Invalidate();
 	m_requested_vsync_mode = vsync_mode;
-#endif
 	if (!GSDevice::Create(vsync_mode, allow_present_throttle))
 		return false;
 
@@ -3475,7 +3542,6 @@ bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 void GSDeviceVK::Destroy()
 {
 #ifdef __ANDROID__
-	PanelSync::request.Invalidate();
 	GSRemotePlay::g_renderer_captures.store(false, std::memory_order_release);
 #endif
 
@@ -3573,7 +3639,7 @@ bool GSDeviceVK::UpdateWindow()
 	// recreate surface in existing swap chain if it already exists
 	if (m_swap_chain)
 	{
-		if (m_swap_chain->RecreateSurface(m_window_info, ResetPanelPresentation(true)))
+		if (m_swap_chain->RecreateSurface(m_window_info))
 		{
 			m_window_info = m_swap_chain->GetWindowInfo();
 			return true;
@@ -3637,7 +3703,7 @@ void GSDeviceVK::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 	// make sure previous frames are presented
 	WaitForGPUIdle();
 
-	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale, ResetPanelPresentation(false)))
+	if (!m_swap_chain->ResizeSwapChain(new_window_width, new_window_height, new_window_scale))
 	{
 		// AcquireNextImage() will fail, and we'll recreate the surface.
 		Console.Error("VK: Failed to resize swap chain. Next present will fail.");
@@ -3657,23 +3723,8 @@ DisplayRotation GSDeviceVK::GetSurfacePreRotation() const
 	return m_swap_chain ? m_swap_chain->GetPreRotation() : DisplayRotation::Rot0;
 }
 
-GSVSyncMode* GSDeviceVK::ResetPanelPresentation(bool new_surface)
-{
-#ifdef __ANDROID__
-	PanelSync::request.Invalidate();
-	m_panel_queue.changed = false;
-	if (new_surface)
-		m_panel_queue.failed = false;
-	m_vsync_mode = m_requested_vsync_mode;
-	return &m_vsync_mode;
-#else
-	return nullptr;
-#endif
-}
-
 void GSDeviceVK::DestroySurface()
 {
-	ResetPanelPresentation(true);
 	WaitForGPUIdle();
 	m_swap_chain.reset();
 }
@@ -3706,12 +3757,7 @@ std::string GSDeviceVK::GetDriverInfo() const
 void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 {
 	m_allow_present_throttle = allow_present_throttle;
-#ifdef __ANDROID__
 	m_requested_vsync_mode = mode;
-	// Resolve the latest ordinary request on withdrawal, even if it changed while forced.
-	if (m_panel_queue.changed)
-		return;
-#endif
 	if (!m_swap_chain)
 	{
 		// For when it is re-created.
@@ -3732,7 +3778,6 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 
 	m_vsync_mode = mode;
 
-	PanelSync::InvalidatePresentation();
 	// This swap chain should not be used by the current buffer, thus safe to destroy.
 	WaitForGPUIdle();
 	if (!m_swap_chain->SetPresentMode(present_mode))
@@ -3742,7 +3787,7 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	}
 }
 
-bool GSDeviceVK::UpdatePresentation()
+void GSDeviceVK::UpdateFrameGeneration()
 {
 	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
 	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
@@ -3753,59 +3798,18 @@ bool GSDeviceVK::UpdatePresentation()
 	if (!generate && GSLsfg::IsActive())
 		GSLsfg::Shutdown();
 
-#ifdef __ANDROID__
-	// A failed or rotated prefetch belongs to the normal recovery path below.
-	const VkResult prefetch = m_swap_chain->GetPrefetchResult();
-	if (prefetch == VK_SUBOPTIMAL_KHR && m_swap_chain->HasSurfaceRotationChanged())
-		m_resize_requested = true;
-	const bool recovering = m_resize_requested || !m_swap_chain->GetSwapChain() ||
-		(prefetch != VK_SUCCESS && prefetch != VK_SUBOPTIMAL_KHR);
-	const bool eligible = !GSConfig.LsfgEnabled && GSIsHardwareRenderer() && !GSHeadless::IsEnabled() &&
-		!VKLibretro::Active && m_window_info.type == WindowInfo::Type::Android && m_window_info.window_handle &&
-		m_window_info.surface_width && m_window_info.surface_height;
-
-	const auto matches = [this]() {
-		return PanelSync::PanelQueue::Matches(m_swap_chain->GetPresentMode() == VK_PRESENT_MODE_FIFO_KHR,
-			m_swap_chain->GetImageCount());
-	};
-	const auto rebuild = [this](bool panel) {
-		VkPresentModeKHR present = VK_PRESENT_MODE_FIFO_KHR;
-		GSVSyncMode mode = panel ? GSVSyncMode::FIFO : m_requested_vsync_mode;
-		if (!panel && !VKSwapChain::SelectPresentMode(m_swap_chain->GetSurface(), &mode, &present))
-			return false;
-
-		WaitForGPUIdle();
-		if (!m_swap_chain->RebuildSwapChain(present, panel))
-			return false;
-		m_vsync_mode = mode;
-		m_window_info = m_swap_chain->GetWindowInfo();
-		return true;
-	};
-
-	// Frame generation can also have changed both the mode and the image budget.
-	if (!generate && m_swap_chain->IsSizedForFrameGeneration())
-		m_panel_queue.changed = true;
-	if (!m_panel_queue.Update(PanelSync::request, recovering, eligible, m_swap_chain->GetMaxImageCount(), matches, rebuild))
-		return false;
-	if (recovering)
-		return true;
-#endif
-
-	if (!generate)
-		return true;
-
-	if (GSLsfg::SwapChainNeedsRebuild(m_swap_chain->GetPresentMode(), m_swap_chain->GetExtraAcquirableImages(),
+	if (GSLsfg::SwapChainNeedsRebuild(generate, m_swap_chain->GetPresentMode(), m_swap_chain->GetExtraAcquirableImages(),
 			m_swap_chain->IsSizedForFrameGeneration()) &&
-		!RebuildSwapChainForFrameGeneration())
+		!RebuildSwapChainForFrameGeneration(generate))
 	{
-		return true; // AcquireNextImage handles surface recovery.
+		return;
 	}
 
-	GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
-	return true;
+	if (generate)
+		GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
 }
 
-bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
+bool GSDeviceVK::RebuildSwapChainForFrameGeneration(bool generate)
 {
 	// The swap chain asks for frame generation's extra images, and SelectPresentMode forces FIFO,
 	// only when GSLsfg::SwapChainWanted() as the chain is built. Turned on later (the pause menu, a
@@ -3817,11 +3821,14 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 	// the one recording holds only this frame's GS work, and the wait below covers earlier ones.
 	// It used to run inside GSLsfg::Initialize, called from EndPresent after the present was
 	// recorded, which crashed the drivers (see Initialize).
-	Console.WriteLn("LSFG: swap chain has no spare images or is not FIFO; rebuilding it.");
+	//
+	// Turned off, the chain it was built for goes back to the mode the user asked for.
+	Console.WriteLn(generate ? "LSFG: swap chain has no spare images or is not FIFO; rebuilding it." :
+							   "LSFG: off; rebuilding the swap chain for the vsync mode asked for.");
 
 	// m_vsync_mode keeps the mode SelectPresentMode resolved to, as SetVSyncMode does, so a later
 	// vsync change compares against the mode in use.
-	GSVSyncMode mode = m_vsync_mode;
+	GSVSyncMode mode = generate ? m_vsync_mode : m_requested_vsync_mode;
 	VkPresentModeKHR present_mode;
 	if (!VKSwapChain::SelectPresentMode(m_swap_chain->GetSurface(), &mode, &present_mode))
 	{
@@ -3861,10 +3868,7 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 
 	// Check if the device was lost.
 	if (m_last_submit_failed)
-	{
-		PanelSync::InvalidatePresentation();
 		return PresentResult::DeviceLost;
-	}
 
 	// Once a frame, on every road out of here (presented, skipped, surfaceless), not once a command buffer. VMA only
 	// stores the index, but with the memory budget extension it also fetches the budget from the driver, which on
@@ -3951,12 +3955,7 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	}
 
 	// Before anything below records a use of the swap chain: this may rebuild it.
-	if (!UpdatePresentation())
-	{
-		DestroySurface();
-		ExecuteCommandBuffer(false);
-		return PresentResult::FrameSkipped;
-	}
+	UpdateFrameGeneration();
 
 	// SUBOPTIMAL is a success: the image is acquired and presentable. Adreno returns it when the
 	// compositor changes state (the touch overlay redrawing), and rebuilding the swap chain for it
@@ -3965,13 +3964,9 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	// resize, an Android surface change, or OUT_OF_DATE.
 	VkResult res = m_resize_requested ? VK_ERROR_OUT_OF_DATE_KHR : m_swap_chain->AcquireNextImage();
 	if (res == VK_SUBOPTIMAL_KHR && m_swap_chain->HasSurfaceRotationChanged())
-	{
-		PanelSync::InvalidatePresentation();
 		m_resize_requested = true;
-	}
 	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 	{
-		PanelSync::InvalidatePresentation();
 		m_swap_chain->ReleaseCurrentImage();
 
 		if (res == VK_ERROR_OUT_OF_DATE_KHR)
@@ -3996,7 +3991,7 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 				ExecuteCommandBuffer(false);
 				return PresentResult::FrameSkipped;
 			}
-			if (!m_swap_chain->RecreateSurface(m_window_info, ResetPanelPresentation(true)))
+			if (!m_swap_chain->RecreateSurface(m_window_info))
 			{
 				Console.Error("VK: Failed to recreate surface after loss");
 				// Do NOT keep the half-dead swap chain and retry the inline recreate:

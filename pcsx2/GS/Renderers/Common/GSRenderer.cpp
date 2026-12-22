@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "DebugTools/PineDraw.h"
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiManager.h"
+#include "DebugTools/PineImage.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/Common/GSFieldShiftPolicy.h"
 #include "GS/Renderers/Common/GSInterlaceModePolicy.h"
@@ -475,6 +477,8 @@ bool GSRenderer::Merge(int field)
 		const int fb_top = PCRTCDisplays.PCRTCDisplays[circuit].framebufferRect.y + y_offset[circuit];
 		const int interlace_field = (mode == 4) ? (field ^ field2 ^ (fb_top & 1)) : (field ^ field2);
 		g_gs_device->Interlace(fs, interlace_field, mode, offset, field_pad, tex_scale[circuit], dst[circuit].y);
+		if (PineImage::Pending()) [[unlikely]]
+			PineImage::Interlace(mode, interlace_field);
 	}
 
 	// Adaptive deinterlacing consumes prior fields. A skipped interlaced frame must update that
@@ -1093,6 +1097,7 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 	const u32 field = show.field;
 	const bool idle_frame = IsIdleFrame();
 	m_new_picture |= show.new_picture;
+	m_picture_since_present |= show.new_picture;
 
 	bool skip_frame = false;
 	if (GSConfig.SkipDuplicateFrames)
@@ -1176,6 +1181,7 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		!GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()) && g_gs_device->GetCurrent() != nullptr;
 
 	const u64 draws_before = s_n;
+	const u64 transfers_before = s_transfer_n;
 	bool merged_frame;
 	if (!request_skipped_final_render)
 	{
@@ -1193,6 +1199,31 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 	}
 	const bool skipped_final_render = request_skipped_final_render && merged_frame;
 	const bool blank_frame = !merged_frame;
+	if (PineDraw::Active()) [[unlikely]]
+		PineDraw::Frame(merged_frame && !skipped_final_render ? g_gs_device->GetCurrent() : nullptr, field);
+	if (PineImage::Pending()) [[unlikely]]
+	{
+		PineImage::Frame frame;
+		frame.field = field;
+		frame.draw = draws_before;
+		frame.transfer = transfers_before;
+		frame.pmode = m_regs->PMODE.U64;
+		frame.smode2 = m_regs->SMODE2.U64;
+		frame.dispfb = {m_regs->DISP[0].DISPFB.U64, m_regs->DISP[1].DISPFB.U64};
+		frame.display = {m_regs->DISP[0].DISPLAY.U64, m_regs->DISP[1].DISPLAY.U64};
+		frame.interlaced = isReallyInterlaced();
+		frame.newPicture = show.new_picture;
+		frame.registersChanged = show.registers_changed;
+		GSTexture* const current = g_gs_device->GetCurrent();
+		if (current && merged_frame && !skipped_final_render)
+		{
+			frame.width = current->GetWidth();
+			frame.height = current->GetHeight();
+			const GSVector4i rect = CalculateDrawSrcRect(current, m_real_size);
+			frame.src = {rect.x, rect.y, rect.z, rect.w};
+		}
+		PineImage::Capture(frame, merged_frame, skipped_final_render);
+	}
 	// Run length, not just "was blank": the policy below distinguishes a single alternating blank
 	// (an interlaced-field artefact, safe to drop) from a run of them (a fade the game is actually
 	// drawing, which must be presented).
@@ -1385,6 +1416,9 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 
 		if (BeginPresentFrame(false))
 		{
+			if (std::exchange(m_picture_since_present, false))
+				g_gs_device->NotePresentHasNewPicture();
+
 			if (current && !blank_frame)
 			{
 				const u64 current_time = Common::Timer::GetCurrentValue();
@@ -1420,6 +1454,10 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 	s_vsync_count++;
+	if (PineDraw::Active()) [[unlikely]]
+		PineDraw::Field(s_n, g_perfmon.GetFrame(), s_transfer_n, field);
+	if (PineImage::Active()) [[unlikely]]
+		PineImage::Field(field, !m_show_at_vsync);
 
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{

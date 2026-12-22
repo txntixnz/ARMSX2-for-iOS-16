@@ -21,7 +21,7 @@
 
 #ifdef __ANDROID__
 #include "GS/GSRemotePlay.h"
-#include "GS/Renderers/Vulkan/VKPanelPolicy.h"
+#include "GS/PanelClock.h"
 #endif
 
 #include <algorithm>
@@ -347,9 +347,27 @@ public:
 	void SubmitPacingChain() override;
 	void ResetPacing() override;
 
-	/// Whether the GPU is the slow part: at least 5 of the last 8 presents found the submission of the present before them
-	/// unfinished. One bit a present, the newest lowest, set for unfinished.
+	/// Whether the GPU is the slow part: at least 5 of the last 8 presents of a new picture found the submission of the
+	/// picture before them unfinished. One bit a picture, the newest lowest, set for unfinished.
 	static constexpr bool IsGPUBehind(u32 unfinished_presents) { return std::popcount(unfinished_presents & 0xFFu) >= 5; }
+
+	/// What one present does about the GPU being behind: whether it counts in the history IsGPUBehind reads, that history
+	/// after it, and whether the GS thread waits for the picture before. A present of the same picture again neither counts
+	/// nor waits: it follows its picture at once and finds it unfinished while the GPU is well inside the picture's own
+	/// time. `found_behind`: a pacing-chain wait completed the picture before, which counts as unfinished but needs no wait.
+	struct PresentJudgement
+	{
+		bool counts;
+		bool waits;
+		u32 unfinished_presents;
+	};
+	static constexpr PresentJudgement JudgePresent(u32 unfinished_presents, bool new_picture, bool unfinished, bool found_behind)
+	{
+		if (!new_picture)
+			return {false, false, unfinished_presents};
+		const u32 history = (unfinished_presents << 1) | ((unfinished || found_behind) ? 1u : 0u);
+		return {true, unfinished && IsGPUBehind(history), history};
+	}
 
 	// A stream ring replaced its buffer (VKStreamBuffer::Grow). Rebinds whatever refers to it by
 	// handle, from the command buffer being recorded on.
@@ -367,11 +385,11 @@ private:
 	void SubmitCommandBuffer(VKSwapChain* present_swap_chain);
 
 	/// Between a frame's submit and its present: while the GPU is behind, waits until it has finished the submission of the
-	/// present before. In mailbox mode, frames queued for display faster than the GPU finishes them replace each other, and
+	/// picture before. In mailbox mode, frames queued for display faster than the GPU finishes them replace each other, and
 	/// the replaced ones are never seen. The wait also leaves one frame waiting at the GPU instead of two, so the next one is
 	/// begun later and shows newer input. Android 14 and 16 wait for the same frame inside vkQueuePresentKHR, once the new
-	/// one is queued; Android 13 does not.
-	void WaitForPresentBefore();
+	/// one is queued; Android 13 does not. A present that shows no new picture neither waits nor counts.
+	void WaitForPresentBefore(bool new_picture);
 	/// Waits for the submission that covers this fence counter, which must not be the command buffer being recorded.
 	void WaitForSubmission(u64 fence_counter);
 
@@ -589,7 +607,7 @@ private:
 	u64 m_completed_fence_counter = 0;
 	u32 m_current_frame = 0;
 
-	// For WaitForPresentBefore: the last submission that was presented, and what IsGPUBehind reads.
+	// For WaitForPresentBefore: the last submission that presented a new picture, and what IsGPUBehind reads.
 	u64 m_last_present_fence_counter = 0;
 	u32 m_unfinished_presents = 0;
 
@@ -742,12 +760,18 @@ public:
 
 private:
 	std::unique_ptr<VKSwapChain> m_swap_chain;
+	// The vsync mode last asked for, before frame generation forces FIFO.
+	GSVSyncMode m_requested_vsync_mode = GSVSyncMode::Disabled;
 	bool m_resize_requested = false;
 #ifdef __ANDROID__
-	GSVSyncMode m_requested_vsync_mode = GSVSyncMode::Disabled;
-	PanelSync::PanelQueue m_panel_queue;
+	// The ID of the last present, and the phase loop that reads the compositor's reports of them: its swap chain is
+	// null while Panel Sync is off.
+	u32 m_present_id = 0;
+	VkSwapchainKHR m_phase_chain = VK_NULL_HANDLE;
+	PanelSync::PhaseLoop m_phase_loop;
+	void ResetPhaseLoop(VkSwapchainKHR chain);
+	void FollowPresentation(VKSwapChain* swap_chain, u32 id, bool new_picture);
 #endif
-	GSVSyncMode* ResetPanelPresentation(bool new_surface);
 	bool m_is_presenting = false;
 
 	VkDescriptorSetLayout m_utility_ds_layout = VK_NULL_HANDLE;
@@ -1010,10 +1034,11 @@ private:
 	void RenderBlankFrame();
 
 	/// Brings frame generation up or down to match the settings, rebuilding the swap chain first when
-	/// it does not suit frame generation. Called from DoBeginPresent before the acquire, and nowhere
-	/// a recorded command buffer uses the swap chain.
-	bool UpdatePresentation();
-	bool RebuildSwapChainForFrameGeneration();
+	/// it does not suit frame generation, or, with frame generation off, when it was built for it.
+	/// Called from DoBeginPresent before the acquire, and nowhere a recorded command buffer uses the
+	/// swap chain.
+	void UpdateFrameGeneration();
+	bool RebuildSwapChainForFrameGeneration(bool generate);
 
 	void DestroyResources();
 

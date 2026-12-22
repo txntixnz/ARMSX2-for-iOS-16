@@ -5,6 +5,11 @@
 #include <deque>
 #include <vector>
 #include "Gif.h"
+#include "DebugTools/PinePacket.h"
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+#include "DebugTools/Debug.h"
+#include "DebugTools/PineTrace.h"
+#endif
 #include "Vif.h"
 #include "GS.h"
 #include "GS/GSRegs.h"
@@ -356,6 +361,8 @@ struct Gif_Path
 		curSize -= offset;
 		if (offset != 0)
 		{
+			if (PinePacket::Active()) [[unlikely]]
+				PinePacket::Move(idx, offset, curSize);
 			if (curSize > offset)
 				memmove(buffer, &buffer[offset], curSize);
 			else
@@ -392,8 +399,18 @@ struct Gif_Path
 		// `size` more bytes before the limit.
 		const s32 start = curOffset - gsPack.size - gsPack.readAmount;
 		mtgsReadWait(std::max(start, (s32)buffLimit + start - (s32)curSize - (s32)size - 1));
+		if (PinePacket::Active()) [[unlikely]]
+			PinePacket::Copy(idx, curSize, pMem, size);
 		memcpy(&buffer[curSize], pMem, size);
 		curSize += size;
+	}
+
+	void TraceAcceptedTag() const
+	{
+#if defined(PCSX2_DEVBUILD) && defined(ENABLE_PINE_DEBUGGER)
+		PineTrace::Probe(TraceLogging.EE.GIFtag, "path=%u format=%u loops=%u regs=%u eop=%u",
+			idx + 1, gifTag.tag.FLG, gifTag.tag.NLOOP, gifTag.nRegs, gifTag.tag.EOP);
+#endif
 	}
 
 	// If completed a GS packet (with EOP) then set done to true
@@ -437,6 +454,7 @@ struct Gif_Path
 					return gsPack;
 				}
 
+				TraceAcceptedTag();
 				incTag(curOffset, gsPack.size, 16); // Tag Size
 				gsPack.cycles += 2 + gifTag.cycles; // Tag + Len ee-cycles
 			}
@@ -519,6 +537,7 @@ struct Gif_Path
 
 			if (!gifTag.hasAD && curOffset + 16 + gifTag.len > curSize)
 				break;
+			TraceAcceptedTag();
 			incTag(curOffset, gsPack.size, 16); // Tag Size
 
 			if (gifTag.hasAD)

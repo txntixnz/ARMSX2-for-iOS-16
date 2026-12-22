@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 #include "common/Threading.h"
+#include "common/Timer.h"
 
 namespace PerformanceMetrics
 {
@@ -74,13 +75,23 @@ namespace PerformanceMetrics
 	void Reset();
 	/// A frame was presented, or left out only by the present throttle. GS thread.
 	void OnFrameShown();
-	/// Every vsync packet. GS thread.
-	void Update(bool gs_register_write, bool fb_blit);
+	/// A field has passed: the CPU thread hands its vsync to the GS thread, at `now_ticks` (GetCPUTicks()). CPU thread.
+	/// The speed is the rate of these.
+	void OnFieldPassed(u64 now_ticks);
+	/// Every vsync packet. GS thread. Closes a window about every 0.5 s.
+	void Update(bool gs_register_write, bool fb_blit, Common::Timer::Value now = Common::Timer::GetCurrentValue());
+	/// The field of the last Update() had no register write then, and has one now: written after its packet. GS thread.
+	void AddRegisterWrite();
 	void OnGPUPresent(float gpu_time, u64 vs_invocations, u64 ps_invocations);
 
 	/// Logs the whole-session average framerate (frames since Clear() over
 	/// wall time). Called at VM shutdown so every -logfile run records it.
 	void LogSessionSummary();
+
+	/// Swap chains created since Clear(), which runs once the game has booted, so the boot's own swap chain
+	/// is not counted. Any thread.
+	void OnSwapChainCreated();
+	u32 GetSwapChainRebuilds();
 
 	/// Android ADPF (PerformanceHintManager): the threads the OS ramps CPU clocks for toward the frame
 	/// deadline, instead of leaving them low under emulation's bursty load. The thread placement
@@ -131,6 +142,12 @@ namespace PerformanceMetrics
 	void SetIOPThread(Threading::ThreadHandle thread);
 
 	u64 GetFrameNumber();
+#ifdef PCSX2_RECOMPILER_TESTS
+	/// The fields counted with a display register write, since the start.
+	u64 GetRegisterWriteFieldsForTest();
+	/// The fields OnFieldPassed() has counted, since the start.
+	u64 GetFieldsPassedForTest();
+#endif
 
 	InternalFPSMethod GetInternalFPSMethod();
 	bool IsInternalFPSValid();
@@ -157,6 +174,9 @@ namespace PerformanceMetrics
 	double GetCPUThreadAverageTime();
 	float GetGSThreadUsage();
 	float GetGSThreadAverageTime();
+	/// The GS's cost a field over the last window, in ns: the most of the GS thread's CPU time, the GS back thread's
+	/// and the GPU's (where the device times it). 0 before the first window. `window` counts the windows. Any thread.
+	s64 GetGSFieldCost(u32* window = nullptr);
 	/// True while a GS back thread is registered. Both figures below read zero when it is not.
 	bool HasGSBackThread();
 	float GetGSBackThreadUsage();

@@ -153,6 +153,8 @@ namespace VMManager
 
 	/// Returns the path to the ELF which is currently running. Only safe to read on the EE thread.
 	const std::string& GetCurrentELF();
+	/// CPU thread. Empty when the executable was not inspected for debugging.
+	const std::string& GetCurrentELFDigest();
 
 	/// Initializes all system components. May restart itself asynchronously
 	/// using the provided hardcore_disable_callback function. Will call the
@@ -176,6 +178,10 @@ namespace VMManager
 
 	/// Runs the VM until the CPU execution is canceled.
 	void Execute();
+
+	/// Posts work to the CPU thread. A vsync pump may receive it inside Execute(),
+	/// but the operation itself always runs after guest execution has unwound.
+	void RunAtExecutionBoundary(std::function<void()> task);
 
 	/// Polls input, updates subsystems which are present while paused/inactive.
 	void IdlePollUpdate();
@@ -265,6 +271,11 @@ namespace VMManager
 
 	/// Returns the target speed, based on the limiter mode.
 	float GetTargetSpeed();
+
+	/// The game's speed against its own while the Android panel lock runs it at the panel's rate, 1.0 otherwise.
+	/// Full speed is the target speed times this: a reader that judges whether the game reaches full speed divides
+	/// by it. Any thread.
+	float GetFollowedRate();
 
 	/// Ensures the target speed reflects the current configuration. Call if you change anything in
 	/// EmuConfig.EmulationSpeed without going through the usual config apply.

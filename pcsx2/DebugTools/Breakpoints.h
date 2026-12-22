@@ -5,25 +5,51 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory>
+#include <span>
+#include <string_view>
 #include <vector>
 
 #include "DebugInterface.h"
 #include "common/Pcsx2Types.h"
+
+#ifdef ENABLE_PINE_DEBUGGER
+namespace PinePoint
+{
+	struct Program;
+
+	struct Options
+	{
+		bool enabled = true;
+		bool log = false;
+		bool resume = false;
+		std::string_view description;
+		std::string_view format;
+		bool change = false;
+		bool afterAccess = false;
+	};
+
+	struct Target
+	{
+		u32 start, end;
+		bool temporary;
+	};
+} // namespace PinePoint
+#endif
 
 struct BreakPointCond
 {
 	DebugInterface* debug = nullptr;
 	PostfixExpression expression;
 	std::string expressionString;
+#ifdef ENABLE_PINE_DEBUGGER
+	bool pine = false;
+	std::shared_ptr<const PinePoint::Program> program;
+#else
+	static constexpr bool pine = false;
+#endif
 
-	u32 Evaluate() const
-	{
-		u64 result;
-		std::string error;
-		if (!debug->parseExpression(expression, result, error) || result == 0)
-			return 0;
-		return 1;
-	}
+	u32 Evaluate() const;
 };
 
 struct BreakPoint
@@ -31,6 +57,11 @@ struct BreakPoint
 	u32 addr = 0;
 	bool enabled = false;
 	bool temporary = false;
+#ifdef ENABLE_PINE_DEBUGGER
+	bool pine = false;
+#else
+	static constexpr bool pine = false;
+#endif
 	bool stepping = false;
 
 	bool hasCond = false;
@@ -67,6 +98,21 @@ enum MemCheckCondition
 	MEMCHECK_INVALID = 0x08, // Invalid condition, used by the CSV parser to know if the line is for a memcheck
 };
 
+#ifdef ENABLE_PINE_DEBUGGER
+namespace PinePoint
+{
+	struct Definition
+	{
+		u32 start = 0, end = 0;
+		MemCheckCondition access = MEMCHECK_INVALID;
+		bool temporary = false;
+		std::string_view condition;
+		u32 maxHits = 0;
+		Options options;
+	};
+} // namespace PinePoint
+#endif
+
 enum MemCheckResult
 {
 	MEMCHECK_IGNORE = 0x00,
@@ -78,6 +124,13 @@ enum MemCheckResult
 struct MemCheck
 {
 	MemCheck();
+#ifdef ENABLE_PINE_DEBUGGER
+	bool pine = false;
+	bool pineChange = false;
+	bool pineAfterAccess = false;
+#else
+	static constexpr bool pine = false;
+#endif
 	u32 start;
 	u32 end;
 
@@ -122,8 +175,14 @@ public:
 	static const size_t INVALID_BREAKPOINT = -1;
 	static const size_t INVALID_MEMCHECK = -1;
 
+	static bool HasAnyPoints() { return !breakPoints_.empty() || !memChecks_.empty(); }
 	static bool IsAddressBreakPoint(BreakPointCpu cpu, u32 addr);
 	static bool IsAddressBreakPoint(BreakPointCpu cpu, u32 addr, bool* enabled);
+#ifdef ENABLE_PINE_DEBUGGER
+	static bool IsPineBreakpoint(BreakPointCpu cpu, u32 addr);
+#else
+	static constexpr bool IsPineBreakpoint(BreakPointCpu, u32) { return false; }
+#endif
 	static bool IsTempBreakPoint(BreakPointCpu cpu, u32 addr);
 	static bool IsSteppingBreakPoint(BreakPointCpu cpu, u32 addr);
 	static void AddBreakPoint(BreakPointCpu cpu, u32 addr, bool temp = false, bool enabled = true, bool stepping = false);
@@ -132,7 +191,7 @@ public:
 	static void ClearAllBreakPoints();
 	static void ClearTemporaryBreakPoints();
 
-	// Makes a copy.  Temporary breakpoints can't have conditions.
+	// The desktop editor only changes permanent points.
 	static void ChangeBreakPointAddCond(BreakPointCpu cpu, u32 addr, const BreakPointCond& cond);
 	static void ChangeBreakPointRemoveCond(BreakPointCpu cpu, u32 addr);
 	static BreakPointCond* GetBreakPointCondition(BreakPointCpu cpu, u32 addr);
@@ -154,8 +213,22 @@ public:
 	static void ChangeMemCheckInstrumentation(BreakPointCpu cpu, u32 start, u32 end, bool enabled, const std::string& logFormat, bool continueOnHit);
 	static void ClearAllMemChecks();
 
-	static bool HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end);
+	static bool HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end, u32 pc = 0, u32 address = 0,
+		u32 size = 0, MemCheckCondition access = MEMCHECK_INVALID, u32 va = 0);
+#ifdef ENABLE_PINE_DEBUGGER
+	static bool HasPineChanges(BreakPointCpu cpu, u32 address = 0, u32 size = 0,
+		MemCheckCondition access = MEMCHECK_READWRITE);
+	static bool CommitPineChanges(BreakPointCpu cpu);
 
+	// PINE handles cache invalidation when outside guest execution. Point
+	// teardown must not run Update(), which pauses and resumes the VM.
+	static bool AddPinePoint(BreakPointCpu cpu, u32 start, u32 end, MemCheckCondition access, bool temporary,
+		std::string_view condition = {}, u32 max_hits = 0, const PinePoint::Options& options = {},
+		const PinePoint::Target* replace = nullptr);
+	static bool ArmPinePoints(BreakPointCpu cpu, std::span<const PinePoint::Definition> points);
+	static void DisableExpiredPinePoints();
+	static void RemovePinePoint(BreakPointCpu cpu, u32 start, u32 end, bool temporary);
+#endif
 
 	static void SetSkipFirst(BreakPointCpu cpu, u32 pc);
 	static u32 CheckSkipFirst(BreakPointCpu cpu, u32 pc);
@@ -176,11 +249,22 @@ public:
 
 	static void Update(BreakPointCpu cpu = BREAKPOINT_IOP_AND_EE, u32 addr = 0);
 
-	static void SetBreakpointTriggered(bool triggered, BreakPointCpu cpu = BreakPointCpu::BREAKPOINT_IOP_AND_EE)
+	static void SetBreakpointTriggered(bool triggered, BreakPointCpu cpu = BREAKPOINT_IOP_AND_EE, bool pine = false,
+		MemCheckCondition access = MEMCHECK_INVALID, u32 address = 0)
 	{
 		breakpointTriggered_ = triggered;
+#ifdef ENABLE_PINE_DEBUGGER
+		pineTriggered_ = triggered && pine;
+		triggeredAccess_ = access;
+		triggeredAddress_ = address;
+#endif
 		breakpointTriggeredCpu_ = cpu;
 	};
+#ifdef ENABLE_PINE_DEBUGGER
+	static MemCheckCondition GetTriggeredAccess() { return triggeredAccess_; }
+	static u32 GetTriggeredAddress() { return triggeredAddress_; }
+	static bool GetPineTriggered() { return pineTriggered_; }
+#endif
 	static bool GetBreakpointTriggered() { return breakpointTriggered_; };
 	static BreakPointCpu GetBreakpointTriggeredCpu() { return breakpointTriggeredCpu_; };
 
@@ -188,6 +272,10 @@ public:
 	static void SetCorePaused(bool b) { corePaused = b; };
 
 private:
+#ifdef ENABLE_PINE_DEBUGGER
+	static bool BuildPinePoint(BreakPointCpu cpu, const PinePoint::Definition& point, const PinePoint::Target* replace,
+		std::vector<BreakPoint>& breaks, std::vector<MemCheck>& checks);
+#endif
 	static size_t FindBreakpoint(BreakPointCpu cpu, u32 addr, bool matchTemp = false, bool temp = false);
 	// Finds exactly, not using a range check.
 	static size_t FindMemCheck(BreakPointCpu cpu, u32 start, u32 end);
@@ -199,6 +287,11 @@ private:
 	static bool pendingClearSkipFirstAtIop_;
 
 	static bool breakpointTriggered_;
+#ifdef ENABLE_PINE_DEBUGGER
+	static inline bool pineTriggered_ = false;
+	static inline MemCheckCondition triggeredAccess_ = MEMCHECK_INVALID;
+	static inline u32 triggeredAddress_ = 0;
+#endif
 	static BreakPointCpu breakpointTriggeredCpu_;
 	static bool corePaused;
 

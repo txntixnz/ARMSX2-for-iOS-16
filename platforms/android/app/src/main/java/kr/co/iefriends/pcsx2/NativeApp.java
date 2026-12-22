@@ -74,14 +74,25 @@ public class NativeApp {
 			biosFolder = externalFilesDir.getAbsolutePath() + java.io.File.separator + "bios";
 		}
 
-		initialize(dataPath, biosFolder, android.os.Build.VERSION.SDK_INT);
+		// A user-selected data root can be on shared storage. Keep debugger grants internal.
+		File grants = new File(context.getFilesDir(), "pine");
+		String privateDir = "";
+		if (grants.isDirectory() || grants.mkdir()) {
+			try {
+				android.system.Os.chmod(grants.getAbsolutePath(), 0700);
+				privateDir = grants.getAbsolutePath();
+			} catch (android.system.ErrnoException e) {
+				android.util.Log.w("NativeApp", "Cannot secure the PINE grant directory", e);
+			}
+		}
+		initialize(dataPath, biosFolder, privateDir, android.os.Build.VERSION.SDK_INT);
 
 		// Replay a host override that arrived via broadcast while the native
 		// library was not yet loaded.
 		com.armsx2.RetroAchievementsHostOverrideReceiver.applyPending(context);
 	}
 
-	public static native void initialize(String path, String biosFolder, int apiVer);
+	public static native void initialize(String path, String biosFolder, String privateDir, int apiVer);
 
 	// PGO instrument build only: flush collected profile counters to disk.
 	// No-op in normal builds (the native impl is empty without -fprofile-generate).
@@ -144,6 +155,15 @@ public class NativeApp {
 
 	/** fps, speed, thread usage and frame times as JSON. {"valid":false} with no VM. */
 	public static native String getPerfSnapshot();
+
+	/** The display-timing decisions of this game session as JSON, for a problem report. */
+	public static native String getPanelReport();
+
+	/** Whether the panel lock would follow with the screen at the game's own rate, so that the app asks for it. */
+	public static native boolean panelLockWantsMode();
+
+	/** The surface asked Android for this refresh rate (0 withdraws); kept in memory for reports. */
+	public static native void notePanelVote(float hz, boolean accepted);
 
 	/**
 	 * Live clock state as JSON: per-core current/rated/policy kHz and governor, GPU current and
@@ -1322,6 +1342,12 @@ public class NativeApp {
 	// com.armsx2.discord.DiscordNative. ARMSX2 is GPL-3.0+ and the Social SDK is proprietary, so
 	// the two are kept as separate programs talking over IPC rather than one linked binary.
 	// Re-declaring those natives here would not link: emucore does not contain them.
+
+	/** Called from native (the CPU thread) when the disc in the drive starts its own program: at a boot,
+	 *  or some time after Swap Disc. */
+	public static void onDiscProgramStarted(String serial) {
+		MainActivityRuntime.onDiscProgramStarted(serial);
+	}
 
 	public static void vmSetPaused(boolean paused) {
 		new Handler(Looper.getMainLooper()).post(() -> {

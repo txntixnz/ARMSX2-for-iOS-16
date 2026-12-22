@@ -10,6 +10,7 @@
 #include "GS.h"
 #include "ps2/BiosTools.h"
 #include "DebugTools/DebugInterface.h"
+#include "DebugTools/PineRetire.h"
 #include "DebugTools/Breakpoints.h"
 #include "Host.h"
 #include "VMManager.h"
@@ -629,10 +630,19 @@ void LW()
 	if (addr & 3) [[unlikely]]
 		RaiseAddressError(addr, false);
 
-	u32 temp = memRead32(addr);
-
-	if (!_Rt_) return;
-	cpuRegs.GPR.r[_Rt_].SD[0] = (s32)temp;
+#ifdef ENABLE_PINE_DEBUGGER
+	const bool record = PineRetire::Active() && intPrepareWord(addr);
+#endif
+	const u32 temp = memRead32(addr);
+	const u32 rt = _Rt_;
+	if (rt)
+		cpuRegs.GPR.r[rt].SD[0] = static_cast<s32>(temp);
+#ifdef ENABLE_PINE_DEBUGGER
+	if (record)
+		intCompleteWord(temp);
+#endif
+	if (!rt)
+		return;
 
 	// Force event test on EE counter read to improve read + interrupt syncing. Namely ESPN Games.
 	if ((addr & 0xFFFFE000) == 0x10000000)
@@ -812,7 +822,14 @@ void SW()
 	if (addr & 3) [[unlikely]]
 		RaiseAddressError(addr, true);
 
-  memWrite32(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
+#ifdef ENABLE_PINE_DEBUGGER
+	const bool record = PineRetire::Active() && intPrepareWord(addr);
+#endif
+	memWrite32(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
+#ifdef ENABLE_PINE_DEBUGGER
+	if (record)
+		intCompleteWord(0);
+#endif
 }
 
 static const u32 SWL_MASK[4] = { 0xffffff00, 0xffff0000, 0xff000000, 0x00000000 };
@@ -975,7 +992,7 @@ void SYSCALL()
 	}
 #endif
 
-	BIOS_LOG("Bios call: %s (%x)", R5900::bios[call], call);
+	macTrace(EE.Bios)("Bios call: %s (%x)", R5900::bios[call], call);
 
 	switch (static_cast<Syscall>(call))
 	{
@@ -1122,46 +1139,9 @@ void SYSCALL()
 		case Syscall::SetVTLBRefillHandler:
 			DevCon.Warning("A tlb refill handler is set. New handler %x", (u32*)PSM(cpuRegs.GPR.n.a1.UL[0]));
 			break;
-		case Syscall::StartThread:
-		case Syscall::ChangeThreadPriority:
-		{
-			if (CurrentBiosInformation.eeThreadListAddr == 0)
-			{
-				u32 offset = 0x0;
-				// Suprisingly not that slow :)
-				while (offset < 0x5000) // I find that the instructions are in between 0x4000 -> 0x5000
-				{
-					u32 addr = 0x80000000 + offset;
-					const u32 inst1 = memRead32(addr);
-					const u32 inst2 = memRead32(addr += 4);
-					const u32 inst3 = memRead32(addr += 4);
-
-					if (ThreadListInstructions[0] == inst1 && // sw v0,0x0(v0)
-						ThreadListInstructions[1] == inst2 && // no-op
-						ThreadListInstructions[2] == inst3) // no-op
-					{
-						// We've found the instruction pattern!
-						// We (well, I) know that the thread address is always 0x8001 + the immediate of the 6th instruction from here
-						const u32 op = memRead32(0x80000000 + offset + (sizeof(u32) * 6));
-						CurrentBiosInformation.eeThreadListAddr = 0x80010000 + static_cast<u16>(op) - 8; // Subtract 8 because the address here is offset by 8.
-						DevCon.WriteLn("BIOS: Successfully found the instruction pattern. Assuming the thread list is here: %0x", CurrentBiosInformation.eeThreadListAddr);
-						break;
-					}
-					offset += 4;
-				}
-				if (!CurrentBiosInformation.eeThreadListAddr)
-				{
-					// We couldn't find the address
-					CurrentBiosInformation.eeThreadListAddr = -1;
-					// If you're here because a user has reported this message, this means that the instruction pattern is not present on their bios, or it is aligned weirdly.
-					Console.Warning("BIOS Warning: Unable to get a thread list offset. The debugger thread and stack frame views will not be functional.");
-				}
-			}
-		}
-		break;
 		case Syscall::sceSifSetDma:
 			// The only thing this code is used for is the one log message, so don't execute it if we aren't logging bios messages.
-			if (TraceActive(EE.Bios))
+			if (TraceActive(EE.Bios) && TraceLogging.EE.Bios.SinkActive())
 			{
 				//struct t_sif_cmd_header	*hdr;
 				//struct t_sif_rpc_bind *bind;
@@ -1283,8 +1263,6 @@ bool SyscallReadsOnlyCallNumber(u8 call)
 		case Syscall::SetOsdConfigParam2:
 		case Syscall::GetOsdConfigParam2:
 		case Syscall::SetVTLBRefillHandler:
-		case Syscall::StartThread:
-		case Syscall::ChangeThreadPriority:
 		case Syscall::sceSifSetDma:
 		case Syscall::Deci2Call:
 		case Syscall::sysPrintOut:

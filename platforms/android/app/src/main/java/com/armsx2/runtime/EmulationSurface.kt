@@ -26,7 +26,7 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
     @Volatile private var autoTuneScaler = -1
     private var gameActive = false
     private val frameRateVote = RefreshRateVote { hz ->
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !holder.surface.isValid) {
+        val accepted = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !holder.surface.isValid) {
             false
         } else {
             runCatching {
@@ -37,16 +37,30 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
                 )
             }.isSuccess
         }
+        runCatching { NativeApp.notePanelVote(hz, accepted) }
+        accepted
     }
     private val displayManager =
         context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val frameRateMonitor = object : Runnable {
+        private var looks = 0
+        private var lock = false
+
         override fun run() {
             if (!gameActive || !isAttachedToWindow) return
-            applyFrameRatePreference()
-            // The VM's nominal rate becomes available after the Surface. Keep this
+            // Every look for the panel lock's answer, one atomic read; every fifth for the rest.
+            val answer = NativeApp.panelLockWantsMode()
+            if (looks % 5 == 0 || answer != lock) {
+                lock = answer
+                applyFrameRatePreference()
+                // Android need not call back for a mode change our own request made.
+                if (mayDeliver()) reportActualDisplayRefreshRate()
+            }
+            // The VM's nominal rate becomes available after the Surface: poll quickly until it does. Keep this
             // cheap poll alive so PAL/NTSC changes and disc swaps are picked up too.
-            postDelayed(this, FRAME_RATE_MONITOR_MS)
+            val known = NativeApp.getNominalFrameRate() > 0f
+            looks = if (known) looks + 1 else 0
+            postDelayed(this, if (known) FRAME_RATE_MONITOR_MS else FRAME_RATE_RETRY_MS)
         }
     }
 
@@ -202,7 +216,10 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
         pushCameraRotation()
     }
 
-    /** Withdraw the surface request while the game is paused or stopped. */
+    /**
+     * Withdraw the surface request when the game stops. A pause keeps it, so the panel does not change, except a request
+     * for the lock's own rate: the menus get the panel's usual rate back.
+     */
     fun setGameActive(active: Boolean) {
         if (!isTv) {
             hostActivity()?.let { TvMode.refresh(it, active) }
@@ -217,7 +234,7 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
         if (active) {
             applyFrameRatePreference()
             postDelayed(frameRateMonitor, FRAME_RATE_RETRY_MS)
-        } else {
+        } else if (MainActivityRuntime.eState.value != EmuState.PAUSED || frameRateVote.followsLock) {
             frameRateVote.clear()
         }
     }
@@ -225,23 +242,26 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
     fun applyFrameRatePreference() {
         // Android 12 exposes both the seamless alternatives and the seamless-only request.
         // A surface callback can arrive before the activity processes a VM state change.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !gameActive ||
-            MainActivityRuntime.eState.value != EmuState.RUNNING || !isAttachedToWindow ||
-            !holder.surface.isValid
-        ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !isAttachedToWindow || !holder.surface.isValid) {
             frameRateVote.clear()
+            return
+        }
+        if (!gameActive || MainActivityRuntime.eState.value != EmuState.RUNNING) {
+            if (MainActivityRuntime.eState.value != EmuState.PAUSED || frameRateVote.followsLock) frameRateVote.clear()
             return
         }
 
         runCatching {
             val screen = display ?: return frameRateVote.clear()
             val guestHz = NativeApp.getNominalFrameRate()
-            if (!canVoteForRefreshRate(guestHz)) return frameRateVote.clear()
+            val lock = NativeApp.panelLockWantsMode()
+            if (!canVoteForRefreshRate(guestHz, lock)) return frameRateVote.clear()
             val current = screen.mode
             // The nominal field clock changes with the guest video signal. Neither rendered
             // FPS nor the refresh rate we asked for tells us the actual display cadence.
             frameRateVote.update(
                 guestHz,
+                lock,
                 screen.displayId,
                 RefreshRateVote.Mode(current.physicalWidth, current.physicalHeight, current.refreshRate),
                 current.alternativeRefreshRates,
@@ -252,22 +272,18 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
         }.onFailure { frameRateVote.clear() }
     }
 
-    private fun canVoteForRefreshRate(guestHz: Float): Boolean {
+    private fun canVoteForRefreshRate(guestHz: Float, lock: Boolean): Boolean {
         // Respect the display-mode hotkey and any explicit window rate.
         val attrs = hostWindow()?.attributes ?: return false
+        // Fast-forward and slow motion keep a request for the lock's own rate: no mode change on speed.
         if (attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate > 0f ||
-            MainActivityRuntime.hasSpeedOverride() ||
+            (MainActivityRuntime.hasSpeedOverride() && !lock) ||
             !NativeApp.isHardwareRenderer()
         ) return false
 
         val settingsKey = MainActivityRuntime.currentGame.value?.settingsKey
             ?: NativeApp.getGameSerial().takeIf { it.isNotBlank() }
-        val settings = ConfigStore.resolveForGame(settingsKey)
-        val limit = settings.frameLimit
-        return settings.output.renderer != "software" &&
-            !settings.graphics.lsfgEnabled && !settings.display.syncToHostRefresh &&
-            limit.frameLimitEnable && limit.nominalSpeedPercent == 100 &&
-            RefreshRateVote.canPresentEveryField(guestHz, limit.fpsLimit, limit.frameSkip)
+        return RefreshRateVote.settingsAllow(ConfigStore.resolveForGame(settingsKey), guestHz)
     }
 
     private fun reportActualDisplayRefreshRate() {
@@ -366,6 +382,6 @@ class EmulationSurface(context: Context, private val isTv: Boolean = false) :
         @Volatile private var delivered: EmulationSurface? = null
 
         private const val FRAME_RATE_RETRY_MS = 500L
-        private const val FRAME_RATE_MONITOR_MS = 5_000L
+        private const val FRAME_RATE_MONITOR_MS = 1_000L
     }
 }

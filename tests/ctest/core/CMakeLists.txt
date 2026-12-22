@@ -12,7 +12,6 @@ add_pcsx2_test(core_test
 	gif_path_buffer_tests.cpp
 	mtvu_path1_tests.cpp
 	vsync_packet_tests.cpp
-	vk_panel_policy_tests.cpp
 	gif_room_wait_tests.cpp
 	ee_clamp_mode_tests.cpp
 	vu_clamp_mode_tests.cpp
@@ -36,6 +35,7 @@ add_pcsx2_test(core_test
 	placement_turn_tests.cpp
 	placement_demand_tests.cpp
 	iop_thread_metrics_tests.cpp
+	performance_metrics_speed_tests.cpp
 	iop_thread_channels_tests.cpp
 	iop_lag_control_tests.cpp
 	iop_lag_rules_tests.cpp
@@ -53,6 +53,7 @@ add_pcsx2_test(core_test
 	pad_input_tests.cpp
 	pad_press_tests.cpp
 	pad_script_tests.cpp
+	pine_wire_tests.cpp
 	placement_host_view_tests.cpp
 	placement_wait_policy_tests.cpp
 	trigger_rest_deadzone_tests.cpp
@@ -82,6 +83,27 @@ add_pcsx2_test(core_test
 	MockMemoryInterface.h
 	StubHost.cpp
 )
+
+if(ENABLE_PINE_DEBUGGER)
+	target_sources(core_test PRIVATE
+		pine_artifact_tests.cpp
+		pine_checkpoint_tests.cpp
+		pine_order_tests.cpp
+		pine_point_tests.cpp
+		pine_register_tests.cpp
+		pine_packet_tests.cpp
+		pine_image_tests.cpp
+		pine_entry_tests.cpp
+		pine_draw_tests.cpp
+		pine_gs_tests.cpp
+		pine_trace_tests.cpp
+		pine_source_proof_tests.cpp
+		pine_session_tests.cpp
+		pine_discard_tests.cpp
+		PineMachineTests.cpp
+		pine_threads_tests.cpp
+		pine_inspect_tests.cpp)
+endif()
 
 # The game database tests parse the real GameIndex.yaml and the mobile overlay from the source tree.
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
