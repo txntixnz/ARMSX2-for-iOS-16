@@ -80,13 +80,13 @@
 #include "pcsx2/Placement/PlacementApplier.h"
 #include "pcsx2/Placement/ThreadObserver.h"
 #include "pcsx2/MTGS.h"
-#include "pcsx2/SIO/Pad/Pad.h"
 #include "pcsx2/PerformanceMetrics.h"
 #include "pcsx2/VMManager.h"
 
 #include "GSLadder.h"
 #include "GSReplayPayload.h"
 #include "RenderDocCapture.h"
+#include "ReplaySettings.h"
 
 #include "svnrev.h"
 
@@ -138,7 +138,6 @@ namespace GSRunner
 {
 	static void InitializeConsole();
 	static bool InitializeConfig();
-	static void SettingsOverride();
 	static bool ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& params);
 	static void DumpStats();
 	static bool ReportHashMemoVerify();
@@ -155,6 +154,7 @@ static constexpr u32 WINDOW_WIDTH = 640;
 static constexpr u32 WINDOW_HEIGHT = 480;
 
 static MemorySettingsInterface s_settings_interface;
+static ReplaySettings s_replay_settings;
 /// -clear-shader-cache-at-frame: the dump frame at which to clear, or -1.
 static s32 s_clear_shader_cache_frame = -1;
 
@@ -165,7 +165,6 @@ static std::string s_take_gsdump_base;
 static bool s_take_gsdump_queued = false;
 static s32 s_loop_count = 1;
 static std::optional<bool> s_use_window;
-static bool s_no_console = false;
 
 // -gspin. The CPU set the GS thread was asked to run on, exactly as it was typed, and
 // the set it turned out to be on once the pin was applied. Both travel to the stats
@@ -473,7 +472,6 @@ static u64 s_total_hash_cache_hit = 0;
 static u64 s_total_hash_cache_miss = 0;
 
 static bool s_perf_enable = false;
-static bool s_force_vsync = false;
 
 // Console replay payload emission. This runs and exits before any VM or GS device is
 // created -- the dump is a replay script rather than a recording, so turning one into
@@ -616,12 +614,8 @@ bool GSRunner::InitializeConfig()
 
 	VMManager::SetDefaultSettings(si, true, true, true, true, true);
 
-	// The app's default is on; a measurement must not have worker threads compiling beside the run
-	// unless it asks for them. Set before the command line is parsed, so -precompile-pipelines, -set
-	// and -ini can turn it back on.
-	si.SetBoolValue("EmuCore/GS", "PrecompilePipelines", false);
-
 	VMManager::Internal::LoadStartupSettings();
+	s_replay_settings.BeforeCommandLine(si);
 	return true;
 }
 
@@ -796,7 +790,7 @@ void Host::BeginPresentFrame()
 		// Returns this frame's delta as well as accumulating it, so the per-frame
 		// series and the run totals stay derived from one source.
 		static constexpr auto update_stat = [](GSPerfMon::counter_t counter, u64& dst, double& last) -> u64 {
-			// perfmon resets every 32 frames to zero
+			// The counters only go back to zero when the GS is reopened.
 			const double val = g_perfmon.GetCounter(counter);
 			const u64 delta = static_cast<u64>((val < last) ? val : (val - last));
 			dst += delta;
@@ -1202,12 +1196,13 @@ static void PrintCommandLineHelp(const char* progname)
 						 "conversion, disable depth support, disable partial invalidation, disable safe features, texture "
 						 "inside render target, preload frame with GS data, respectively.\n");
 	std::fprintf(stderr, "  -ini <path>: Load the [EmuCore/GS] section of an INI file as settings overrides. Applied in "
-						 "command-line order, so a later -set wins.\n");
+						 "command-line order, so a later -set wins. The file's vsync, screenshot format and quality, and "
+						 "FPS, resolution and GS statistics display are not taken; use -set for those.\n");
 	std::fprintf(stderr, "  -backthread <0|1>: GS multi-threading off or on (3 is accepted as on). Off by default: a replay\n"
 						 "    has no thread placement to turn it on by measurement.\n");
 	std::fprintf(stderr, "  -window: Forces a window to be displayed.\n");
 	std::fprintf(stderr, "  -surfaceless: Disables showing a window.\n");
-	std::fprintf(stderr, "  -logfile <filename>: Writes emu log to filename.\n");
+	std::fprintf(stderr, "  -logfile <filename>: Writes emu log to filename, without timestamps so that two logs can be compared.\n");
 	std::fprintf(stderr, "  -noshadercache: Disables the shader cache (useful for parallel runs).\n");
 	std::fprintf(stderr, "  -clear-shader-cache-at-frame <n>: Clears the shader cache once, at dump frame n, the way the "
 						 "settings button does while a renderer is open.\n");
@@ -1216,7 +1211,8 @@ static void PrintCommandLineHelp(const char* progname)
 						 "a timed run has no background compilation competing with it.\n");
 	std::fprintf(stderr, "  -debugdevice: Enable the graphics API debug device (Vulkan validation layers / GL debug output). "
 						 "Slow; for diagnosing API misuse, not for measurement.\n");
-	std::fprintf(stderr, "  -perf: Enable frame timing performance stats.\n");
+	std::fprintf(stderr, "  -perf: Enable frame timing performance stats. The replay runs without the frame limiter "
+						 "with or without this flag, except with vsync on, where only this flag takes the limiter off.\n");
 	std::fprintf(stderr, "  -drawlog <path.csv>: Record a per-draw ledger (PS2 register state + backend draw config).\n");
 	std::fprintf(stderr, "  -gspin <cpu[,cpu...]>: Pin the GS thread to these CPUs, e.g. '-gspin 4' or '-gspin 0,1,2,3'. "
 						 "On a big.LITTLE device an unpinned GS thread migrates between core types mid-run, which moves "
@@ -1254,13 +1250,10 @@ static void PrintCommandLineHelp(const char* progname)
 						 "boundary each page of local memory is hashed to find stores that were not marked. Prints one "
 						 "HASH-MEMO-VERIFY line at exit and exits non-zero on a mismatch or a missed writer.\n");
 	std::fprintf(stderr, "  -verify-block-hash: Check the hardware renderer's per-block hash cache and the marks it relies on. "
-						 "Every paletted window keyed through the cache has each of its blocks hashed afresh and compared "
-						 "with the cached hash, is keyed again without the cache, and the two keys must agree on which "
-						 "windows are one. Prints one BLOCK-HASH-VERIFY line at exit and exits non-zero on a stale block "
-						 "hash or a disagreement. Slow: the memo of texture hashes is not used.\n");
-	std::fprintf(stderr, "  -block-hash-cache on|off: Key paletted windows through the per-block hash cache (on, the default) "
-						 "or by one hash of their raw blocks with no cache (off). Pixels and hash cache hits are the same "
-						 "either way; off is for checking a suspect title without a rebuild.\n");
+						 "Every window keyed through the cache has each of its blocks hashed afresh and compared with "
+						 "the cached hash, and is keyed again without the cache, which must give the same key. Prints "
+						 "one BLOCK-HASH-VERIFY line at exit and exits non-zero on a stale block hash or a mismatch. "
+						 "Slow: the memo of texture hashes is not used.\n");
 	std::fprintf(stderr, "  -hash-cache-entries <n>: Most entries the hardware renderer's hash cache keeps (0 = no limit; "
 						 "the default is the renderer's own). Entries unused for 30 frames go regardless.\n");
 	std::fprintf(stderr, "  -hash-cache-mb <n>: Most megabytes of textures the hash cache keeps above its floor of 800 "
@@ -1269,9 +1262,11 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  -stats-json <path>: Write per-frame and run-summary statistics as JSON. Combine with -perf "
 						 "for frame/GPU timing.\n");
 	std::fprintf(stderr, "  -set <Section/Key>=<value>: Override any setting, e.g. -set EmuCore/GS/AccurateBlendingUnit=3. "
-						 "Repeatable.\n");
+						 "Repeatable. A target speed (Framerate/NominalScalar) has no effect on a replay that runs "
+						 "without the frame limiter (see -perf).\n");
 	std::fprintf(stderr, "  -vsync: Force vsync on (FIFO present mode). Workaround for libmali Wayland WSI which "
-						 "advertises MAILBOX support but errors VK_ERROR_INITIALIZATION_FAILED on swapchain create.\n");
+						 "advertises MAILBOX support but errors VK_ERROR_INITIALIZATION_FAILED on swapchain create. "
+						 "The replay is then held to 60 frames a second, unless -perf is given.\n");
 	std::fprintf(stderr, "  -no-fb-fetch: Disable Vulkan framebuffer fetch (VK_EXT_rasterization_order_attachment_access). "
 						 "Use to A/B against drivers that mishandle subpass self-dependencies (e.g. libmali).\n");
 	std::fprintf(stderr, "  -broken-blend-constant: Report the driver as ignoring the Vulkan blend constant, the way Mesa "
@@ -1321,8 +1316,8 @@ static void PrintCommandLineHelp(const char* progname)
 void GSRunner::InitializeConsole()
 {
 	const char* var = std::getenv("PCSX2_NOCONSOLE");
-	s_no_console = (var && StringUtil::FromChars<bool>(var).value_or(false));
-	if (!s_no_console)
+	s_replay_settings.console = !(var && StringUtil::FromChars<bool>(var).value_or(false));
+	if (s_replay_settings.console)
 		Log::SetConsoleOutputLevel(LOGLEVEL_DEBUG);
 }
 
@@ -1708,11 +1703,7 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 					return false;
 				}
 
-				for (const auto& [key, value] : si_ini.GetKeyValueList("EmuCore/GS"))
-				{
-					s_settings_interface.SetStringValue("EmuCore/GS", key.c_str(), value.c_str());
-				}
-
+				ReplaySettings::LoadFile(s_settings_interface, si_ini);
 				continue;
 			}
 			else if (CHECK_ARG_PARAM("-upscale"))
@@ -1736,11 +1727,8 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				const char* logfile = argv[++i];
 				if (std::strlen(logfile) > 0)
 				{
-					// disable timestamps, since we want to be able to diff the logs
 					Console.WriteLn("Logging to %s...", logfile);
-					VMManager::Internal::SetFileLogPath(logfile);
-					s_settings_interface.SetBoolValue("Logging", "EnableFileLogging", true);
-					s_settings_interface.SetBoolValue("Logging", "EnableTimestamps", false);
+					ReplaySettings::LogToFile(s_settings_interface, logfile);
 				}
 
 				continue;
@@ -1800,24 +1788,6 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			{
 				s_verify_block_hash = true;
 				GSTextureCache::SetBlockHashVerify(true);
-				continue;
-			}
-			else if (CHECK_ARG_PARAM("-block-hash-cache"))
-			{
-				const char* const value = argv[++i];
-				if (!std::strcmp(value, "off"))
-				{
-					GSTextureCache::SetBlockHashCacheEnabled(false);
-				}
-				else if (!std::strcmp(value, "on"))
-				{
-					GSTextureCache::SetBlockHashCacheEnabled(true);
-				}
-				else
-				{
-					ArgError("-block-hash-cache: expected on or off, got '{}'.", value);
-					return false;
-				}
 				continue;
 			}
 			else if (CHECK_ARG_PARAM("-hash-cache-entries"))
@@ -1909,7 +1879,7 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			else if (CHECK_ARG("-vsync"))
 			{
 				Console.WriteLn("Forcing vsync on (FIFO present mode). Use on libmali Wayland where MAILBOX errors VK_ERROR_INITIALIZATION_FAILED.");
-				s_force_vsync = true;
+				s_replay_settings.vsync = true;
 				continue;
 			}
 			else if (CHECK_ARG("-no-fb-fetch"))
@@ -2370,49 +2340,6 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 	return true;
 }
 
-void GSRunner::SettingsOverride()
-{
-	// complete as quickly as possible
-	s_settings_interface.SetBoolValue("EmuCore/GS", "FrameLimitEnable", s_force_vsync);
-	s_settings_interface.SetIntValue("EmuCore/GS", "VsyncEnable", s_force_vsync);
-	// -vsync needs DisableMailboxPresentation too: GetEffectiveVSyncMode() returns
-	// Mailbox when VsyncEnable=true unless this is set.
-	if (s_force_vsync)
-		s_settings_interface.SetBoolValue("EmuCore/GS", "DisableMailboxPresentation", true);
-
-	// Force screenshot quality settings to something more performant, overriding any defaults good for users.
-	s_settings_interface.SetIntValue("EmuCore/GS", "ScreenshotFormat", static_cast<int>(GSScreenshotFormat::PNG));
-	s_settings_interface.SetIntValue("EmuCore/GS", "ScreenshotQuality", 10);
-
-	// ensure all input sources are disabled, we're not using them
-	s_settings_interface.SetBoolValue("InputSources", "SDL", false);
-	s_settings_interface.SetBoolValue("InputSources", "XInput", false);
-
-	// we don't need any sound output
-	s_settings_interface.SetStringValue("SPU2/Output", "OutputModule", "nullout");
-
-	// none of the bindings are going to resolve to anything
-	Pad::ClearPortBindings(s_settings_interface, 0);
-	s_settings_interface.ClearSection("Hotkeys");
-
-	// force logging
-	s_settings_interface.SetBoolValue("Logging", "EnableSystemConsole", !s_no_console);
-	s_settings_interface.SetBoolValue("Logging", "EnableTimestamps", true);
-	s_settings_interface.SetBoolValue("Logging", "EnableVerbose", true);
-
-	// and show some stats :)
-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowFPS", true);
-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowResolution", true);
-	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowGSStats", true);
-
-	// remove memory cards, so we don't have sharing violations
-	for (u32 i = 0; i < 2; i++)
-	{
-		s_settings_interface.SetBoolValue("MemoryCards", fmt::format("Slot{}_Enable", i + 1).c_str(), false);
-		s_settings_interface.SetStringValue("MemoryCards", fmt::format("Slot{}_Filename", i + 1).c_str(), "");
-	}
-}
-
 static double Ratio(u64 num, u64 den)
 {
 	return den ? (100.0 * static_cast<double>(num) / static_cast<double>(den)) : 0.0;
@@ -2662,18 +2589,18 @@ bool GSRunner::ReportHashMemoVerify()
 }
 
 // Prints what -verify-block-hash found. False if a cached block hash was stale, which is a store into local
-// memory that nothing marked, or if keying with the cache and without it disagreed on which windows are one.
+// memory that nothing marked, or if a window's key differed with the cache and without it.
 bool GSRunner::ReportBlockHashVerify()
 {
 	if (!s_verify_block_hash)
 		return true;
 
 	const GSTextureCache::BlockHashVerifyReport report = GSTextureCache::GetBlockHashVerifyReport();
-	const std::string line = fmt::format("BLOCK-HASH-VERIFY levels={} blocks={} stale_blocks={} lookups={} extra_misses={} false_hits={}",
-		report.levels, report.blocks, report.stale_blocks, report.lookups, report.extra_misses, report.false_hits);
+	const std::string line = fmt::format("BLOCK-HASH-VERIFY levels={} blocks={} stale_blocks={} lookups={} mismatches={}",
+		report.levels, report.blocks, report.stale_blocks, report.lookups, report.mismatches);
 	Console.WriteLn(line);
 	std::fprintf(stderr, "%s\n", line.c_str());
-	return report.stale_blocks == 0 && report.extra_misses == 0 && report.false_hits == 0;
+	return report.stale_blocks == 0 && report.mismatches == 0;
 }
 
 void GSRunner::DumpStats()
@@ -2744,8 +2671,8 @@ void GSRunner::DumpStats()
 			hc.peak_bytes / 1048576.0, hc.peak_entries, hc.frames ? hc.sum_bytes / 1048576.0 / hc.frames : 0.0, hc.frames,
 			hc.peak_total_bytes / 1048576.0, lim.max_entries, lim.floor_entries, lim.max_bytes >> 20));
 	}
-	// The per-block hash cache: the paletted levels keyed through it, their blocks, and the blocks that had to be
-	// hashed (a mark since the last lookup). A block is 256 bytes.
+	// The per-block hash cache: the levels keyed through it, of any format, their blocks, and the blocks that had to be
+	// hashed (a mark since the last lookup, or a format that shares its words with other data). A block is 256 bytes.
 	{
 		const GSTextureCache::BlockHashStats block_hashes = GSTextureCache::GetBlockHashStats();
 		const double frames = static_cast<double>(std::max<u64>(s_total_drawn_frames, 1));
@@ -3078,8 +3005,8 @@ int main(int argc, char* argv[])
 		return EXIT_FAILURE;
 	}
 
-	// Override settings that shouldn't be picked up from defaults or INIs.
-	GSRunner::SettingsOverride();
+	s_replay_settings.AfterCommandLine(s_settings_interface);
+	params.start_unlimited = ReplaySettings::StartUnlimited(s_settings_interface);
 
 	std::atomic<int> thread_ret;
 	std::thread cputhread(CPUThreadMain, &params, &thread_ret);

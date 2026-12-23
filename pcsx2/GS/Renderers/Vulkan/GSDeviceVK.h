@@ -304,29 +304,18 @@ public:
 	/// Frees a descriptor set allocated from the global pool.
 	void FreePersistentDescriptorSet(VkDescriptorSet set);
 
-	/// True when the device uses VK_KHR_push_descriptor for texture binding (everything except Mali,
-	/// whose driver crashes inside vkCmdPushDescriptorSetKHR). When false, textures are bound via
-	/// per-frame allocated descriptor sets (vkUpdateDescriptorSets + vkCmdBindDescriptorSets).
-	__fi bool UsePushDescriptors() const { return m_use_push_descriptors; }
-
-	/// Allocates a descriptor set from the current frame's reset-per-frame pool (non-push path only).
-
-	// Gets the fence that will be signaled when the currently executing command buffer is
-	// queued and executed. Do not wait for this fence before the buffer is executed.
-	__fi VkFence GetCurrentCommandBufferFence() const { return m_frame_resources[m_current_frame].fence; }
-
 	// Fence "counters" are used to track which commands have been completed by the GPU.
 	// If the last completed fence counter is greater or equal to N, it means that the work
 	// associated counter N has been completed by the GPU. The value of N to associate with
-	// commands can be retreived by calling GetCurrentFenceCounter().
+	// commands can be retrieved by calling GetCurrentFenceCounter().
 	u64 GetCompletedFenceCounter() const { return m_completed_fence_counter; }
 
 	// Polls the submitted command buffers' fences without blocking and retires every one that has
 	// signalled, advancing GetCompletedFenceCounter().
 	void ScanForCommandBufferCompletion();
 
-	// Gets the fence that will be signaled when the currently executing command buffer is
-	// queued and executed. Do not wait for this fence before the buffer is executed.
+	// The value GetCompletedFenceCounter() reaches once the command buffer being recorded has been
+	// submitted and the GPU has finished it.
 	u64 GetCurrentFenceCounter() const { return m_frame_resources[m_current_frame].fence_counter; }
 
 	// Schedule a vulkan resource for destruction later on. This will occur when the command buffer
@@ -540,8 +529,9 @@ private:
 	// some type it declares, so growing the chain for it would never help. Warned once.
 	bool m_frame_pool_layout_refused_warned = false;
 
-	// Cleared in ProcessDeviceExtensions where VulkanDeviceRules::avoid_push_descriptors says so;
-	// texture binding then uses per-frame descriptor sets.
+	// Cleared in ProcessDeviceExtensions when VK_KHR_push_descriptor is missing, takes too few
+	// descriptors or is not to be trusted (VulkanDeviceRules::avoid_push_descriptors); texture binding
+	// then uses per-frame descriptor sets.
 	bool m_use_push_descriptors = true;
 
 	// The resolved GPU and driver profile, and the device rules keyed on the device's identity.
@@ -1176,6 +1166,10 @@ public:
 	/// and line width. Every pipeline the device binds takes all of them dynamic. A pipeline that holds one static
 	/// overwrites it when bound, and the next draw that wants the value the device last set draws with the pipeline's.
 	static void AddCachedDynamicState(Vulkan::GraphicsPipelineBuilder& gpb);
+	/// The vertex buffer of GSVertex and its fields, at locations 0 to 6 (tfx.glsl and tfx_runs.glsl).
+	static void AddVertexLayout(Vulkan::GraphicsPipelineBuilder& gpb);
+	/// The depth test and depth write a draw's selector asks for.
+	static void SetDepthTest(Vulkan::GraphicsPipelineBuilder& gpb, GSHWDrawConfig::DepthStencilSelector dss);
 	/// What a pipeline drawn in a pass with a feedback loop declared states about it: the colour loop (`rt_loop`), a
 	/// depth loop sampled in the pass (`depth_loop`), and rasterization order where the draw asks for it. Every pipeline
 	/// bound in such a pass takes it, whether its draw reads the target or not.
@@ -1244,8 +1238,15 @@ public:
 	VkPipeline RowPipeline(GSHWDrawConfig& config, GSRowDeviceCache& cache, PipelineSelector& pipe, bool keep_rt, bool keep_ds);
 	/// The sampler a textured row samples with (the last one looked up is kept).
 	VkSampler RowSampler(const GSHWDrawConfig& config);
-	/// A row taken by the emitter counts as drawn for the in-pass kick and the shared DATE copy.
-	void NoteRowDrawn(const GSHWDrawConfig& config);
+	/// A plain row drawn, or taken by the emitter: a draw waiting for the next submit, for the in-pass kick, and one that
+	/// ends the shared DATE stencil copy where it writes alpha.
+	__fi void NoteRowDrawn(const GSHWDrawConfig& config)
+	{
+		m_draws_since_submit++;
+		m_frame_draws++;
+		if (m_date_copy.valid && config.colormask.wa)
+			m_date_copy.valid = false;
+	}
 	/// Writes a plain twin as a held classic draw: vertices, indices and constants into the rings now, the pipeline and
 	/// textures into its record. False: not held (and nothing of it is kept).
 	bool WriteHeldClassic(GSHWDrawConfig& config, GSRowDeviceCache& cache, GSTextureVK* draw_rt, GSTextureVK* draw_ds,
@@ -1295,8 +1296,6 @@ public:
 
 public:
 	VkFormat LookupNativeFormat(GSTexture::Format format) const;
-
-	__fi VkFramebuffer GetCurrentFramebuffer() const { return m_current_framebuffer; }
 
 	/// Ends any render pass, executes the command buffer, and invalidates cached state.
 	void ExecuteCommandBuffer(bool wait_for_completion);
@@ -1561,6 +1560,12 @@ private:
 	bool m_declare_rt_loop_without_read = false;
 	bool DateCopyLive(const GSHWDrawConfig& config);
 	u32 m_readback_frame = ~0u;
+	/// The frames after a readback in which a draw may kick (see DoRenderHW).
+	static constexpr u32 READBACK_WINDOW_FRAMES = 3;
+	__fi bool NearReadback() const
+	{
+		return m_readback_frame != ~0u && (m_frame - m_readback_frame) <= READBACK_WINDOW_FRAMES;
+	}
 	// The kick's spacing, in unsubmitted render passes (see DoRenderHW).
 	static constexpr u32 READBACK_KICK_PASSES = 8;
 	// Draws recorded since the last submit, and the count at which the in-pass kick next ends the pass to submit them
@@ -1608,12 +1613,10 @@ private:
 	u32 m_tfx_sampler_sel = 0;
 	VkDescriptorSet m_tfx_ubo_descriptor_set = VK_NULL_HANDLE;
 	VkDescriptorSet m_tfx_texture_descriptor_set = VK_NULL_HANDLE;
-	VkDescriptorSet m_tfx_rt_descriptor_set = VK_NULL_HANDLE;
 	std::array<u32, NUM_TFX_DYNAMIC_OFFSETS> m_tfx_dynamic_offsets{};
 
 	const GSTextureVK* m_utility_texture = nullptr;
 	VkSampler m_utility_sampler = VK_NULL_HANDLE;
-	VkDescriptorSet m_utility_descriptor_set = VK_NULL_HANDLE;
 
 	PipelineLayout m_current_pipeline_layout = PipelineLayout::Undefined;
 	VkPipeline m_current_pipeline = VK_NULL_HANDLE;

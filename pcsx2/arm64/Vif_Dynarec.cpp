@@ -129,7 +129,6 @@ VifUnpackNEON_Dynarec::VifUnpackNEON_Dynarec(const nVifStruct& vif_, const nVifB
 	doMode = vB.mode & 3;
 	protSetsRow = doMode == 3;
 	IsAligned = vB.aligned;
-	vCL = 0;
 }
 
 __fi void makeMergeMask(u32& x)
@@ -363,7 +362,6 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 	// set the row to the value, as mode 3 does.
 	if (upkNum == 0xf)
 		doMode = (doMode >= 2) ? 3 : 0;
-	UnpkNoOfIterations = 0;
 	VIF_LOG("Compiling new block, unpack number %x, mode %x, masking %x, vNum %x", upkNum, doMode, doMask, vNum);
 
 	pxAssume(vCL == 0);
@@ -539,28 +537,8 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 
 		if ((startmem + b->length) <= endmem) [[likely]]
 		{
-#if 1
 			// No wrapping, you can run the fast dynarec
 			((nVifrecCall)b->startPtr)((uptr)startmem, (uptr)data);
-#else
-			// comparison mode
-			static u8 tmpbuf[512 * 1024];
-			((nVifrecCall)b->startPtr)((uptr)tmpbuf, (uptr)data);
-
-			_nVifUnpack(idx, data, vifRegs.mode, isFill);
-
-			const u32 words = b->length / 4;
-			for (u32 i = 0; i < words; i++)
-			{
-				if (*((u32*)tmpbuf + i) != *((u32*)startmem + i))
-				{
-					// fprintf(stderr, "%08X %08X @ %u\n", *((u32*)tmpbuf + i), *((u32*)startmem + i), i);
-					pauseCCC(*((u32*)tmpbuf + i), *((u32*)startmem + i), i);
-					((nVifrecCall)b->startPtr)((uptr)tmpbuf, (uptr)data);
-					break;
-				}
-			}
-#endif
 		}
 		else
 		{

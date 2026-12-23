@@ -46,7 +46,7 @@ private:
 	/// Frames the open dump still owes. Owned by the recording, set once when it is created.
 	u32 m_dump_frames = 0;
 	u32 m_skipped_duplicate_frames = 0;
-	/// Manual frame-skip phase counter (Android "Frame Skip" 0..5). GS thread only.
+	/// Frame Skip's place in its round, counted in fields duplicate skipping keeps; 0 is presented. GS thread only.
 	u32 m_manual_frameskip_phase = 0;
 	/// The max-presented-FPS cap. GS thread only.
 	GSPresentCap m_present_cap;
@@ -110,7 +110,6 @@ public:
 	/// Merges and presents a field, at its packet or later (GSFieldShow). Behind a drain of the back queue.
 	virtual void ShowField(const GSFieldShow::Field& show);
 	void SubmitVsync(u32 field, bool registers_written, const std::optional<GSFieldShow::Field>& show);
-	void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec) override;
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

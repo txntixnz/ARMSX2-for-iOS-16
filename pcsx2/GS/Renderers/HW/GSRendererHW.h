@@ -223,8 +223,8 @@ private:
 	void MaterialiseHeldUnderCopy();
 	bool (*SwPrimRender)(GSRendererHW&, bool invalidate_tc, bool add_ee_transfer);
 	/// The palette block copy of a draw that continues a copy run, and what SwPrimRender() does after it; false,
-	/// with nothing written, where Run() would not have taken it. With `effects` false, local memory only.
-	bool (*CopyRunCopy)(GSRendererHW&, const GSVector4i& bbox, bool effects);
+	/// with nothing written, where Run() would not have taken it.
+	bool (*CopyRunCopy)(GSRendererHW&, const GSVector4i& bbox);
 
 	bool SnapSpriteEdgesToPixelGrid();
 
@@ -297,9 +297,6 @@ private:
 		const void* front_rt;
 		const void* front_ds;
 		GSVector4i height; ///< the frame's entry in the target height cache (GSTextureCache::PeekTargetHeight)
-		bool no_ds;
-		bool depth_rewrite; ///< the search would rewrite the depth test against the run's depth target
-		bool sprite_merge; ///< the upkeep would merge the draw's sprites
 	};
 	/// Whether this draw continues the open row run. Read before the target search.
 	bool RowContinues(bool run_open, const GSTextureCache::Source* src, bool no_rt, bool no_ds, bool possible_shuffle,
@@ -642,10 +639,6 @@ private:
 	static void MakeCopyRunKey(CopyRunKey& key, const GSDrawingEnvironment& env, const GSDrawingContext& ctx);
 	void CopyRunArm();
 	bool FrameMayReachTarget(const GSVector4i& bbox) const;
-	/// What ContinueCopyRun() does before the copy: false where the draw goes to the tail instead.
-	bool PrepareCopyRunCopy(GSVector4i& bbox);
-	/// ... and after it.
-	void FinishCopyRunCopy(const GSVector4i& bbox);
 	void CopyRunDisarm() { m_copy_run_armed = false; }
 	/// Draw()'s draw rectangle (m_r, m_r_no_scissor) from the vertex trace; false when it is empty.
 	bool SetDrawRect();

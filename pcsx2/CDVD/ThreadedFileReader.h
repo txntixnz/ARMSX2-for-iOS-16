@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 class Error;
 class ProgressCallback;
@@ -60,10 +61,14 @@ protected:
 	virtual bool Precache2(ProgressCallback* progress, Error* error);
 	/// AsyncFileReader close but ThreadedFileReader needs prep work first
 	virtual void Close2() = 0;
+	/// For a reader's log lines: false when the last chunk that failed was this one too.
+	/// The drive asks for a bad sector up to 256 times per command, so the line is written once.
+	bool IsNewFailure(s64 chunkID) { return std::exchange(m_failedChunk, chunkID) != chunkID; }
 
 	ThreadedFileReader();
 
 private:
+	s64 m_failedChunk = -1;
 	int m_amtRead;
 	/// Pointer to read into
 	/// If null when m_requestSize > 0, indicates a request for readahead only
@@ -125,7 +130,8 @@ private:
 
 	/// Load the given block into one of the `m_buffer` buffers if necessary and return a pointer to its contents if successful
 	Buffer* GetBlockPtr(const Chunk& block);
-	/// Decompress from offset to size into
+	/// Decompress from offset to size into `ptr` and add the bytes to m_amtRead. False if any of it cannot be read.
+	/// Stops at the end of the image.
 	bool Decompress(void* ptr, u64 offset, u32 size);
 	/// Cancel any inflight read and wait until the thread is no longer doing anything
 	void CancelAndWaitUntilStopped(void);
@@ -145,8 +151,10 @@ public:
 
 	bool Open(std::string filename, Error* error);
 	bool Precache(ProgressCallback* progress, Error* error);
+	/// Returns the bytes read, which are fewer than asked for only at the end of the image, or -1 if the read failed.
 	int ReadSync(void* pBuffer, u32 sector, u32 count);
 	void BeginRead(void* pBuffer, u32 sector, u32 count);
+	/// Waits for the read BeginRead() started. Returns what ReadSync() does.
 	int FinishRead();
 	/// Waits up to `timeout_ms` for the read BeginRead() started. True once FinishRead() would not block.
 	bool WaitForRead(u32 timeout_ms);

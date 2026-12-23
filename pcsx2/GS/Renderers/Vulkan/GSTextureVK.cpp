@@ -37,7 +37,6 @@ static VkImageLayout GetVkImageLayout(GSTextureVK::Layout layout)
 {
 	static constexpr std::array<VkImageLayout, static_cast<u32>(GSTextureVK::Layout::Count)> s_vk_layout_mapping = {{
 		VK_IMAGE_LAYOUT_UNDEFINED, // Undefined
-		VK_IMAGE_LAYOUT_PREINITIALIZED, // Preinitialized
 		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, // ColorAttachment
 		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, // DepthStencilAttachment
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, // ShaderReadOnly
@@ -432,7 +431,7 @@ void GSTextureVK::CopyTextureDataForUpload(void* dst, const void* src, u32 pitch
 
 VkBuffer GSTextureVK::AllocateUploadStagingBuffer(const void* data, u32 pitch, u32 upload_pitch, u32 height) const
 {
-	const u32 size = upload_pitch * height;
+	const u32 size = CalcUploadSize(height, upload_pitch);
 	const VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, static_cast<VkDeviceSize>(size),
 		VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
 
@@ -481,6 +480,52 @@ void GSTextureVK::UpdateFromBuffer(VkCommandBuffer cmdbuf, int level, u32 x, u32
 		TransitionSubresourcesToLayout(cmdbuf, level, 1, Layout::TransferDst, old_layout);
 }
 
+void GSTextureVK::FinishUpload(const GSVector4i& r, int level, u32 upload_pitch, VkBuffer buffer, u32 buffer_offset)
+{
+	const VkCommandBuffer cmdbuf = GetCommandBufferForUpdate();
+	GL_PUSH("Texture upload {%d,%d} %dx%d Lvl:%d", r.x, r.y, r.width(), r.height(), level);
+
+	// first time the texture is used? don't leave it undefined
+	if (m_layout == Layout::Undefined)
+		TransitionToLayout(cmdbuf, Layout::TransferDst);
+
+	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear
+	if (IsRenderTarget())
+	{
+		if (!r.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
+			CommitClear(cmdbuf);
+		else
+			m_state = State::Dirty;
+	}
+
+	const u32 width = r.width();
+	const u32 height = r.height();
+	const GSTexture::BlockInfo bi = GetBlockInfo(m_format);
+	const u32 buffer_height = ((height + bi.height - 1) / bi.height) * bi.height;
+	UpdateFromBuffer(cmdbuf, level, r.x, r.y, width, height, buffer_height,
+		CalcUploadRowLengthFromPitch(upload_pitch), buffer, buffer_offset);
+	TransitionToLayout(cmdbuf, Layout::ShaderReadOnly);
+
+	if (IsTexture())
+		m_needs_mipmaps_generated |= (level == 0);
+}
+
+/// Reserves `size` bytes in the upload ring. Where it has no room, the open command buffer is submitted first.
+static bool ReserveUploadMemory(u32 size)
+{
+	GSDeviceVK* const dev = GSDeviceVK::GetInstance();
+	VKStreamBuffer& sbuffer = dev->GetTextureUploadBuffer();
+	if (sbuffer.ReserveMemory(size, dev->GetBufferCopyOffsetAlignment()))
+		return true;
+
+	if (!dev->IsPresenting())
+		dev->ExecuteCommandBuffer(false, "While waiting for %u bytes in texture upload buffer", size);
+	else
+		dev->ExecuteCommandBufferAndRestartPresent(false, "While waiting for %u bytes in texture upload buffer", size);
+
+	return sbuffer.ReserveMemory(size, dev->GetBufferCopyOffsetAlignment());
+}
+
 bool GSTextureVK::DoUpdate(const GSVector4i& r, const void* data, int pitch, int layer)
 {
 	if (layer >= m_mipmap_levels)
@@ -488,7 +533,6 @@ bool GSTextureVK::DoUpdate(const GSVector4i& r, const void* data, int pitch, int
 
 	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
 
-	const u32 width = r.width();
 	const u32 height = r.height();
 	const u32 upload_pitch = Common::AlignUpPow2(pitch, GSDeviceVK::GetInstance()->GetBufferCopyRowPitchAlignment());
 	const u32 required_size = CalcUploadSize(height, upload_pitch);
@@ -506,59 +550,20 @@ bool GSTextureVK::DoUpdate(const GSVector4i& r, const void* data, int pitch, int
 	}
 	else
 	{
-		VKStreamBuffer& sbuffer = GSDeviceVK::GetInstance()->GetTextureUploadBuffer();
-		if (!sbuffer.ReserveMemory(required_size, GSDeviceVK::GetInstance()->GetBufferCopyOffsetAlignment()))
+		if (!ReserveUploadMemory(required_size))
 		{
-			GSDeviceVK* dev = GSDeviceVK::GetInstance();
-			if (!dev->IsPresenting())
-			{
-				dev->ExecuteCommandBuffer(
-					false, "While waiting for %u bytes in texture upload buffer", required_size);
-			}
-			else
-			{
-				dev->ExecuteCommandBufferAndRestartPresent(
-					false, "While waiting for %u bytes in texture upload buffer", required_size);
-			}
-
-			if (!sbuffer.ReserveMemory(required_size, GSDeviceVK::GetInstance()->GetBufferCopyOffsetAlignment()))
-			{
-				Console.Error("Failed to reserve texture upload memory (%u bytes).", required_size);
-				return false;
-			}
+			Console.Error("Failed to reserve texture upload memory (%u bytes).", required_size);
+			return false;
 		}
 
+		VKStreamBuffer& sbuffer = GSDeviceVK::GetInstance()->GetTextureUploadBuffer();
 		buffer = sbuffer.GetBuffer();
 		buffer_offset = sbuffer.GetCurrentOffset();
 		CopyTextureDataForUpload(sbuffer.GetCurrentHostPointer(), data, pitch, upload_pitch, height);
 		sbuffer.CommitMemory(required_size);
 	}
 
-	const VkCommandBuffer cmdbuf = GetCommandBufferForUpdate();
-	GL_PUSH("GSTextureVK::DoUpdate({%d,%d} %dx%d Lvl:%u", r.x, r.y, r.width(), r.height(), layer);
-
-	// first time the texture is used? don't leave it undefined
-	if (m_layout == Layout::Undefined)
-		TransitionToLayout(cmdbuf, Layout::TransferDst);
-
-	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear
-	if (IsRenderTarget())
-	{
-		if (!r.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
-			CommitClear(cmdbuf);
-		else
-			m_state = State::Dirty;
-	}
-
-	const GSTexture::BlockInfo bi = GetBlockInfo(m_format);
-	const u32 buffer_height = ((height + bi.height - 1) / bi.height) * bi.height;
-	UpdateFromBuffer(cmdbuf, layer, r.x, r.y, width, height, buffer_height,
-		CalcUploadRowLengthFromPitch(upload_pitch), buffer, buffer_offset);
-	TransitionToLayout(cmdbuf, Layout::ShaderReadOnly);
-
-	if (IsTexture())
-		m_needs_mipmaps_generated |= (layer == 0);
-
+	FinishUpload(r, layer, upload_pitch, buffer, buffer_offset);
 	return true;
 }
 
@@ -580,23 +585,8 @@ bool GSTextureVK::DoMap(GSMap& m, const GSVector4i* r, int layer)
 	if (required_size >= (buffer.GetCurrentSize() / 2))
 		return false;
 
-	if (!buffer.ReserveMemory(required_size, GSDeviceVK::GetInstance()->GetBufferCopyOffsetAlignment()))
-	{
-		GSDeviceVK* dev = GSDeviceVK::GetInstance();
-		if (!dev->IsPresenting())
-		{
-			dev->ExecuteCommandBuffer(
-				false, "While waiting for %u bytes in texture upload buffer", required_size);
-		}
-		else
-		{
-			dev->ExecuteCommandBufferAndRestartPresent(
-				false, "While waiting for %u bytes in texture upload buffer", required_size);
-		}
-
-		if (!buffer.ReserveMemory(required_size, GSDeviceVK::GetInstance()->GetBufferCopyOffsetAlignment()))
-			pxFailRel("Failed to reserve texture upload memory");
-	}
+	if (!ReserveUploadMemory(required_size))
+		pxFailRel("Failed to reserve texture upload memory");
 
 	m.bits = static_cast<u8*>(buffer.GetCurrentHostPointer());
 	return true;
@@ -608,41 +598,14 @@ void GSTextureVK::Unmap()
 	pxAssert(m_map_level < m_mipmap_levels && !IsCompressedFormat());
 	g_perfmon.Put(GSPerfMon::TextureUploads, 1);
 
-	const u32 width = m_map_area.width();
-	const u32 height = m_map_area.height();
-	const u32 pitch =
-		Common::AlignUpPow2(CalcUploadPitch(width), GSDeviceVK::GetInstance()->GetBufferCopyRowPitchAlignment());
-	const u32 required_size = CalcUploadSize(height, pitch);
+	const u32 pitch = Common::AlignUpPow2(
+		CalcUploadPitch(m_map_area.width()), GSDeviceVK::GetInstance()->GetBufferCopyRowPitchAlignment());
+	const u32 required_size = CalcUploadSize(m_map_area.height(), pitch);
 	VKStreamBuffer& buffer = GSDeviceVK::GetInstance()->GetTextureUploadBuffer();
 	const u32 buffer_offset = buffer.GetCurrentOffset();
 	buffer.CommitMemory(required_size);
 
-	const VkCommandBuffer cmdbuf = GetCommandBufferForUpdate();
-	GL_PUSH("GSTextureVK::DoUpdate({%d,%d} %dx%d Lvl:%u", m_map_area.x, m_map_area.y, m_map_area.width(),
-		m_map_area.height(), m_map_level);
-
-	// first time the texture is used? don't leave it undefined
-	if (m_layout == Layout::Undefined)
-		TransitionToLayout(cmdbuf, Layout::TransferDst);
-
-	// if we're an rt and have been cleared, and the full rect isn't being uploaded, do the clear
-	if (IsRenderTarget())
-	{
-		if (!m_map_area.eq(GSVector4i(0, 0, m_size.x, m_size.y)))
-			CommitClear(cmdbuf);
-		else
-			m_state = State::Dirty;
-	}
-
-	const GSTexture::BlockInfo bi = GetBlockInfo(m_format);
-	const u32 buffer_height = ((height + bi.height - 1) / bi.height) * bi.height;
-	UpdateFromBuffer(cmdbuf, m_map_level, m_map_area.x, m_map_area.y, width, height,
-		buffer_height, CalcUploadRowLengthFromPitch(pitch), buffer.GetBuffer(),
-		buffer_offset);
-	TransitionToLayout(cmdbuf, Layout::ShaderReadOnly);
-
-	if (IsTexture())
-		m_needs_mipmaps_generated |= (m_map_level == 0);
+	FinishUpload(m_map_area, m_map_level, pitch, buffer.GetBuffer(), buffer_offset);
 }
 
 void GSTextureVK::GenerateMipmap()
@@ -797,12 +760,6 @@ void GSTextureVK::TransitionSubresourcesToLayout(
 			// Layout undefined therefore contents undefined, and we don't care what happens to it.
 			barrier.srcAccessMask = 0;
 			srcStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-			break;
-
-		case Layout::Preinitialized:
-			// Image has been pre-initialized by the host, so ensure all writes have completed.
-			barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-			srcStageMask = VK_PIPELINE_STAGE_HOST_BIT;
 			break;
 
 		case Layout::ColorAttachment:
@@ -992,13 +949,12 @@ VkFramebuffer GSTextureVK::GetLinkedFramebuffer(GSTextureVK* depth_texture, bool
 	if (!rp)
 		return VK_NULL_HANDLE;
 
-	// A framebuffer may not be larger than any attachment it carries. Sizing it from the colour
-	// target alone is right only while the depth target is at least as big -- which is what
-	// Classic's pairings happen to guarantee, and what the Tile pass planner does not: it pairs a
-	// 512x448 colour with a 256x256 depth. Turnip stores these dimensions verbatim, never compares
-	// them to an attachment, scissors the hardware to the framebuffer, and hands the depth buffer
-	// only a base address and a pitch -- so nothing bounds the writes and they leave the image. It
-	// hangs an Adreno 650 two to five passes later, on whatever the stray write reaches first.
+	// A framebuffer may not be larger than any attachment it carries, so it takes the smaller of the
+	// two sizes. A depth target smaller than its colour target is not expected, hence the warning.
+	// Turnip stores these dimensions verbatim, never compares them to an attachment, scissors the
+	// hardware to the framebuffer, and hands the depth buffer only a base address and a pitch -- so
+	// nothing would bound the writes and they would leave the image. That hangs an Adreno 650 two to
+	// five passes later, on whatever the stray write reaches first.
 	u32 fb_width = static_cast<u32>(m_size.x);
 	u32 fb_height = static_cast<u32>(m_size.y);
 	if (depth_texture)
@@ -1148,7 +1104,7 @@ void GSDownloadTextureVK::DoCopyFromTexture(
 		copy_region_size // VkDeviceSize       size
 	};
 	vkCmdPipelineBarrier(
-		cmdbuf, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &buffer_info, 0, nullptr);
+		cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &buffer_info, 0, nullptr);
 
 	if (old_layout != GSTextureVK::Layout::TransferSrc && old_layout != GSTextureVK::Layout::Undefined)
 		vkTex->TransitionSubresourcesToLayout(cmdbuf, src_level, 1, GSTextureVK::Layout::TransferSrc, old_layout);

@@ -668,6 +668,8 @@ public:
 		FullCover,
 	};
 
+	// Transfer<3> reads the packets of all three GIF paths, which the GIF unit has put in order, so only the last
+	// slot is used. The other three are part of the savestate.
 	GIFPath m_path[4] = {};
 	const GIFRegPRIM* PRIM = nullptr;
 	GSPrivRegSet* m_regs = nullptr;
@@ -763,8 +765,8 @@ public:
 	u64 s_last_transfer_draw_n = 0;
 	u64 s_transfer_n = 0;
 
-	GSPerfMon m_perfmon_frame; // Track stat across a frame.
-	GSPerfMon m_perfmon_draw;  // Track stat across a draw.
+	GSPerfMon m_perfmon_frame; // The counters at the last vsync.
+	GSPerfMon m_perfmon_draw;  // The counters after the last draw, kept up while SaveDrawStats is on.
 
 	static constexpr u32 STATE_VERSION = 9;
 
@@ -995,7 +997,7 @@ public:
 	void ExecReleasePayloadRecord(const GSBackQueue::ReleasePayloadRecord& rec);
 
 	// The back thread, started by the back renderer object's constructor.
-	// VSYNC records are NOT queued: present runs on the MTGS thread after a drain,
+	// The vsync is not queued: present runs on the MTGS thread after a drain,
 	// so the back thread never touches the GSDevice on present paths (and for SW,
 	// at all). The split engages only for Vulkan, Metal and SW renderers — a GL device is
 	// context-bound to the MTGS thread and HW draws would issue GL calls from the
@@ -1006,7 +1008,6 @@ public:
 	void StartBackThread();
 	void BackThreadLoop();
 	void ExecRecordSlot(const GSBackQueue::RecordSlot& slot);
-	virtual void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec);
 
 	// Pushes a record built in place: `fill` writes it straight into the ring slot. A draw record is 1,664 bytes, so
 	// building it on the stack and copying it into the slot cost a third of the record's copying.
@@ -1046,7 +1047,6 @@ public:
 	void Read(u8* mem, int len);
 	void InitReadFIFO(u8* mem, int len);
 
-	void SoftReset(u32 mask);
 	void WriteCSR(u32 csr) { m_regs->CSR.U32[1] = csr; }
 	void ReadFIFO(u8* mem, int size);
 	void ReadLocalMemoryUnsync(u8* mem, int qwc, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG);

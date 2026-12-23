@@ -5,7 +5,6 @@
 #pragma once
 
 #include "common/Pcsx2Defs.h"
-#include "common/HashCombine.h"
 
 #include "vixl/aarch64/constants-aarch64.h"
 #include "vixl/aarch64/macro-assembler-aarch64.h"
@@ -22,7 +21,6 @@ inline vixl::CPUFeatures armBaselineCPUFeatures()
 
 #define RWRET vixl::aarch64::w0
 #define RXRET vixl::aarch64::x0
-#define RQRET vixl::aarch64::q0
 
 #define RWARG1 vixl::aarch64::w0
 #define RWARG2 vixl::aarch64::w1
@@ -31,10 +29,8 @@ inline vixl::CPUFeatures armBaselineCPUFeatures()
 #define RXARG1 vixl::aarch64::x0
 #define RXARG2 vixl::aarch64::x1
 #define RXARG3 vixl::aarch64::x2
-#define RXARG4 vixl::aarch64::x3
 
 #define RXVIXLSCRATCH vixl::aarch64::x16  // Reserved for VIXL internal use — do NOT use in rec code
-#define RWVIXLSCRATCH vixl::aarch64::w16  // Reserved for VIXL internal use — do NOT use in rec code
 #define RSCRATCHADDR vixl::aarch64::x17   // Address scratch — removed from VIXL pool in armStartBlock
 
 // General-purpose value scratch registers for recompiler use.
@@ -49,18 +45,6 @@ inline vixl::CPUFeatures armBaselineCPUFeatures()
 #define RDSCRATCH2 vixl::aarch64::d31
 #define RSSCRATCH2 vixl::aarch64::s31
 #define RQSCRATCH3 vixl::aarch64::q29
-#define RDSCRATCH3 vixl::aarch64::d29
-#define RSSCRATCH3 vixl::aarch64::s29
-
-#define RQSCRATCHI vixl::aarch64::VRegister(30, 128, 16)
-#define RQSCRATCHF vixl::aarch64::VRegister(30, 128, 4)
-#define RQSCRATCHD vixl::aarch64::VRegister(30, 128, 2)
-
-#define RQSCRATCH2I vixl::aarch64::VRegister(31, 128, 16)
-#define RQSCRATCH2F vixl::aarch64::VRegister(31, 128, 4)
-#define RQSCRATCH2D vixl::aarch64::VRegister(31, 128, 2)
-
-
 
 static inline s64 GetPCDisplacement(const void* current, const void* target)
 {
@@ -116,8 +100,6 @@ public:
 	virtual void OnBranch(u8* at, const void* target, BranchForm form) = 0;
 };
 
-static const u32 SP_SCRATCH_OFFSET = 0;
-
 extern thread_local vixl::aarch64::MacroAssembler* armAsm;
 extern thread_local u8* armAsmPtr;
 extern thread_local size_t armAsmCapacity;
@@ -149,7 +131,6 @@ u8* armGetWritableCodePtr(u8* rx_ptr);
 u8* armStartBlock();
 u8* armEndBlock();
 
-void armDisassembleAndDumpCode(const void* ptr, size_t size);
 void armEmitJmp(const void* ptr, bool force_inline = false);
 void armEmitCall(const void* ptr, bool force_inline = false);
 // Store one instruction word into code memory, opening its own W^X scope when
@@ -193,8 +174,6 @@ void armEmitMovRun(const vixl::aarch64::Register& reg, u64 value, u32 width);
 u32 armMovRunWidth(u64 value);
 void armLoadPtr(const vixl::aarch64::CPURegister& reg, const void* addr);
 void armStorePtr(const vixl::aarch64::CPURegister& reg, const void* addr);
-void armBeginStackFrame(bool save_fpr);
-void armEndStackFrame(bool save_fpr);
 bool armIsCalleeSavedRegister(int reg);
 
 // Emits the EE JIT's caller-saved pin flush-before / reload-after (see
@@ -385,16 +364,6 @@ __fi static void armEmitEeFprWiden(const vixl::aarch64::VRegister& dst,
 	armAsm->Fmov(dst.D(), tmp.X());
 }
 
-// dst = widen(*src). Ldrsw does the sign extension the widen needs anyway.
-__fi static void armEmitEeFprWidenFromMem(const vixl::aarch64::VRegister& dst,
-	const vixl::aarch64::MemOperand& src, const vixl::aarch64::Register& tmp)
-{
-	armAsm->Ldrsw(tmp.X(), src);
-	armAsm->Lsl(tmp.X(), tmp.X(), 29);
-	armAsm->And(tmp.X(), tmp.X(), static_cast<int64_t>(kEeFprWidenMask));
-	armAsm->Fmov(dst.D(), tmp.X());
-}
-
 // dst = narrow(src), zero-extended: dst.W() is the word and dst.X() is that
 // word with the top half clear. `tmp` is an X scratch and must not be `dst`.
 __fi static void armEmitEeFprNarrow(const vixl::aarch64::Register& dst,
@@ -403,16 +372,6 @@ __fi static void armEmitEeFprNarrow(const vixl::aarch64::Register& dst,
 	armAsm->Fmov(tmp.X(), src.D());
 	armAsm->Lsr(dst.X(), tmp.X(), 32);
 	armAsm->Bfxil(dst.X(), tmp.X(), 29, 31);
-}
-
-// *dst = narrow(src). `word` receives the narrowed word; neither scratch may
-// be the other.
-__fi static void armEmitEeFprNarrowToMem(const vixl::aarch64::MemOperand& dst,
-	const vixl::aarch64::VRegister& src, const vixl::aarch64::Register& word,
-	const vixl::aarch64::Register& tmp)
-{
-	armEmitEeFprNarrow(word, src, tmp);
-	armAsm->Str(word.W(), dst);
 }
 
 // The same relocation against an fpuRegs slot: memory holds the stored double
@@ -446,10 +405,6 @@ __fi static void armEmitEeFprFromS(const vixl::aarch64::VRegister& slot,
 	armEmitEeFprWiden(slot, tmp, tmp);
 }
 
-// may clobber RSCRATCH/RSCRATCH2. they shouldn't be inputs.
-void armEmitVTBL(const vixl::aarch64::VRegister& dst, const vixl::aarch64::VRegister& src1,
-	const vixl::aarch64::VRegister& src2, const vixl::aarch64::VRegister& tbl);
-
 //////////////////////////////////////////////////////////////////////////
 
 class ArmConstantPool
@@ -460,30 +415,12 @@ public:
 	void Reset();
 
 	u8* GetJumpTrampoline(const void* target);
-	u8* GetLiteral(u64 value);
-	u8* GetLiteral(const u128& value);
-	u8* GetLiteral(const u8* bytes, size_t len);
 	// Contiguous 8-aligned copy of an arbitrary-length blob (no dedup).
 	// Returns nullptr when the pool is full — callers must have a fallback.
 	u8* GetBlob(const u8* bytes, size_t len);
 
-	void EmitLoadLiteral(const vixl::aarch64::CPURegister& reg, const u8* literal) const;
-
 private:
-	__fi u32 GetRemainingCapacity() const { return m_capacity - m_used; }
-
-	struct u128_hash
-	{
-		std::size_t operator()(const u128& v) const
-		{
-			std::size_t s = 0;
-			HashCombine(s, v.lo, v.hi);
-			return s;
-		}
-	};
-
 	std::unordered_map<const void*, u32> m_jump_targets;
-	std::unordered_map<u128, u32, u128_hash> m_literals;
 
 	u8* m_base_ptr = nullptr;
 	u32 m_capacity = 0;

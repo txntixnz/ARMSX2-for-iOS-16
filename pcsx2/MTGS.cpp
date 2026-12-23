@@ -19,19 +19,13 @@
 #include "common/FPControl.h"
 #include "common/HostSys.h"
 #include "common/ScopedGuard.h"
-#include "common/SpinTime.h"
 #include "common/StringUtil.h"
 #include "common/WrappedMemCopy.h"
 
 #include <algorithm>
-#include <list>
-#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
-
-// Uncomment this to enable profiling of the GS RingBufferCopy function.
-//#define PCSX2_GSRING_SAMPLING_STATS
 
 #if 0 //PCSX2_DEBUG
 #define MTGS_LOG Console.WriteLn
@@ -62,13 +56,13 @@ namespace MTGS
 	static void GenericStall(uint size);
 
 	static void PrepDataPacket(Command cmd, u32 size);
-	static void PrepDataPacket(GIF_PATH pathidx, u32 size);
 	static void SendDataPacket(u32 flags = 0);
 
 	static void PushVsync(bool may_wait);
 	static void SendSimplePacket(Command type, int data0, int data1, int data2);
 	static void SendSimpleGSPacket(Command type, u32 offset, u32 size, GIF_PATH path);
 	static void SendPointerPacket(Command type, u32 data0, void* data1);
+	static void PushAsyncCall(AsyncCallType func);
 	static void _FinishSimplePacket();
 	static u8* GetDataPacketPtr();
 
@@ -111,11 +105,6 @@ namespace MTGS
 	// Used to delay the sending of events.  Performance is better if the ringbuffer
 	// has more than one command in it when the thread is kicked.
 	static int s_CopyDataTally;
-
-#ifdef RINGBUF_DEBUG_STACK
-	static std::mutex s_lock_Stack;
-	static std::list<uint> ringposStack;
-#endif
 
 	static Threading::Thread s_thread;
 	static std::atomic_bool s_open_flag{false};
@@ -561,10 +550,6 @@ void MTGS::MainLoop()
 
 	s_vsync_unfinished = false;
 
-#ifdef RINGBUF_DEBUG_STACK
-	PacketTagType prevCmd;
-#endif
-
 	while (true)
 	{
 		if (s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running && GSHasDisplayWindow())
@@ -614,102 +599,8 @@ void MTGS::MainLoop()
 			const PacketTagType& tag = (PacketTagType&)RingBuffer[local_ReadPos];
 			u32 ringposinc = 1;
 
-#ifdef RINGBUF_DEBUG_STACK
-			// pop a ringpos off the stack.  It should match this one!
-
-			s_lock_Stack.Lock();
-			uptr stackpos = ringposStack.back();
-			if (stackpos != local_ReadPos)
-			{
-				Console.Error("MTGS Ringbuffer Critical Failure ---> %x to %x (prevCmd: %x)\n", stackpos, local_ReadPos, prevCmd.command);
-			}
-			pxAssert(stackpos == local_ReadPos);
-			prevCmd = tag;
-			ringposStack.pop_back();
-			s_lock_Stack.Release();
-#endif
-
 			switch (static_cast<Command>(tag.command))
 			{
-#if COPY_GS_PACKET_TO_MTGS == 1
-				case Command::GIFPath1:
-				{
-					uint datapos = (local_ReadPos + 1) & RingBufferMask;
-					const int qsize = tag.data[0];
-					const u128* data = &RingBuffer[datapos];
-
-					MTGS_LOG("(MTGS Packet Read) ringtype=P1, qwc=%u", qsize);
-
-					uint endpos = datapos + qsize;
-					if (endpos >= RingBufferSize)
-					{
-						uint firstcopylen = RingBufferSize - datapos;
-						GSgifTransfer((u8*)data, firstcopylen);
-						datapos = endpos & RingBufferMask;
-						GSgifTransfer((u8*)RingBuffer.m_Ring, datapos);
-					}
-					else
-					{
-						GSgifTransfer((u8*)data, qsize);
-					}
-
-					ringposinc += qsize;
-					GSPacketEnd();
-				}
-				break;
-
-				case Command::GIFPath2:
-				{
-					uint datapos = (local_ReadPos + 1) & RingBufferMask;
-					const int qsize = tag.data[0];
-					const u128* data = &RingBuffer[datapos];
-
-					MTGS_LOG("(MTGS Packet Read) ringtype=P2, qwc=%u", qsize);
-
-					uint endpos = datapos + qsize;
-					if (endpos >= RingBufferSize)
-					{
-						uint firstcopylen = RingBufferSize - datapos;
-						GSgifTransfer2((u32*)data, firstcopylen);
-						datapos = endpos & RingBufferMask;
-						GSgifTransfer2((u32*)RingBuffer.m_Ring, datapos);
-					}
-					else
-					{
-						GSgifTransfer2((u32*)data, qsize);
-					}
-
-					ringposinc += qsize;
-					GSPacketEnd();
-				}
-				break;
-
-				case Command::GIFPath3:
-				{
-					uint datapos = (local_ReadPos + 1) & RingBufferMask;
-					const int qsize = tag.data[0];
-					const u128* data = &RingBuffer[datapos];
-
-					MTGS_LOG("(MTGS Packet Read) ringtype=P3, qwc=%u", qsize);
-
-					uint endpos = datapos + qsize;
-					if (endpos >= RingBufferSize)
-					{
-						uint firstcopylen = RingBufferSize - datapos;
-						GSgifTransfer3((u32*)data, firstcopylen);
-						datapos = endpos & RingBufferMask;
-						GSgifTransfer3((u32*)RingBuffer.m_Ring, datapos);
-					}
-					else
-					{
-						GSgifTransfer3((u32*)data, qsize);
-					}
-
-					ringposinc += qsize;
-					GSPacketEnd();
-				}
-				break;
-#endif
 				case Command::GSPacket:
 				{
 					Gif_Path& path = gifUnit.gifPath[tag.data[2]];
@@ -818,14 +709,6 @@ void MTGS::MainLoop()
 							MTGS_LOG("(MTGS Packet Read) ringtype=Reset");
 							GSreset(tag.data[0] != 0);
 							break;
-
-						case Command::SoftReset:
-						{
-							int mask = tag.data[0];
-							MTGS_LOG("(MTGS Packet Read) ringtype=SoftReset");
-							GSgifSoftReset(mask);
-						}
-						break;
 
 						case Command::VblankEnd:
 						{
@@ -941,6 +824,8 @@ void MTGS::WaitForRingEmpty()
 // If syncRegs, then writes pcsx2's gs regs to MTGS's internal copy
 void MTGS::WaitGS(bool syncRegs)
 {
+	// Another thread's RunOnGSThread() call may not be in the ring yet, so this would not wait for it.
+	pxAssertMsg(VMManager::Internal::IsOnCPUThread(), "MTGS::WaitGS() off the CPU thread");
 	pxAssertMsg(IsOpen(), "MTGS Warning!  WaitGS issued on a closed thread.");
 	if (!IsOpen()) [[unlikely]]
 		return;
@@ -1019,9 +904,7 @@ void MTGS::SendDataPacket(u32 flags)
 
 void MTGS::GenericStall(uint size)
 {
-	// Note on volatiles: m_WritePos is not modified by the GS thread, so there's no need
-	// to use volatile reads here.  We do cache it though, since we know it never changes,
-	// except for calls to RingbufferRestert() -- handled below.
+	// Only this thread writes s_WritePos, so one load holds for the whole wait.
 	const uint writepos = s_WritePos.load(std::memory_order_relaxed);
 
 	// Sanity checks! (within the confines of our ringbuffer please!)
@@ -1043,8 +926,7 @@ void MTGS::GenericStall(uint size)
 
 	if (freeroom <= size)
 	{
-		// Both branches below block the EE thread (one sleeps, one spins) and are timed; the fast
-		// return above is not.
+		// The wait below puts the EE thread to sleep, so it is timed.
 		const u64 wait_begin = EECycleRateSampler::BeginWait();
 
 		// writepos will overlap readpos if we commit the data, so we need to wait until
@@ -1059,64 +941,32 @@ void MTGS::GenericStall(uint size)
 		if (somedone < size + 1)
 			somedone = size + 1;
 
-		// FMV Optimization: FMVs typically send *very* little data to the GS, in some cases
-		// every other frame is nothing more than a page swap.  Sleeping the EEcore is a
-		// waste of time, and we get better results using a spinwait. Unless this wait's
-		// group sleeps (Placement::WaitGroup::EEOnGS).
+		// The ring is full here, so that chunk is a quarter of it: far too long a wait to spin for, whatever
+		// Placement::WaitGroup::EEOnGS does.
 
-		if (somedone > 0x80 || !Placement::WaitSpins(Placement::WaitGroup::EEOnGS))
+		pxAssertMsg(s_SignalRingEnable == 0, "MTGS Thread Synchronization Error");
+		s_SignalRingPosition.store(somedone, std::memory_order_release);
+
+		//Console.WriteLn( Color_Blue, "(EEcore Sleep) PrepDataPacker \tringpos=0x%06x, writepos=0x%06x, signalpos=0x%06x", readpos, writepos, m_SignalRingPosition );
+
+		while (true)
 		{
-			// A wait for a large stretch of ring sleeps whatever the group does: only a small one is the group's sleep.
-			const bool group_sleep = somedone <= 0x80;
-			pxAssertMsg(s_SignalRingEnable == 0, "MTGS Thread Synchronization Error");
-			s_SignalRingPosition.store(somedone, std::memory_order_release);
-
-			//Console.WriteLn( Color_Blue, "(EEcore Sleep) PrepDataPacker \tringpos=0x%06x, writepos=0x%06x, signalpos=0x%06x", readpos, writepos, m_SignalRingPosition );
-
-			while (true)
-			{
-				s_SignalRingEnable.store(true, std::memory_order_release);
-				SetEvent();
-				const u64 late = s_sem_OnRingReset.Wait();
-				if (group_sleep)
-					Placement::NoteOversleep(Placement::WaitGroup::EEOnGS, late);
-				readpos = s_ReadPos.load(std::memory_order_acquire);
-				//Console.WriteLn( Color_Blue, "(EEcore Awake) Report!\tringpos=0x%06x", readpos );
-
-				if (writepos < readpos)
-					freeroom = readpos - writepos;
-				else
-					freeroom = RingBufferSize - (writepos - readpos);
-
-				if (freeroom > size)
-					break;
-			}
-
-			pxAssertMsg(s_SignalRingPosition <= 0, "MTGS Thread Synchronization Error");
-		}
-		else
-		{
-			//Console.WriteLn( Color_StrongGray, "(EEcore Spin) PrepDataPacket!" );
+			s_SignalRingEnable.store(true, std::memory_order_release);
 			SetEvent();
-			Placement::SpinIn group(Placement::WaitGroup::EEOnGS);
-			Threading::SpinTimer spin;
-			while (true)
-			{
-				Threading::SpinWait();
-				spin.Check();
-				readpos = s_ReadPos.load(std::memory_order_acquire);
+			s_sem_OnRingReset.Wait();
+			readpos = s_ReadPos.load(std::memory_order_acquire);
+			//Console.WriteLn( Color_Blue, "(EEcore Awake) Report!\tringpos=0x%06x", readpos );
 
-				if (writepos < readpos)
-					freeroom = readpos - writepos;
-				else
-					freeroom = RingBufferSize - (writepos - readpos);
+			if (writepos < readpos)
+				freeroom = readpos - writepos;
+			else
+				freeroom = RingBufferSize - (writepos - readpos);
 
-				if (freeroom > size)
-					break;
-			}
-			Threading::AddSpinTime(spin.End());
-			Placement::NoteCaught(Placement::WaitGroup::EEOnGS);
+			if (freeroom > size)
+				break;
 		}
+
+		pxAssertMsg(s_SignalRingPosition <= 0, "MTGS Thread Synchronization Error");
 
 		EECycleRateSampler::EndGSWait(wait_begin);
 	}
@@ -1137,19 +987,6 @@ void MTGS::PrepDataPacket(Command cmd, u32 size)
 	tag.data[0] = s_packet_size;
 	s_packet_startpos = local_WritePos;
 	s_packet_writepos = (local_WritePos + 1) & RingBufferMask;
-}
-
-// Returns the amount of giftag data processed (in simd128 values).
-// Return value is used by VU1's XGKICK instruction to wrap the data
-// around VU memory instead of having buffer overflow...
-// Parameters:
-//  size - size of the packet data, in smd128's
-void MTGS::PrepDataPacket(GIF_PATH pathidx, u32 size)
-{
-	//m_PacketLocker.Acquire();
-
-	SendVsync();
-	PrepDataPacket(static_cast<Command>(pathidx), size);
 }
 
 __fi void MTGS::_FinishSimplePacket()
@@ -1266,31 +1103,36 @@ void MTGS::Freeze(FreezeAction mode, MTGS::FreezeData& data)
 	WaitGS(false);
 }
 
-void MTGS::RunOnGSThread(AsyncCallType func)
+void MTGS::PushAsyncCall(AsyncCallType func)
 {
-	// The ring is single-producer: s_WritePos is owned by the CPU/EE thread, and the send path
-	// below is a relaxed load / slot write / release store with no CAS. A second producer makes
-	// both writers claim the same slot and both advance the position, so one packet is dropped —
-	// if the loser was a data-packet header the GS thread then parses payload qwords as command
-	// tags and dereferences a garbage pointer as an AsyncCallType. It also desyncs the
-	// pending-packet count, which lost-wakeup-deadlocks a WaitGS'ing EE against a sleeping GS
-	// thread (see the same reasoning spelled out in PINE.cpp's BuildStatsJson).
-	//
-	// So: marshal first. Host::RunOnGSThread() is the primitive for that — it chains through
-	// Host::RunOnCPUThread(), whose queue the CPU thread drains every vsync via
-	// PollInputOnCPUThread(). Dev-only because the remaining Android/iOS offenders should surface
-	// as a debuggable assert during development, not an abort in a shipped build.
-	//
-	// The data-packet path (PrepDataPacket/SendDataPacket/SendSimpleGSPacket) is deliberately not
-	// asserted: it is reached only from Gif_Unit, which is EE-thread code by construction, and it
-	// is hot enough that even a dev-build check per GIF packet is not worth it.
-	pxAssertMsg(VMManager::Internal::IsOnCPUThread(),
-		"MTGS::RunOnGSThread() off the CPU thread — use Host::RunOnGSThread() instead");
-
 	SendPointerPacket(Command::AsyncCall, 0, new AsyncCallType(std::move(func)));
 
 	// wake the gs thread in case it's sleeping
 	SetEvent();
+}
+
+void MTGS::RunOnGSThread(AsyncCallType func)
+{
+	// The ring has one producer. s_WritePos belongs to the CPU thread, and the send path is a relaxed load, a slot
+	// write and a release store with no CAS. Two producers can claim the same slot and lose one of the packets, and if
+	// that was the header of a data packet the GS thread reads the data as commands and calls a garbage pointer.
+	//
+	// So a call from any other thread, the GS thread too, goes to the CPU thread, which runs what it is handed at every
+	// vsync and while the VM is paused or stopped. The task must push the call itself and not come back here: a host
+	// that has no CPU thread at the moment runs the task in its caller, which would hand it over again without end.
+	//
+	// PrepDataPacket, SendDataPacket and SendSimpleGSPacket do not check their thread: only the vsync code, Gif_Unit and
+	// the dump replayer use them, which run on the CPU thread, and SendSimpleGSPacket runs for every GIF packet.
+	if (!VMManager::Internal::IsOnCPUThread())
+	{
+		Host::RunOnCPUThread([func = std::move(func)]() mutable {
+			if (IsOpen())
+				PushAsyncCall(std::move(func));
+		});
+		return;
+	}
+
+	PushAsyncCall(std::move(func));
 }
 
 void MTGS::GameChanged()
@@ -1425,19 +1267,9 @@ void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 	if (GSPace::PacingOn())
 		GSPace::OnDataCommand(static_cast<u32>(path));
 	//DevCon.WriteLn("Adding Completed Gif Packet [size=%x]", gsPack.size);
-	if (COPY_GS_PACKET_TO_MTGS)
-	{
-		MTGS::PrepDataPacket(path, gsPack.size / 16);
-		MemCopy_WrappedDest((u128*)&gifUnit.gifPath[path].buffer[gsPack.offset], MTGS::RingBuffer.m_Ring,
-							MTGS::s_packet_writepos, MTGS::RingBufferSize, gsPack.size / 16);
-		MTGS::SendDataPacket();
-	}
-	else
-	{
-		pxAssertMsg(!gsPack.readAmount, "Gif Unit - gsPack.readAmount only valid for MTVU path 1!");
-		gifUnit.gifPath[path].readAmount.fetch_add(gsPack.size);
-		MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, gsPack.offset, gsPack.size, path);
-	}
+	pxAssertMsg(!gsPack.readAmount, "Gif Unit - gsPack.readAmount only valid for MTVU path 1!");
+	gifUnit.gifPath[path].readAmount.fetch_add(gsPack.size);
+	MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, gsPack.offset, gsPack.size, path);
 }
 
 void Gif_AddBlankGSPacket(u32 size, GIF_PATH path)

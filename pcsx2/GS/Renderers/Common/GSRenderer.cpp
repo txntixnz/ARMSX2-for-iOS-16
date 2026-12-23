@@ -1052,23 +1052,14 @@ void GSRenderer::SubmitVsync(u32 field, bool registers_written, const std::optio
 {
 	m_show_at_vsync = show;
 
-	// VSYNC is never queued: present runs on the MTGS thread behind a drain, so
+	// The vsync is never queued: present runs on the MTGS thread behind a drain, so
 	// the back thread stays off the GSDevice on present paths entirely (which
 	// is also what keeps SW + GL-present devices legal in queued modes).
 	DrainBackQueue();
 
-	GSBackQueue::VsyncRecord rec;
-	rec.field = field;
-	rec.registers_written = registers_written;
-	// The back thread advances the draw and transfer serials as it executes records, so this has
-	// to follow the drain.
-	rec.idle_frame = IsIdleFrame();
-	ExecVsyncRecord(rec);
-}
-
-void GSRenderer::ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec)
-{
-	VSync(rec.field, rec.registers_written, rec.idle_frame);
+	// The back thread advances the draw and transfer serials as it executes records, so IsIdleFrame()
+	// has to follow the drain.
+	VSync(field, registers_written, IsIdleFrame());
 }
 
 #ifdef __ANDROID__
@@ -1144,29 +1135,19 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 		}
 	}
 
-	// ★ Manual frame skip and the max-presented-FPS cap. Both were fully implemented in GS.cpp with
-	// JNI setters wired to live UI controls, and both had ZERO readers — GSGetManualFrameSkip() and
-	// GSGetMaxPresentInterval() were never called, so the in-game "Frame Skip" picker (0..5) and the
-	// FPS cap silently did nothing. The GS.cpp comments named this exact function as the reader, so
-	// the consumer was lost rather than never written. Restored here.
-	//
-	// Manual skipping omits presentation only. Platform-opted FPS caps may additionally omit final
-	// composition after Merge() has verified the current outputs; emulation and GS writes still run.
-	m_fps_cap_present_skip = false;
+	// Frame Skip N presents one in every N + 1 of the fields duplicate skipping keeps. A field that was left out above is
+	// not counted: if it were, a game that repeats each picture could have a repeat at every field that is due, and none
+	// of its pictures would be presented.
+	if (!skip_frame)
 	{
-		const u32 manual_skip = GSGetManualFrameSkip();
-		if (manual_skip > 0)
-		{
-			// Present 1 frame in every (manual_skip + 1).
-			m_manual_frameskip_phase = (m_manual_frameskip_phase + 1) % (manual_skip + 1);
-			if (m_manual_frameskip_phase != 0)
-				skip_frame = true;
-		}
-		else
-		{
-			m_manual_frameskip_phase = 0;
-		}
+		m_manual_frameskip_phase = (m_manual_frameskip_phase + 1) % (GSGetManualFrameSkip() + 1);
+		skip_frame = m_manual_frameskip_phase != 0;
 	}
+
+	// The presented-FPS cap thins what is left. Duplicate skipping and Frame Skip omit presentation only. A field the cap
+	// leaves out may also go without its final composition, on platforms that opt in, once Merge() has verified the current
+	// outputs. Emulation and GS writes always run.
+	m_fps_cap_present_skip = false;
 	if (!skip_frame)
 	{
 		if (!GSGetPresentCapSuspended())
@@ -1279,8 +1260,7 @@ void GSRenderer::ShowField(const GSFieldShow::Field& show)
 	// this disjunction and nowhere else in the function — see its declaration.
 	if (skip_frame || skip_blank || g_gs_device->ShouldSkipPresentingFrame())
 	{
-		if (BeginPresentFrame(true))
-			EndPresentFrame();
+		BeginPresentFrame(true);
 
 		if (!skip_frame)
 			PerformanceMetrics::OnFrameShown();
@@ -1487,12 +1467,9 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			DumpTransferImages();
 
 		if (GSConfig.SaveFrameStats)
-		{
-			m_perfmon_frame = g_perfmon - m_perfmon_frame;
-			m_perfmon_frame.Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
-			m_perfmon_frame = g_perfmon;
-		}
+			(g_perfmon - m_perfmon_frame).Dump(GetDrawDumpPath("%05lld_f%05lld_frame_stats.txt", s_n, g_perfmon.GetFrame()), GSIsHardwareRenderer());
 	}
+	m_perfmon_frame = g_perfmon;
 
 	if (m_show_at_vsync)
 		ShowField(*m_show_at_vsync);

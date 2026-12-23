@@ -524,9 +524,6 @@ void GSState::Reset(bool hardware_reset)
 	memcpy(&m_prev_env, &m_env, sizeof(m_prev_env));
 
 	ResetDrawBuffers();
-
-	m_perfmon_draw.Reset();
-	m_perfmon_frame.Reset();
 }
 
 template<bool auto_flush, bool sprites_only>
@@ -1011,9 +1008,6 @@ void GSState::ExecRecordSlot(const GSBackQueue::RecordSlot& slot)
 		case RecordType::PcrtcSync:
 			ExecPcrtcSyncRecord(*slot.As<PcrtcSyncRecord>());
 			break;
-		case RecordType::Vsync:
-			ExecVsyncRecord(*slot.As<VsyncRecord>());
-			break;
 		case RecordType::Draw:
 		{
 			const DrawRecord& rec = *slot.As<DrawRecord>();
@@ -1028,12 +1022,6 @@ void GSState::ExecRecordSlot(const GSBackQueue::RecordSlot& slot)
 		default:
 			ASSUME(0);
 	}
-}
-
-void GSState::ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec)
-{
-	// Overridden by GSRenderer; a bare GSState never sees VSYNC records.
-	pxFailRel("VSYNC record executed on a non-renderer GSState");
 }
 
 // exclude_current is used if there is a flush for a reason other than the normal context change.
@@ -1515,6 +1503,12 @@ void GSState::ResetPCRTC()
 void GSState::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 {
 	m_mipmap = GSConfig.Mipmap;
+
+	// The first dumped draw's statistics count from here. With SaveDrawStats on every draw takes the counts for the next
+	// one, except a draw the burst memo stands in for and one that continues a copy run. Both happen only while nothing
+	// is dumped.
+	if (GSConfig.SaveDrawStats && GSConfig.DumpGSData && !(old_config.SaveDrawStats && old_config.DumpGSData))
+		m_perfmon_draw = g_perfmon;
 
 	// The grid reads the upscale, the half-pixel-offset mode and draw buffering, and a per-game
 	// GameDB value arrives through this same settings apply after boot. Re-derive it on every
@@ -4532,14 +4526,11 @@ void GSState::DrawRecordTail(u64 draw_serial)
 	g_perfmon.Put(GSPerfMon::Draw, 1);
 	g_perfmon.Put(GSPerfMon::Prim, m_index->tail / GSUtil::GetVertexCount(PRIM->PRIM));
 
-	if (GSConfig.ShouldDump(draw_serial, g_perfmon.GetFrame()))
+	if (GSConfig.SaveDrawStats) [[unlikely]]
 	{
-		if (GSConfig.SaveDrawStats)
-		{
-			m_perfmon_draw = g_perfmon - m_perfmon_draw;
-			m_perfmon_draw.Dump(GetDrawDumpPath("%05lld_draw_stats.txt", draw_serial), GSIsHardwareRenderer());
-			m_perfmon_draw = g_perfmon;
-		}
+		if (GSConfig.ShouldDump(draw_serial, g_perfmon.GetFrame()))
+			(g_perfmon - m_perfmon_draw).Dump(GetDrawDumpPath("%05lld_draw_stats.txt", draw_serial), GSIsHardwareRenderer());
+		m_perfmon_draw = g_perfmon;
 	}
 }
 
@@ -5138,27 +5129,6 @@ void GSState::Move()
 	m_env.TRXDIR.XDIR = 3;
 }
 
-void GSState::SoftReset(u32 mask)
-{
-	DrainBackQueue();
-
-	if (mask & 1)
-	{
-		memset(&m_path[0], 0, sizeof(GIFPath));
-		memset(&m_path[3], 0, sizeof(GIFPath));
-	}
-
-	if (mask & 2)
-		memset(&m_path[1], 0, sizeof(GIFPath));
-
-	if (mask & 4)
-		memset(&m_path[2], 0, sizeof(GIFPath));
-
-	m_env.TRXDIR.XDIR = 3; //-1 ; set it to invalid value
-
-	m_q = 1.0f;
-}
-
 void GSState::ReadFIFO(u8* mem, int size)
 {
 	size *= 16;
@@ -5316,9 +5286,6 @@ void GSState::ReadbackTextureCache()
 {
 }
 
-template void GSState::Transfer<0>(const u8* mem, u32 size);
-template void GSState::Transfer<1>(const u8* mem, u32 size);
-template void GSState::Transfer<2>(const u8* mem, u32 size);
 template void GSState::Transfer<3>(const u8* mem, u32 size);
 
 template <int index>
@@ -5388,10 +5355,6 @@ void GSState::Transfer(const u8* mem, u32 size)
 						// as "nothing to do" -- the fused handlers index r[count - 1]
 						// and the two do-while arms walk 2^32 records off the end of
 						// the packet. So take the next tag instead.
-						//
-						// Only PATH2 and PATH3 get here. PATH1 discards an unfinished
-						// tag at the bottom of this function (the XGKICK-without-EOP
-						// hackfix), so a PATH1 tag never resumes across calls.
 						//
 						// The packet can also end here with the tag unfinished. The
 						// last arm below is a do-while: with no qwords left it would
@@ -5553,30 +5516,12 @@ void GSState::Transfer(const u8* mem, u32 size)
 					ASSUME(0);
 			}
 		}
-
-		if (index == 0)
-		{
-			if (path.tag.EOP && path.nloop == 0)
-				break;
-		}
 	}
 
 	if (mem > start)
 	{
 		if (GSDumpBase* dump = GetDumpSink())
 			dump->Transfer(index, start, mem - start);
-	}
-
-	if (index == 0)
-	{
-		if (size == 0 && path.nloop > 0)
-		{
-			// Hackfix for BIOS, which sends an incomplete packet when it does an XGKICK without
-			// having an EOP specified anywhere in VU1 memory.  Needed until PCSX2 is fixed to
-			// handle it more properly (ie, without looping infinitely).
-
-			path.nloop = 0;
-		}
 	}
 }
 

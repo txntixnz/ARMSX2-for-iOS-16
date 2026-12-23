@@ -12,23 +12,15 @@
 /////////////////////////////////////////////////////////////////////////////
 // MTGS Threaded Class Declaration
 
-// Uncomment this to enable the MTGS debug stack, which tracks to ensure reads
-// and writes stay synchronized.  Warning: the debug stack is VERY slow.
-//#define RINGBUF_DEBUG_STACK
-
 namespace MTGS
 {
 	using AsyncCallType = std::function<void()>;
 
 	enum class Command : u32
 	{
-		GIFPath1,
-		GIFPath2,
-		GIFPath3,
 		VSync,
 		Freeze,
 		Reset, // issues a GSreset() command.
-		SoftReset, // issues a soft reset for the GIF
 		LateSwap, // a buffer swap after the field's vsync packet
 		VblankEnd, // the display registers when the vblank ends, for a vsync packet game data sent inside it
 		GSPacket,
@@ -58,7 +50,7 @@ namespace MTGS
 	/// the current frame with the correct proportions. Should only be called from the CPU thread.
 	void PresentCurrentFrame();
 
-	/// Waits for the GS to empty out the entire ring buffer contents.
+	/// Waits for the GS to empty out the entire ring buffer contents. CPU thread only.
 	void WaitGS(bool syncRegs = true);
 
 	/// Drain queued commands without sending the field waiting for the game's register swap.
@@ -100,6 +92,12 @@ namespace MTGS
 	void NoteDisplaySwap();
 	void InitAndReadFIFO(u8* mem, u32 qwc);
 
+	/// Posts a call to the GS thread, from any thread, without waiting for it. The CPU thread's call goes straight into the
+	/// ring, ahead of the tasks still queued with Host::RunOnCPUThread(), and a WaitGS() after it waits for it. While the GS
+	/// is closed it stays there until the GS opens. A call from any other thread, the GS thread included, is one of those
+	/// tasks, and is dropped if the GS is closed when its turn comes. No WaitGS() covers it, so it must not refer to its
+	/// poster's local variables. While no CPU thread is registered, before CPUThreadInitialize() and after
+	/// CPUThreadShutdown(), every thread counts as the CPU thread, and only one of them may post.
 	void RunOnGSThread(AsyncCallType func);
 	void GameChanged();
 	void ApplySettings();

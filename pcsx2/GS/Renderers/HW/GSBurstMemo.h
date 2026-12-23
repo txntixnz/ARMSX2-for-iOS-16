@@ -227,15 +227,12 @@ namespace GSBurstMemo
 
 		/// Slabs taken from the allocator, ever (a pool that recycles stops counting up).
 		u64 Allocations() const { return m_allocations; }
-		/// Bytes of every slab the pool has handed out and not given back to the allocator, free ones included.
-		size_t HeldBytes() const { return m_held; }
 
 	private:
 		Slab* m_cur = nullptr;
 		size_t m_used = 0;
 		std::vector<Slab*> m_free;
 		u64 m_allocations = 0;
-		size_t m_held = 0;
 	};
 
 	/// The draws of one burst, laid out one record after another in the pool's slabs, so a burst being
@@ -256,7 +253,6 @@ namespace GSBurstMemo
 		u64 first_quick = 0; ///< the first draw's Packet::QuickKey()
 		size_t bytes = 0; ///< what the budget charges: the records and the entry itself (Recount())
 		u64 last_used = 0; ///< Store frame of the install or the last hit
-		u64 hits = 0; ///< draws skipped from this entry
 		bool stored = false; ///< in the store; false once evicted
 
 		u32 Count() const { return static_cast<u32>(records.size()); }
@@ -275,10 +271,10 @@ namespace GSBurstMemo
 	{
 	public:
 		/// Frames an entry stays without a hit or an install. A burst three frames back is common on moving
-		/// scenes (probe 3: Spider-Man 3 street got 24 of its 56 points of hit rate there).
+		/// scenes (on a Spider-Man 3 street, 24 of the 56 points of hit rate come from there).
 		static constexpr u64 HISTORY = 4;
-		/// The default byte budget. Probe 3 kept every burst of four frames: Call of Duty 3 is the largest
-		/// title, about 66 KB per burst.
+		/// The default byte budget. Of the titles measured with every burst of four frames kept, Call of Duty 3 is
+		/// the largest, about 66 KB per burst.
 		static constexpr size_t DEFAULT_BUDGET = 32u << 20;
 
 		Store();
@@ -304,7 +300,6 @@ namespace GSBurstMemo
 		/// Ends a drawn frame that had copy-road draws: evicts the entries no frame of the history used.
 		void EndFrame();
 
-		u64 Frame() const { return m_frame; }
 		size_t Bytes() const { return m_bytes; }
 		size_t PeakBytes() const { return m_peak_bytes; }
 		size_t Budget() const { return m_budget; }
@@ -333,30 +328,14 @@ namespace GSBurstMemo
 	struct Stats
 	{
 		u64 copy_draws = 0; ///< copy-road draws that ran
-		u64 recorded = 0; ///< of those, recorded into an entry
 		u64 hit_draws = 0; ///< draws skipped
 		u64 sequences = 0; ///< bursts matched from their first draw
-		u64 stop_packet = 0; ///< a sequence stopped: the next draw asked for something else
-		u64 stop_key = 0; ///< ... it found other bytes or another palette
+		u64 stop_key = 0; ///< a sequence stopped: the next draw found other bytes or another palette
 		u64 stop_route = 0; ///< ... a target now sits at its texture or frame
 		u64 stop_write = 0; ///< ... something else wrote a block the burst had written
-		u64 stop_state = 0; ///< ... the renderer was in a state the copy road would leave early
-		u64 not_recorded_target = 0; ///< copy-road draws the memo does not take: their verdict weighed a target
 		u64 not_recorded_block_copy = 0; ///< draws passed over: their shape is one the road keeps drawing with a block copy
 		u64 rests = 0; ///< times the memo went to rest (Memo::resting)
 		u64 not_copy_road = 0; ///< draws the copy road cannot take, from their registers (frame too wide; at level 0, not a textured sprite)
-		u64 installs = 0;
-		u64 packet_checks = 0; ///< recorded draws compared with a draw in hand
-		u64 key_checks = 0; ///< recorded draws whose block and palette keys were checked
-		u64 key_blocks = 0; ///< blocks whose hash those checks compared
-		u64 draw_vertices = 0; ///< vertices of every draw the memo saw (all draws, while it is on)
-		u64 hit_vertices = 0; ///< of those, vertices of the draws it skipped
-		u64 pool_peak_bytes = 0; ///< the most memory the store's slabs held, free ones included
-		u64 invalidations_waited = 0; ///< skipped draws whose texture cache invalidation waited
-		u64 invalidations_made = 0; ///< texture cache invalidations the waiting ones were made as
-		u64 peak_bytes = 0; ///< the store's largest size
-		u64 evictions = 0; ///< entries that left the history
-		u64 budget_evictions = 0; ///< entries the budget pushed out
 	};
 
 	/// The counts over every renderer since the last ResetStats().

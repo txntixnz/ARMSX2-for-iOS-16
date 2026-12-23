@@ -28,7 +28,6 @@ enum class VMState
 	Initializing,
 	Running,
 	Paused,
-	Resetting,
 	Stopping,
 };
 
@@ -173,7 +172,8 @@ namespace VMManager
 	/// Resets all subsystems to a cold boot if it's safe to do so.
 	bool RequestReset();
 
-	/// Resets all subsystems to a cold boot.
+	/// Resets all subsystems to a cold boot. Called inside Execute(), it only asks for the reset,
+	/// which is done, whether the VM is then running or paused, before Execute() returns.
 	void Reset();
 
 	/// Runs the VM until the CPU execution is canceled.
@@ -244,7 +244,8 @@ namespace VMManager
 	/// Returns true if there is a save state in the specified slot.
 	bool HasSaveStateInSlot(const char* game_serial, u32 game_crc, s32 slot);
 
-	/// Loads state from the specified file.
+	/// Loads state from the specified file. A state that is refused leaves the VM as it was.
+	/// One that turns out to be broken after its first parts were loaded resets the VM.
 	bool LoadState(const char* filename, Error* error = nullptr);
 
 	/// Loads state from the specified slot.
@@ -429,7 +430,7 @@ namespace VMManager
 		/// Whether the caller is the CPU thread, i.e. the thread that ran CPUThreadInitialize().
 		/// The CPU thread owns EmuConfig and is the sole producer into the MTGS ring, so most core
 		/// mutation is only legal from it — everything else must marshal via Host::RunOnCPUThread()
-		/// (or Host::RunOnGSThread(), which chains through it). Returns true when no CPU thread is
+		/// (MTGS::RunOnGSThread() does so by itself). Returns true when no CPU thread is
 		/// registered, so startup/teardown and CPU-thread-less test harnesses stay unencumbered.
 		bool IsOnCPUThread();
 
@@ -506,6 +507,8 @@ namespace VMManager
 		/// test returns at its first check; a test of the event test itself sets Running.
 		void SetStateForTests(VMState state);
 		void SetLimiterForTests(LimiterModeType mode, float speed, bool enable_fast_forward_graphics = false);
+		/// Tests only: registers the calling thread as the CPU thread, or, with false, leaves none registered.
+		void SetCPUThreadForTests(bool registered);
 #endif
 	} // namespace Internal
 } // namespace VMManager

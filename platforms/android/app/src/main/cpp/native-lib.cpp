@@ -681,7 +681,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
 
     // Bind the JNI-backed HTTP downloader's class + method IDs while we
     // still have a Java-thread env. Worker threads spawned from
-    // HTTPDownloaderAndroid::StartRequest don't have a class loader, so
+    // HTTPDownloaderThreaded::StartRequest don't have a class loader, so
     // FindClass would fail there — these globals must be cached up front.
     HTTPDownloaderAndroid::BindFromJNI(env);
 }
@@ -735,14 +735,18 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getGameTitle(JNIEnv *env, jclass clazz,
         // fast boot (the menu asks for the CRC, which is 0 until the game's ELF runs) that failed the
         // boot's disc read at the BIOS hand-off, and the BIOS menu came up instead of the game.
         // PCSX2's own callers (the game list refresh, IsoHasher) take this lock the same way. An
-        // ELF is read from its own file and never touches the CDVD.
-        const bool is_elf = VMManager::IsElfFileName(_szPath.c_str());
+        // ELF is read from its own file, and touches the CDVD only when the player gave it a disc.
+        // With no game running the lock is held for one image at a time, by the achievements
+        // library's hashing, so wait for that.
+        const bool reads_disc = !VMManager::IsElfFileName(_szPath.c_str()) ||
+            !VMManager::GetDiscOverrideFromGameSettings(_szPath).empty();
         Error cdvd_error;
-        if (is_elf || cdvdLock(&cdvd_error))
+        if (!reads_disc ||
+            cdvdLock(&cdvd_error, VMManager::HasValidVM() ? std::chrono::milliseconds::zero() : CDVD_LOCK_WAIT))
         {
             if (GameList::PopulateEntryFromPath(_szPath, &temp_entry))
                 entry = &temp_entry;
-            if (!is_elf)
+            if (reads_disc)
                 cdvdUnlock();
         }
     }
@@ -2219,9 +2223,9 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_setFrameSkip(JNIEnv *env, jclass clazz,
                                                   jint p_skip) {
-    // Manual frameskip for low-end devices: present 1 of every (skip+1) frames.
-    // Applied live on the GS thread via GSRenderer::VSync; emulation still runs
-    // every frame (this is a present/GPU-side skip, not an emulation skip).
+    // Manual frameskip for low-end devices: present 1 of every (skip+1) fields that
+    // duplicate skipping keeps. Applied live on the GS thread in GSRenderer::ShowField;
+    // emulation still runs every frame (this is a present/GPU-side skip, not an emulation skip).
     const u32 skip = static_cast<u32>(std::clamp(static_cast<int>(p_skip), 0, 5));
     GSSetManualFrameSkip(skip);
     Console.WriteLnFmt("@@ANDROID_FRAMESKIP@@ frames={}", skip);
@@ -4168,7 +4172,7 @@ void Host::BeginPresentFrame() {
         const u32 last_uploads = s_total_uploads;
 
         static constexpr auto update_stat = [](GSPerfMon::counter_t counter, u64& dst, double& last) {
-            // perfmon resets every 30 frames to zero
+            // The counters only go back to zero when the GS is reopened.
             const double val = g_perfmon.GetCounter(counter);
             dst += static_cast<u64>((val < last) ? val : (val - last));
             last = val;
@@ -4829,9 +4833,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_flushShaderCache(JNIEnv *env, jclass clazz)
     //
     // This only asks the shader cache's background writer to save now rather than at its next pass;
     // the serialisation and the write happen on that thread, never on the UI or GS thread. The request
-    // is still posted to the GS thread, through the CPU thread (MTGS::RunOnGSThread writes the EE-owned
-    // MTGS ring and must not be posted from the UI thread), because the GS thread owns the cache's
-    // lifetime: from here it could be destroyed underneath us.
+    // is still posted to the GS thread, through the CPU thread (the only one that may write the MTGS
+    // ring), because the GS thread owns the cache's lifetime: from here it could be destroyed
+    // underneath us.
     //
     // Fire-and-forget: the UI thread never waits (onPause is on a deadline). Rate-limited only against a
     // burst of lifecycle events: a save writes nothing when nothing changed since the last one, and a
@@ -5002,13 +5006,12 @@ Java_kr_co_iefriends_pcsx2_NativeApp_saveStateToSlot(JNIEnv *env, jclass clazz, 
     if (!pause_guard.parked())
         return fail("cpu_thread_not_parked");
     // Parking stops the EE, but it does not make THIS thread the CPU thread — and a save is not
-    // merely a read of VM state. SaveState_DownloadState freezes the GS through MTGS::Freeze, and
-    // the screenshot goes through MTGS::RunOnGSThread; both push to the MTGS ring, whose write
-    // position is single-producer and owned by the CPU thread. Pushing from JNI races whatever the
-    // CPU thread posts from its own paused idle loop, which keeps calling
-    // Host::PumpMessagesOnCPUThread() every 16 ms — a live GS-settings apply or a window resize
-    // queued from the UI lands there and pushes to the same ring. RunOnGSThread asserts exactly
-    // this, which is how it surfaced: an assert-enabled build aborts on the screenshot every time.
+    // merely a read of VM state. SaveState_DownloadState freezes the GS through MTGS::Freeze, which
+    // pushes to the MTGS ring, whose write position is single-producer and owned by the CPU thread.
+    // Pushing from JNI races whatever the CPU thread posts from its own paused idle loop, which keeps
+    // calling Host::PumpMessagesOnCPUThread() every 16 ms — a live GS-settings apply or a window
+    // resize queued from the UI lands there and pushes to the same ring. The freeze and the
+    // screenshot then wait with MTGS::WaitGS, which asserts the CPU thread in a development build.
     //
     // So marshal, the way commitSettings and changeDisc above already do. The park stays: it stops
     // the EE for the inline zip (zip_on_thread=false) and holds the audio pause the picker is built
@@ -5120,8 +5123,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loadStateFromSlot(JNIEnv *env, jclass clazz
         return fail("cpu_thread_not_parked");
     // Marshalled for the same reason as saveStateToSlot: a load pushes to the single-producer MTGS
     // ring (MTGS::Freeze) and resets the recompiler code caches, both of which belong to the CPU
-    // thread. No assert fires on this one only because Freeze pushes its packet directly instead of
-    // going through RunOnGSThread — the violation is identical, it is just unpoliced.
+    // thread.
     //
     // A normal LoadState does not present (only the input-recording path does), so the restored
     // frame isn't shown until the game draws its next frame. When the game is already running
@@ -5315,6 +5317,36 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getSaveStateImage(JNIEnv *env, jclass clazz
     jbyteArray result = env->NewByteArray(length);
     if (result)
         env->SetByteArrayRegion(result, 0, length, reinterpret_cast<const jbyte*>(data->data()));
+    return result;
+}
+
+// name, text, name, text, ... as bytes: a pnach is not always valid UTF-8, which NewStringUTF needs.
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getBundledPnachFiles(JNIEnv *env, jclass, jstring p_prefix) {
+    const std::vector<std::pair<std::string, std::string>> files =
+        Patch::GetBundledPnachFiles(GetJavaString(env, p_prefix));
+
+    const jclass bytes_class = env->FindClass("[B");
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(files.size() * 2), bytes_class, nullptr);
+    if (!result)
+        return nullptr;
+
+    jsize index = 0;
+    const auto add = [&](const std::string& s) {
+        const jsize length = static_cast<jsize>(s.size());
+        jbyteArray bytes = env->NewByteArray(length);
+        if (!bytes)
+            return false;
+        env->SetByteArrayRegion(bytes, 0, length, reinterpret_cast<const jbyte*>(s.data()));
+        env->SetObjectArrayElement(result, index++, bytes);
+        env->DeleteLocalRef(bytes);
+        return true;
+    };
+    for (const auto& [name, text] : files) {
+        if (!add(name) || !add(text))
+            return nullptr;
+    }
     return result;
 }
 
@@ -5814,12 +5846,10 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false 
     wait_cv.wait(wait_lock, [&]() { return done; });
 }
 
-// Post to the GS thread from anywhere. Mirrors pcsx2-qt's implementation (QtHost.cpp) — the
-// MTGS ring is single-producer and s_WritePos belongs to the CPU thread, so a UI-thread caller
-// must hop to the CPU thread FIRST and let it push the packet. Our JNI entry points run on the
-// Android UI thread and on Dispatchers.IO, so this is the only correct way for them to reach the
-// GS thread; calling MTGS::RunOnGSThread() directly from JNI is the bug this replaces (and now
-// trips a dev assert inside MTGS::RunOnGSThread).
+// Post to the GS thread from anywhere. The MTGS ring is single-producer and s_WritePos belongs to
+// the CPU thread, so the call hops to the CPU thread first, which pushes the packet. Our JNI entry
+// points run on the Android UI thread and on Dispatchers.IO. MTGS::RunOnGSThread() makes the same
+// hop for a caller on another thread; this one queues for the CPU thread's callers too.
 //
 // Fire-and-forget: the CPU thread drains its queue every vsync via PollInputOnCPUThread(), and
 // while paused via the run loop's 16 ms tick. We deliberately never block the UI thread here —
@@ -6720,7 +6750,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
     }
 
     Error error;
-    if (!cdvdLock(&error)) {
+    if (!cdvdLock(&error, CDVD_LOCK_WAIT)) {
         Console.Error("extractIsoToHostfs: cdvdLock failed");
         return -1;
     }
@@ -6740,7 +6770,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
             // disc keeps plenty below the root (Outbreak has /PROG and /NTGUI2). A flat copy of
             // the root silently produced a folder missing most of the game.
             std::function<void(const std::string&)> copy_dir = [&](const std::string& dir) {
-                for (const std::string& name : iso.GetFilesInDirectory(dir, &error)) {
+                Error list_error;
+                for (const std::string& name : iso.GetFilesInDirectory(dir, &list_error)) {
                     // Discs list files as NAME;1 -- the ISO9660 version suffix. Strip it, or every
                     // filename the game asks for by name misses.
                     const std::string clean(IsoReader::RemoveVersionIdentifierFromPath(name));
@@ -6814,15 +6845,18 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
                     }
                     written++;
                 }
+                if (list_error.IsValid())
+                    Console.ErrorFmt("extractIsoToHostfs: files of directory '{}' are missing: {}", dir, list_error.GetDescription());
             };
             copy_dir(std::string());
             Console.WriteLnFmt("extractIsoToHostfs: wrote {} file(s) to {}", written, dest);
         }
         DoCDVDclose();
     }
-    cdvdUnlock();
-    // Leave CDVD pointing at nothing, so a later boot cannot inherit this ISO by accident.
+    // Leave CDVD pointing at nothing, so a later boot cannot inherit this ISO by accident. Before the
+    // unlock: a boot that waits for the lock opens its own disc as soon as it is free.
     CDVDsys_ChangeSource(CDVD_SourceType::NoDisc);
+    cdvdUnlock();
     return written;
 }
 

@@ -1,5 +1,6 @@
 add_pcsx2_test(core_test
 	cdvd_late_read_tests.cpp
+	cdvd_lock_tests.cpp
 	cdvd_precache_tests.cpp
 	cdvd_seek_tests.cpp
 	cdvd_state_disc_size_tests.cpp
@@ -69,6 +70,7 @@ add_pcsx2_test(core_test
 	savestate_legacy_tests.cpp
 	settings_precedence_tests.cpp
 	settings_migration_tests.cpp
+	gsrunner_settings_tests.cpp
 	headless_shot_tests.cpp
 	onscreen_keyboard_tests.cpp
 	onscreen_keyboard_ui_tests.cpp
@@ -109,6 +111,9 @@ endif()
 # The game database tests parse the real GameIndex.yaml and the mobile overlay from the source tree.
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
+
+# The settings pcsx2-gsrunner replays with. The runner is a program, so the test compiles the file itself.
+target_sources(core_test PRIVATE ${CMAKE_SOURCE_DIR}/pcsx2-gsrunner/ReplaySettings.cpp)
 
 # The path-1 tests open the GS thread with the null renderer, which loads its fonts from the source tree.
 set_source_files_properties(mtvu_path1_tests.cpp vsync_packet_tests.cpp PROPERTIES COMPILE_DEFINITIONS

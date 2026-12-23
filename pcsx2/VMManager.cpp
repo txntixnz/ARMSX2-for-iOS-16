@@ -237,6 +237,15 @@ static bool s_cpu_implementation_changed = false;
 static bool s_cpu_providers_initialized = false;
 static Threading::ThreadHandle s_vm_thread_handle;
 
+namespace
+{
+	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
+	bool s_inside_execution = false;
+	std::atomic<void (*)()> s_interrupt_execution{nullptr};
+	std::atomic_bool s_boundary_requested{false};
+	std::vector<std::function<void()>> s_after_execution;
+}
+
 static bool ArePatchesDisabledByEmulationOnlyMode()
 {
 	return s_emulation_only_mode.load(std::memory_order_acquire) &&
@@ -723,13 +732,13 @@ void VMManager::SetState(VMState state)
 bool VMManager::HasValidVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Running && state <= VMState::Resetting);
+	return (state == VMState::Running || state == VMState::Paused);
 }
 
 bool VMManager::HasValidOrInitializingVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Initializing && state <= VMState::Resetting);
+	return (state >= VMState::Initializing && state <= VMState::Paused);
 }
 
 std::string VMManager::GetArcadeGameDataDirectory()
@@ -815,6 +824,13 @@ bool VMManager::Internal::IsOnCPUThread()
 
 	return owner == std::this_thread::get_id();
 }
+
+#ifdef PCSX2_RECOMPILER_TESTS
+void VMManager::Internal::SetCPUThreadForTests(bool registered)
+{
+	s_cpu_thread_id.store(registered ? std::this_thread::get_id() : std::thread::id(), std::memory_order_release);
+}
+#endif
 
 // EnableVUAot in the global settings (the base layer, whatever a game's settings say).
 static bool GetGlobalVuAot()
@@ -2664,7 +2680,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		}
 	}
 
-	if (!cdvdLock(error))
+	// Another image may be being read in the background, for the achievements of the library for instance.
+	if (!cdvdLock(error, CDVD_LOCK_WAIT))
 		return VMBootResult::StartupFailure;
 
 	ScopedGuard unlock_cdvd = &cdvdUnlock;
@@ -3159,14 +3176,16 @@ void VMManager::Reset()
 #endif
 	pxAssert(HasValidVM());
 
-	// If we're running, we're probably going to be executing this at event test time,
-	// at vsync, which happens in the middle of event handling. Resetting everything
-	// immediately here is a bad idea (tm), in fact, it breaks some games (e.g. TC:NYC).
-	// So, instead, we tell the rec to exit execution, _then_ reset. Paused is fine here,
-	// since the rec won't be running, so it's safe to immediately reset there.
-	if (s_state.load(std::memory_order_acquire) == VMState::Running)
+	// Inside Execute() this is called from the event test, at vsync, which is in the middle of
+	// event handling. Resetting everything there breaks some games (e.g. TC:NYC). So tell the
+	// CPU to leave its execution, and reset once it has. A stop asked for meanwhile wins.
+	if (s_inside_execution)
 	{
-		s_state.store(VMState::Resetting, std::memory_order_release);
+		s_after_execution.push_back([]() {
+			if (HasValidVM())
+				Reset();
+		});
+		Cpu->ExitExecution();
 		return;
 	}
 
@@ -3228,10 +3247,6 @@ void VMManager::Reset()
 	GSPace::OnBoot();
 	AutoTune::OnSceneChanged();
 	Placement::OnSceneChanged();
-
-	// If we were paused, state won't be resetting, so don't flip back to running.
-	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
-		s_state.store(VMState::Running, std::memory_order_release);
 }
 
 bool SaveStateBase::vmFreeze()
@@ -3581,14 +3596,7 @@ bool VMManager::LoadState(const char* filename, Error* error)
 		return false;
 	}
 
-	// TODO: Save the current state so we don't need to reset.
-	if (!DoLoadState(filename, error))
-	{
-		Reset();
-		return false;
-	}
-
-	return true;
+	return DoLoadState(filename, error);
 }
 
 bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
@@ -4562,15 +4570,6 @@ void VMManager::ClampRuntimeConfigToAvailableCPUProviders()
 		Console.Warning(
 			"Executable code memory is unavailable; using EE, IOP, VU0, and VU1 interpreters with fastmem and MTVU disabled");
 	}
-}
-
-namespace
-{
-	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
-	bool s_inside_execution = false;
-	std::atomic<void (*)()> s_interrupt_execution{nullptr};
-	std::atomic_bool s_boundary_requested{false};
-	std::vector<std::function<void()>> s_after_execution;
 }
 
 void VMManager::RunAtExecutionBoundary(std::function<void()> task)

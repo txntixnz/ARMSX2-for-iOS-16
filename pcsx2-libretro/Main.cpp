@@ -561,16 +561,9 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block)
 	s_cpu_queue_cv.notify_all();
 }
 
-// The MTGS ring has a single producer by design - see the reasoning above the
-// assert in MTGS::RunOnGSThread - so a caller that is not the CPU thread has to
-// arrive through it rather than pushing a packet of its own. The CPU thread
-// drains this queue every vsync, in PumpMessagesOnCPUThread.
 void Host::RunOnGSThread(std::function<void()> function)
 {
-	RunOnCPUThread([fn = std::move(function)]() {
-		if (MTGS::IsOpen())
-			MTGS::RunOnGSThread(std::move(fn));
-	});
+	MTGS::RunOnGSThread(std::move(function));
 }
 
 void Host::RefreshGameListAsync(bool invalidate_cache)
@@ -813,10 +806,6 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
 
 			case VMState::Running:
 				VMManager::Execute();
-				continue;
-
-			case VMState::Resetting:
-				VMManager::Reset();
 				continue;
 
 			case VMState::Stopping:
@@ -2105,8 +2094,10 @@ RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
 
 RETRO_API void retro_reset(void)
 {
-	if (VMManager::HasValidVM())
-		VMManager::SetState(VMState::Resetting);
+	Host::RunOnCPUThread([]() {
+		if (VMManager::HasValidVM())
+			VMManager::Reset();
+	});
 }
 
 RETRO_API bool retro_load_game(const struct retro_game_info* game)

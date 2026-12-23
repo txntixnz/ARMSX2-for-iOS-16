@@ -65,13 +65,11 @@ namespace a64 = vixl::aarch64;
 //  Global State
 // =====================================================================================================
 
-u32 maxrecmem = 0;
 // Longest guest extent, in bytes, of any block compiled since the last reset.
 // Bounds how far back the stale-overlap walk in recRecompile must scan.
 static u32 s_maxBlockBytes = 0;
 u32 pc;
 int g_branch;
-u32 target;
 #ifdef ENABLE_PINE_DEBUGGER
 // Compile-time decisions. A capture starts and ends with a cache reset.
 static bool s_stepping;
@@ -186,12 +184,6 @@ void recEeIssueForkRestored()
 bool g_recompilingDelaySlot = false;
 bool g_cpuFlushedPC = false;
 bool g_cpuFlushedCode = false;
-// Mirrors x86 iR5900.cpp:64. Set only by the (currently #if 0'd) FLUSH_CAUSE
-// path in iFlushCall and reset after every recompiled instruction, so in
-// practice it is always false and the two BD-bit clears it guards never emit at
-// runtime — exactly matching x86. Kept so the delay-slot handling is a
-// line-for-line mirror of x86 and re-syncs cleanly if upstream re-enables it.
-bool g_maySignalException = false;
 
 // LDL/LDR pair fusion state (see iR5900-arm64.h). g_eeUnalignedFused is set by the
 // leading half of a fused unaligned 64-bit load and consumed by the trailing half;
@@ -427,12 +419,6 @@ void recEeDispatcherAddrs(const void** dispatcher_event, const void** dispatcher
 #else
 static constexpr bool s_condVeneerForced = false;
 #define COUNT_VENEER_HOP() ((void)0)
-#endif
-
-#if FPU_GUARD_MASK_STUB
-// Shared FPU add/sub guard-bit masking stub. Emitted once per dispatcher
-// generation, re-set on cache reset. See iFPU-arm64.cpp.
-const void* g_fpuGuardMaskStub = nullptr;
 #endif
 
 #ifdef PCSX2_RECOMPILER_TESTS
@@ -760,9 +746,9 @@ static const void* _DynGen_EnterRecompiledCode()
 	u8* retval = armGetCurrentCodePointer();
 
 	// We never return through this function — we exit via fastjmp_jmp (longjmp).
-	// fastjmp_set/fastjmp_jmp save and restore callee-saved registers, so we
-	// don't need armBeginStackFrame. The 16 bytes reserved here hold the
-	// sentinel pair at the base of the pair stack.
+	// fastjmp_set/fastjmp_jmp save and restore callee-saved registers, so
+	// nothing is saved here. The 16 bytes reserved hold the sentinel pair at
+	// the base of the pair stack.
 	armAsm->Sub(a64::sp, a64::sp, 16);
 
 	// Park PS2 FPU clamp constants in callee-saved scalar NEON registers.
@@ -874,48 +860,6 @@ static const void* _DynGen_RecErrorExit()
 	return retval;
 }
 
-#if FPU_GUARD_MASK_STUB
-// Shared PS2 FPU guard-bit masking stub. Branchless, GPR-only; does the masking
-// but not the fadd/fsub, so one stub serves both add and sub (the caller does
-// the op):
-//   in:  w0 = operand A bits, w1 = operand B bits
-//   out: w0 = masked A bits,  w1 = masked B bits
-//   clobbers w0/w1/w8/w9/w10/w16/w17, x30; no NEON, no memory. Leaf (ret x30).
-//
-// ⚠️ Scratches must stay OFF the int-allocator pools: a resident FCR31
-// (ARM64TYPE_FPRC, GE-12) lives in {x2-x7, x14, x15} across ops and is NOT
-// evicted around this call (the caller emits a raw bl, no iFlushCall). The
-// original w2-w6 scratch choice corrupted it — the SotC guard-bit bug; see
-// fpuEmitGuardedAddSub's contract note and the
-// EeRecFpu.CompareSurvivesInterposedGuardedAdd* tests. w8-w10 are the
-// non-allocatable value scratches, w16/w17 the vixl/addr scratches (dead
-// across a bl — veneers may clobber them anyway).
-static const void* _DynGen_FpuGuardMaskStub()
-{
-	u8* retval = armGetCurrentCodePointer();
-	armAsm->Ubfx(a64::w8, a64::w0, 23, 8);              // expA
-	armAsm->Ubfx(a64::w9, a64::w1, 23, 8);              // expB
-	armAsm->Sub(a64::w8, a64::w8, a64::w9);             // diff = expA - expB
-	armAsm->Sub(a64::w9, a64::w8, 1);                   // diff - 1
-	armAsm->Mvn(a64::w10, a64::wzr);                    // 0xffffffff
-	armAsm->Lsl(a64::w9, a64::w10, a64::w9);            // mask B: clear low (diff-1) bits
-	armAsm->Lsl(a64::w16, a64::w10, 31);                // 0x80000000 (sign-only)
-	armAsm->Cmp(a64::w8, 25);
-	armAsm->Csel(a64::w9, a64::w16, a64::w9, a64::ge);  // diff >= 25 -> keep only sign
-	armAsm->And(a64::w9, a64::w1, a64::w9);             // masked-B candidate
-	armAsm->Mvn(a64::w17, a64::w8);                     // ~diff = -diff - 1
-	armAsm->Lsl(a64::w17, a64::w10, a64::w17);          // mask A: clear low (-diff-1) bits
-	armAsm->Cmn(a64::w8, 25);
-	armAsm->Csel(a64::w17, a64::w16, a64::w17, a64::le); // diff <= -25 -> keep only sign
-	armAsm->And(a64::w17, a64::w0, a64::w17);           // masked-A candidate
-	armAsm->Cmp(a64::w8, 0);
-	armAsm->Csel(a64::w1, a64::w9, a64::w1, a64::gt);   // diff > 0 -> B is smaller, mask B
-	armAsm->Csel(a64::w0, a64::w17, a64::w0, a64::lt);  // diff < 0 -> A is smaller, mask A
-	armAsm->Ret();
-	return retval;
-}
-#endif // FPU_GUARD_MASK_STUB
-
 static void _DynGen_Dispatchers()
 {
 	const u8* start = armGetCurrentCodePointer();
@@ -930,9 +874,6 @@ static void _DynGen_Dispatchers()
 	DispatcherEvent = _DynGen_DispatcherEvent();
 	DispatcherReg = _DynGen_DispatcherReg(); // DispatcherEvent falls into it
 	_DynGen_ReturnMiss();
-#if FPU_GUARD_MASK_STUB
-	g_fpuGuardMaskStub = _DynGen_FpuGuardMaskStub();
-#endif
 	cop2DynGenSyncStubs();
 	cop2DynGenModelStubs();
 	fpuDynGenModelStubs();
@@ -947,9 +888,7 @@ static void _DynGen_Dispatchers()
 	// Block linker: stale / not-yet-compiled link sites divert to
 	// DispatcherReg — re-dispatch from the pc the site's tail already
 	// stored, never a direct re-compile (see the stale-dispatch policy in
-	// BaseblockEx-arm64.h). JITCompile is the direct-instantiation
-	// fallback and stays registered for the unit tests' sake.
-	recBlocks.SetJITCompile(JITCompile);
+	// BaseblockEx-arm64.h).
 	recBlocks.SetDispatcher(DispatcherReg);
 
 	Perf::any.Register(start, static_cast<u32>(armGetCurrentCodePointer() - start), "EE Dispatcher");
@@ -1050,9 +989,8 @@ void iFlushCall(int flushtype)
 	// the same width it filled, so post-call garbage above it is never
 	// observed. Writeback if
 	// dirty but KEEP mapped — 4248's writeback-dirty-but-keep passes, whose
-	// type-mask 0x482 likewise excludes the 128-bit classes: GPRREG quads /
-	// VFREG upper lanes are caller-saved and must still flush
-	// (feedback_arm64_callee_saved_neon_const_pattern).
+	// type-mask 0x482 likewise excludes the 128-bit class: the upper half of
+	// a GPRREG quad is caller-saved and must still flush.
 	//
 	// Retention is vetoed by FLUSH_FREE_XMM: FLUSH_EVERYTHING/INTERPRETER
 	// carry it (interp fallbacks like recRSQRT_S RMW fpr[]/ACC memory in C,
@@ -1116,31 +1054,6 @@ void iFlushCall(int flushtype)
 	// whole game here.
 	if ((flushtype & FLUSH_INTERPRETER) == FLUSH_INTERPRETER && !(flushtype & FLUSH_KEEP_PINS))
 		armFlushEEGPRPins();
-
-#if 0
-	// Disabled in x86 too (iR5900.cpp:1235-1242). Left here #if 0'd so the
-	// FLUSH_CAUSE / g_maySignalException mechanism stays a faithful mirror of
-	// x86 and re-enables in lockstep if upstream ever does.
-	if ((flushtype == FLUSH_CAUSE) && !g_maySignalException)
-	{
-		if (g_recompilingDelaySlot)
-		{
-			armAsm->Ldr(RWSCRATCH, armCpuRegMem(&cpuRegs.CP0.n.Cause));
-			armAsm->Orr(RWSCRATCH, RWSCRATCH, 1u << 31); // BD
-			armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.CP0.n.Cause));
-		}
-		g_maySignalException = true;
-	}
-#endif
-}
-
-// Emit cpuRegs.CP0.n.Cause &= ~(1 << 31) — clears the branch-delay (BD) bit.
-// Mirrors x86's inline `xAND(ptr32[&cpuRegs.CP0.n.Cause], ~(1 << 31))`.
-static void armClearCauseBD()
-{
-	armAsm->Ldr(RWSCRATCH, armCpuRegMem(&cpuRegs.CP0.n.Cause));
-	armAsm->And(RWSCRATCH, RWSCRATCH, ~(1u << 31));
-	armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.CP0.n.Cause));
 }
 
 // Interp-called ops assume the interpreter's post-fetch convention:
@@ -1672,11 +1585,6 @@ void _eeFlushAllDirty()
 	_flushNEONregs();
 }
 
-void _eeOnWriteReg(int reg, int signext)
-{
-	GPR_DEL_CONST(reg);
-}
-
 void _deleteEEreg(int reg, int flush)
 {
 	if (!reg)
@@ -1725,7 +1633,7 @@ void _flushEEreg(int reg, bool clear)
 	_deleteGPRtoArm64GPR(reg, clear ? DELETE_REG_FLUSH_AND_FREE : DELETE_REG_FLUSH);
 }
 
-void _eeMoveGPRtoR(const a64::Register& to, int fromgpr, bool allow_preload)
+void _eeMoveGPRtoR(const a64::Register& to, int fromgpr)
 {
 	if (fromgpr == 0)
 	{
@@ -2692,7 +2600,7 @@ void SetBranchImm(u32 imm)
 	emitCycleUpdateAndEventCheck();
 
 	// Block linking: emit a single B as the patch site. Initially routed
-	// through JITCompile via recBlocks.Link(); once the target block is
+	// to DispatcherReg by recBlocks.Link(); once the target block is
 	// compiled, recBlocks.New() rewrites this B's imm26 to branch to the
 	// target's fnptr directly, bypassing the dispatcher.
 	{
@@ -2744,9 +2652,9 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 
 	emitCycleUpdateAndEventCheck();
 
-	// BL-form link site: patched toward JITCompile now, re-patched to the
-	// callee block when it compiles — always keeping the BL opcode so the
-	// RAS entry gets pushed no matter where the site currently points.
+	// BL-form link site: patched toward the callee block, or toward the
+	// dispatcher until that block compiles — always keeping the BL opcode so
+	// the RAS entry gets pushed no matter where the site currently points.
 	{
 		a64::SingleEmissionCheckScope guard(armAsm);
 		u8* patch_site = armGetCurrentCodePointer();
@@ -2953,8 +2861,8 @@ static void recEmitSideExitIslands()
 
 // SL-11: compact cold-exit tail — SetBranchImm's shape with the Str-pc /
 // cycle-update / event-check factored into the shared SuperblockExitStub.
-// Falls back to SetBranchImm for its special-case shapes (resident back-edge,
-// WaitLoop FF), which never apply to a continuation side exit in practice.
+// SetBranchImm's shapes for a block that loops on itself (resident back-edge,
+// WaitLoop FF) cannot apply: a side exit's target is always further on.
 static void recEmitSideExitTail(u32 imm)
 {
 	// The shared exit stub has no retirement callback for the taken slot.
@@ -2964,12 +2872,6 @@ static void recEmitSideExitTail(u32 imm)
 		return;
 	}
 	recEeIssueChargeExit(imm);
-	if ((s_loopResident && !s_loopBackedgeEmitted && imm == s_loopTopPc) ||
-		(EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && imm == s_branchTo))
-	{
-		SetBranchImm(imm);
-		return;
-	}
 
 	const Cop2VfCacheScope vfCacheScope; // fork tail: preserve compile-time cache state
 	g_branch = 1;
@@ -3809,8 +3711,6 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			pc += 4;
 			g_cpuFlushedPC = false;
 			g_cpuFlushedCode = false;
-			if (g_maySignalException)
-				armClearCauseBD();
 
 			g_recompilingDelaySlot = false;
 			return;
@@ -3963,12 +3863,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 		pc += 4;
 		g_cpuFlushedPC = false;
 		g_cpuFlushedCode = false;
-		if (g_maySignalException) // mirrors x86 iR5900.cpp:1830 (dormant: always false)
-			armClearCauseBD();
 		g_recompilingDelaySlot = false;
 	}
-
-	g_maySignalException = false; // mirrors x86 iR5900.cpp:1835
 
 	// When called from TrySwapDelaySlot (swapped_delay_slot=true), restore
 	// cpuRegs.code so that the caller's _Rs_/_Rt_/_Rd_ macros still work.
@@ -4637,13 +4533,6 @@ static void recReserve()
 		pxFailRel("Failed to allocate R5900 InstCache array.");
 }
 
-// The rebuild's own measured duration, in GetCPUTicks() units. Published to
-// EECycleRate at the end of every reset, because the caller that most wants it
-// (EECycleRate::ApplyEffective) usually does not get it from timing its own
-// Cpu->Reset() call: recResetEE defers when the EE is mid-execute, so the call
-// returns long before the rebuild happens.
-static u64 s_lastResetRawTicks = 0;
-
 static void recResetRaw()
 {
 	const u64 reset_t0 = GetCPUTicks();
@@ -4800,7 +4689,6 @@ static void recResetRaw()
 	// else prunes the map, and it would otherwise accumulate for the whole VM
 	// session. Mirrors x86 iR5900.cpp.
 	vtlb_ClearLoadStoreInfo();
-	maxrecmem = 0;
 	s_maxBlockBytes = 0;
 
 	memset(manual_page, 0, sizeof(manual_page));
@@ -4811,13 +4699,11 @@ static void recResetRaw()
 
 	g_branch = 0;
 
-	s_lastResetRawTicks = GetCPUTicks() - reset_t0;
-	EECycleRate::NoteEeRebuildCost(s_lastResetRawTicks);
-}
-
-u64 recEeGetLastResetTicks()
-{
-	return s_lastResetRawTicks;
+	// The rebuild times itself, because the caller that most wants the cost
+	// (EECycleRate::ApplyEffective) usually does not get it from timing its own
+	// Cpu->Reset() call: recResetEE defers when the EE is mid-execute, so the
+	// call returns long before the rebuild happens.
+	EECycleRate::NoteEeRebuildCost(GetCPUTicks() - reset_t0);
 }
 
 // =====================================================================================================
@@ -6315,9 +6201,6 @@ StartRecomp:
 	// High-water mark of any compiled block's guest extent, for the
 	// stale-overlap walk's scan-back bound below. Reset with the block array.
 	s_maxBlockBytes = std::max(s_maxBlockBytes, pc - startpc);
-
-	if (!(pc & 0x10000000))
-		maxrecmem = std::max((pc & ~0xa0000000), maxrecmem);
 
 	// Stale-overlap walk + snapshot (x86 iR5900.cpp:2636-2661, GE-18). Walk
 	// OLDER blocks overlapping [startpc, pc) and memcmp each one's recRAMCopy
