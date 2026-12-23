@@ -23,10 +23,6 @@ struct Plan;
 
 class GSHwHack;
 
-// Only for debugging. Reads back every target to local memory after drawing, effectively
-// disabling caching between draws.
-//#define DISABLE_HW_TEXTURE_CACHE
-
 class GSTextureCache
 {
 public:
@@ -121,15 +117,8 @@ public:
 		/// Returns the rectangle relative to the texture base pointer that the region occupies.
 		GSVector4i GetRect(int tw, int th) const;
 
-		/// When TW/TH is less than the extents covered by the region ("fixed tex0"), returns the offset
-		/// which should be applied to any coordinates to relocate them to the actual region.
-		GSVector4i GetOffset(int tw, int th) const;
-
 		/// Reduces the range of texels relative to the specified mipmap level.
 		SourceRegion AdjustForMipmap(u32 level) const;
-
-		/// Adjusts the texture base pointer and block width relative to the region.
-		void AdjustTEX0(GIFRegTEX0* TEX0) const;
 
 		/// Creates a new source region based on the CLAMP register.
 		static SourceRegion Create(GIFRegTEX0 TEX0, GIFRegCLAMP CLAMP);
@@ -524,7 +513,6 @@ public:
 
 		__fi bool CanPreload() const { return CanPreloadTextureSize(m_TEX0.TW, m_TEX0.TH); }
 		__fi bool IsFromTarget() const { return m_target; }
-		bool IsPaletteFormat() const;
 
 		__fi const SourceRegion& GetRegion() const { return m_region; }
 		__fi GSVector2i GetRegionSize() const { return m_region.GetSize(m_unscaled_size.x, m_unscaled_size.y); }
@@ -671,7 +659,7 @@ public:
 protected:
 	PaletteMap m_palette_map;
 	SourceMap m_src;
-	u64 m_source_memory_usage = 0;
+	u64 m_source_memory_usage = 0; ///< The textures the sources own, copies of a target's included, and the palettes.
 	HashCacheMap m_hash_cache;
 	u64 m_hash_cache_memory_usage = 0;
 	u64 m_hash_cache_replacement_memory_usage = 0;
@@ -712,7 +700,7 @@ protected:
 
 	TargetList m_dst[2];
 	FastList<TargetHeightElem> m_target_heights;
-	u64 m_target_memory_usage = 0;
+	u64 m_target_memory_usage = 0; ///< The textures the targets own.
 
 	/// True from a renderer reset until a display lookup first finds a target to present. While
 	/// it holds, nothing the hardware renderer has drawn has reached the screen yet, so a display
@@ -1275,6 +1263,9 @@ public:
 	/// When `src` shares `t`'s texture, it takes the texture for its own (no longer direct or shared), and the caller
 	/// must not recycle it with `t`. A source with a texture of its own keeps it. Returns whether the texture was taken.
 	static bool SourceTakesTargetTexture(Source* src, const Target* t);
+	/// Makes the texture `src` shares, which a target owned, the source's own (no longer direct or shared), and moves
+	/// its bytes from the targets' count to the sources'.
+	static void GiveTextureToSource(Source* src);
 
 	/// True when s is the draw-scoped temporary source that InvalidateTemporarySource() will delete.
 	bool IsTemporarySource(const Source* s) const { return s && s == m_temporary_source; }
@@ -1340,7 +1331,6 @@ public:
 
 	void AttachPaletteToSource(Source* s, u16 pal, bool need_gs_texture, bool update_alpha_minmax);
 	void AttachPaletteToSource(Source* s, GSTexture* gpu_clut);
-	SurfaceOffset ComputeSurfaceOffset(const GSOffset& off, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const uint32_t bp, const uint32_t bw, const uint32_t psm, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const SurfaceOffsetKey& sok);
 

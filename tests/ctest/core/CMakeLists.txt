@@ -68,12 +68,15 @@ add_pcsx2_test(core_test
 	sif_pump_tests.cpp
 	sbus_tests.cpp
 	savestate_legacy_tests.cpp
+	savestate_preview_tests.cpp
 	settings_precedence_tests.cpp
 	settings_migration_tests.cpp
 	gsrunner_settings_tests.cpp
+	sdl_session_tests.cpp
 	headless_shot_tests.cpp
 	onscreen_keyboard_tests.cpp
 	onscreen_keyboard_ui_tests.cpp
+	big_picture_settings_tests.cpp
 	texture_upscale_setting_tests.cpp
 	ee_cycle_rate_controller_tests.cpp
 	ee_cycle_rate_eligibility_tests.cpp
@@ -115,6 +118,9 @@ set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFIN
 # The settings pcsx2-gsrunner replays with. The runner is a program, so the test compiles the file itself.
 target_sources(core_test PRIVATE ${CMAKE_SOURCE_DIR}/pcsx2-gsrunner/ReplaySettings.cpp)
 
+# The same for what the SDL frontend decides about its settings, a start and a stop.
+target_sources(core_test PRIVATE ${CMAKE_SOURCE_DIR}/pcsx2-sdl/Session.cpp)
+
 # The path-1 tests open the GS thread with the null renderer, which loads its fonts from the source tree.
 set_source_files_properties(mtvu_path1_tests.cpp vsync_packet_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
@@ -141,6 +147,9 @@ if(USE_VULKAN)
 	target_sources(core_test PRIVATE lsfg_device_lost_tests.cpp)
 	target_sources(core_test PRIVATE lsfg_swap_chain_rebuild_tests.cpp)
 	target_sources(core_test PRIVATE vk_window_system_tests.cpp vk_instance_tests.cpp)
+	target_sources(core_test PRIVATE vk_device_features_tests.cpp vk_device_state_tests.cpp)
+	set_source_files_properties(vk_device_features_tests.cpp vk_device_state_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+		"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
 endif()
 
 # The recompiler differential-test harness drives the arm64 JIT through

@@ -101,7 +101,6 @@ public:
 		bool vk_swapchain_maintenance1_is_khr : 1;
 		bool vk_khr_push_descriptor : 1;
 		bool vk_khr_driver_properties : 1;
-		bool vk_khr_shader_non_semantic_info : 1;
 		bool vk_ext_attachment_feedback_loop_layout : 1;
 		/// VK_EXT_attachment_feedback_loop_dynamic_state — the per-draw spelling of the
 		/// feedback-loop declaration, and Turnip's default one since 2026-09-22. Requested on
@@ -424,9 +423,9 @@ private:
 	static bool SelectInstanceExtensions(ExtensionList* extension_list, const WindowInfo& wi, OptionalExtensions* oe,
 		bool enable_debug_utils);
 	bool SelectDeviceExtensions(ExtensionList* extension_list);
-	bool SelectDeviceFeatures();
-	bool CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer);
-	bool ProcessDeviceExtensions();
+	void SelectDeviceFeatures();
+	bool CreateDevice(VkSurfaceKHR surface);
+	void ProcessDeviceExtensions();
 	void ResolveDeviceIdentity(u32 max_push_descriptors);
 
 	bool CreateAllocator();
@@ -1036,8 +1035,6 @@ protected:
 	using GSDevice::DoStretchRect; // Suppress overloaded virtual function warning
 	virtual void DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
 		ShaderConvertSelector shader, Filter filter) override;
-	virtual void DoStretchRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
-		PresentShader shader, Filter filter) override;
 public:
 	GSDeviceVK();
 	~GSDeviceVK() override;
@@ -1133,8 +1130,8 @@ public:
 
 	void DoCopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r, u32 destX, u32 destY) override;
 
-	void PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
-		PresentShader shader, float shaderTime, Filter filter) override;
+	void PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
+		PresentShader shader, Filter filter) override;
 	void DoDrawMultiStretchRects(
 		const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader) override;
 	void DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, GSTextureVK* dTex, ShaderConvertSelector shader);

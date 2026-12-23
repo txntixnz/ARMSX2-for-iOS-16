@@ -205,6 +205,11 @@ namespace VMManager
 	/// without reapplying unrelated settings or changing the speed limiter.
 	void ApplyDynamicPacing();
 
+	/// CPU thread only. Turns texture dumping on or off for the running game, without storing it: it
+	/// stays that way until the stored choice changes or the game ends. Returns whether it is on now,
+	/// false without a game.
+	bool ToggleTextureDumping();
+
 	/// Reloads game patches.
 	void ReloadPatches(bool reload_files, bool reload_enabled_list, bool verbose, bool verbose_if_changed);
 
@@ -350,6 +355,10 @@ namespace VMManager
 
 	/// Returns the path for the game settings ini file for the specified CRC.
 	std::string GetGameSettingsPath(const std::string_view game_serial, u32 game_crc);
+
+	/// Returns the file a game's settings are read from and belong in: the path above, or the older <CRC>.ini when only
+	/// that one exists. A new file under the serial would hide what the older one holds.
+	std::string FindGameSettingsPath(const std::string_view game_serial, u32 game_crc);
 
 	/// Returns the ISO override for an ELF via gamesettings.
 	std::string GetDiscOverrideFromGameSettings(const std::string& elf_path);

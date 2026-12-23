@@ -351,13 +351,10 @@ data class EmuCoreSettings(
      *  Kept in the model anyway so the toggle's description can state the real port rather
      *  than assuming the default. Editable in the INI for the rare case that needs it. */
     val pineSlot: Int = 28011,
-    /** EmuCore/EnableGameFixes — master switch that lets the GameDB apply each game's
-     *  curated compatibility gamefixes (e.g. VuAddSubHack, SkipMPEGHack). Defaults TRUE
-     *  to match upstream PCSX2 (Pcsx2Config.cpp EnableGameFixes = true) and trak's Mac:
-     *  Android was the outlier defaulting it false, which silently skipped every GameDB
-     *  CPU gamefix — that's what broke Valkyrie Profile 2 (needs VuAddSubHack; without it
-     *  the first VU0 program diverges and the EE derails to PC=0) and made Skip MPEG inert.
-     *  GameDB gamefixes are per-game curated, so on-by-default only helps compatibility. */
+    /** EmuCore/EnableGameFixes — lets the GameDB apply what it lists for a game: rounding and
+     *  clamping modes, speed hacks, game fixes and thread choices. Its graphics fixes and the
+     *  gamefix* settings below do not depend on it. On by default, as in PCSX2: without the
+     *  database's VuAddSubHack, for one, Valkyrie Profile 2 crashes. */
     val enableGameFixes: Boolean = true,
     /** EmuCore/Gamefixes/SoftwareRendererFMVHack. */
     val gamefixSoftwareRendererFmv: Boolean = false,
@@ -975,8 +972,11 @@ data class Settings(
         else NativeApp.setSetting(section, key, type, value)
     }
 
-    /** Push every field into emucore via NativeApp.setSetting + commit. */
-    fun applyTo() {
+    /** Push every field into emucore via NativeApp.setSetting + commit. The start of a game and every change
+     *  of a setting while it runs come through here, and all must put the same card in slot 1. */
+    fun applyTo() = withOwnCard().pushFields()
+
+    private fun pushFields() {
         // Speedhacks
         put("EmuCore/Speedhacks", "EECycleRate", "int", cpu.eeCycleRate.toString())
         put("EmuCore/Speedhacks", "EECycleSkip", "int", cpu.eeCycleSkip.toString())
@@ -1773,13 +1773,24 @@ data class Settings(
         }
     }
 
+    /** These settings with the started game's own memory card in slot 1, if it has one. Earlier versions had a
+     *  switch that gives each game a card named by its serial (the core makes and formats it at boot). No screen
+     *  shows it any more, but whoever turned it on has their saves on those cards. It counts only for a game still
+     *  on the factory-default card: one assigned by hand, for all games or for this one, must stay. */
+    internal fun withOwnCard(): Settings {
+        val serial = MainActivityRuntime.cardSerial?.takeIf { it.isNotBlank() } ?: return this
+        if (!MainActivityRuntime.prefs.getBoolean("memcard.perGame", false) ||
+            !system.memoryCardSlot1Filename.equals("mcd001.ps2", ignoreCase = true)) return this
+        return copy(system = system.copy(memoryCardSlot1Filename = "$serial.ps2", memoryCardSlot1Enabled = true))
+    }
+
     /** Every key [applyTo] persists, as "section/key" to value, without writing any of them. */
     internal fun emittedKeys(): LinkedHashMap<String, String> {
         val out = LinkedHashMap<String, String>()
         val outer = emitSink
         emitSink = { section, key, _, value -> out["$section/$key"] = value }
         try {
-            applyTo()
+            pushFields()
         } finally {
             emitSink = outer
         }
@@ -2297,6 +2308,9 @@ data class Settings(
          *  begin/put/commit state, and a game launch stages one on the launch thread while the UI
          *  thread can be saving settings. */
         private val gameIniExportLock = Any()
+
+        /** Run [write], which loads and saves a game's settings file, while no export does the same. */
+        internal fun <T> holdingGameIni(write: () -> T): T = synchronized(gameIniExportLock) { write() }
 
         @JvmStatic
         internal var emitSink: ((String, String, String, String) -> Unit)?

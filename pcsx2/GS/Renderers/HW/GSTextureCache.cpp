@@ -1008,170 +1008,6 @@ GSVector4i GSTextureCache::TranslateAlignedRectByPage(u32 tbp, u32 tebp, u32 tbw
 	return new_rect;
 }
 
-/*
-GSVector4i GSTextureCache::TranslateAlignedRectByPage(u32 tbp, u32 tebp, u32 tbw, u32 tpsm, u32 sbp, u32 spsm, u32 sbw, GSVector4i src_r, bool is_invalidation)
-{
-	const GSVector2i src_page_size = GSLocalMemory::m_psm[spsm].pgs;
-	const GSVector2i dst_page_size = GSLocalMemory::m_psm[tpsm].pgs;
-	const int src_bw = static_cast<int>(std::max(1U, sbw) * 64);
-	const int dst_bw = static_cast<int>(std::max(1U, tbw) * 64);
-	const int src_pgw = std::max(1, src_bw / src_page_size.x);
-	const int dst_pgw = std::max(1, dst_bw / dst_page_size.x);
-	GSVector4i in_rect = src_r;
-
-	if (sbp < tebp && tebp < tbp)
-		sbp += 0x4000;
-
-	int page_offset = (static_cast<int>(sbp) - static_cast<int>(tbp)) >> 5;
-	bool single_page = (in_rect.width() / src_page_size.x) <= 1 && (in_rect.height() / src_page_size.y) <= 1;
-	if (!single_page)
-	{
-		const int inc_vertical_offset = (page_offset / src_pgw) * src_page_size.y;
-		const int inc_horizontal_offset = (page_offset % src_pgw) * src_page_size.x;
-		in_rect = (in_rect + GSVector4i(0, inc_vertical_offset).xyxy()).max_i32(GSVector4i(0));
-		in_rect = (in_rect + GSVector4i(inc_horizontal_offset, 0).xyxy()).max_i32(GSVector4i(0));
-
-		// Project Snowblind and Tomb Raider access the rect offset by 1 page and use a region to correct it, we need to account for that here.
-		if (in_rect.x >= (src_pgw * src_page_size.x))
-		{
-			in_rect.z -= src_pgw * src_page_size.x;
-			in_rect.x -= src_pgw * src_page_size.x;
-			in_rect.y += src_page_size.y;
-			in_rect.w += src_page_size.y;
-		}
-		page_offset = 0;
-		single_page = (in_rect.width() / src_page_size.x) <= 1 && (in_rect.height() / src_page_size.y) <= 1;
-	}
-	const int vertical_offset = (page_offset / dst_pgw) * dst_page_size.y;
-	int horizontal_offset = (page_offset % dst_pgw) * dst_page_size.x;
-	const GSVector4i rect_pages = GSVector4i(in_rect.x / src_page_size.x, in_rect.y / src_page_size.y, (in_rect.z + src_page_size.x - 1) / src_page_size.x, (in_rect.w + (src_page_size.y - 1)) / src_page_size.y);
-	const bool block_layout_match = GSLocalMemory::m_psm[spsm].bpp == GSLocalMemory::m_psm[tpsm].bpp;
-	GSVector4i new_rect = {};
-
-	if (src_pgw != dst_pgw || sbw == 0)
-	{
-		if (sbw == 0) // Intentionally check this separately
-		{
-			// BW == 0 loops vertically on the first page. So just copy the whole page vertically.
-			if (in_rect.z > dst_page_size.x)
-			{
-				new_rect.x = 0;
-				new_rect.z = (dst_page_size.x);
-			}
-			else
-			{
-				new_rect.x = in_rect.x;
-				new_rect.z = in_rect.z;
-			}
-			if (in_rect.w > dst_page_size.y)
-			{
-				new_rect.y = 0;
-				new_rect.w = dst_page_size.y;
-			}
-			else
-			{
-				new_rect.y = in_rect.y;
-				new_rect.w = in_rect.w;
-			}
-		}
-		else if (static_cast<int>(src_pgw) == rect_pages.width())
-		{
-
-			const int totalpages = rect_pages.width() * rect_pages.height();
-			const bool full_rows = in_rect.width() == (src_pgw * src_page_size.x);
-			const bool single_row = in_rect.x == 0 && in_rect.y == 0 && totalpages <= dst_pgw;
-			const bool uneven_pages = (horizontal_offset || (totalpages % dst_pgw) != 0) && !single_row;
-
-			// Less than or equal a page and the block layout matches, just copy the rect
-			if (block_layout_match && single_page)
-			{
-				new_rect = in_rect;
-			}
-			else if (uneven_pages)
-			{
-				// Results won't be square, if it's not invalidation, it's a texture, which is problematic to translate, so let's not (FIFA 2005).
-				if (!is_invalidation)
-				{
-					// Rate-limited (see the sibling site above): lock-free geometric backoff.
-					static std::atomic<u64> s_uneven_hits2{0};
-					const u64 n = s_uneven_hits2.fetch_add(1, std::memory_order_relaxed) + 1;
-					if ((n & (n - 1)) == 0)
-						DevCon.Warning("Uneven pages mess up (#%llu) sbp %x dbp %x spgw %d dpgw %d", n, sbp, tbp, src_pgw, dst_pgw);
-					return GSVector4i::zero();
-				}
-
-				//TODO: Maybe control dirty blocks directly and add them page at a time for better granularity.
-				const u32 start_y_page = (rect_pages.y * src_pgw) / dst_pgw;
-				const u32 end_y_page = ((rect_pages.w * src_pgw) + (dst_pgw - 1)) / dst_pgw;
-
-				// Not easily translatable full pages and make sure the height is rounded upto encompass the half row.
-				horizontal_offset = 0;
-				new_rect.x = 0;
-				new_rect.z = (dst_pgw * dst_page_size.x);
-				new_rect.y = (start_y_page * dst_page_size.y);
-				new_rect.w = (end_y_page * dst_page_size.y);
-			}
-			else
-			{
-				const u32 start_y_page = (rect_pages.y * src_bw) / dst_bw;
-				// Full rows in original rect, so pages are sequential
-				if (single_row || full_rows)
-				{
-					new_rect.x = 0;
-					new_rect.z = std::min(totalpages * dst_page_size.x, dst_pgw * dst_page_size.x);
-					new_rect.y = start_y_page * dst_page_size.y;
-					new_rect.w = new_rect.y + (((totalpages + (dst_pgw - 1)) / dst_pgw) * dst_page_size.y);
-				}
-				else
-				{
-					DevCon.Warning("Panic! How did we get here?");
-				}
-			}
-		}
-		else if (single_page)
-		{
-			//The offsets will move this to the right place
-			new_rect = GSVector4i(rect_pages.x * dst_page_size.x, rect_pages.y * dst_page_size.y, rect_pages.z * dst_page_size.x, rect_pages.w * dst_page_size.y);
-		}
-		else
-			return GSVector4i::zero();
-	}
-	else
-	{
-		if (block_layout_match)
-		{
-			new_rect = in_rect;
-			// The width is mismatched to the page.
-			// Kinda scary but covering the whole row and the next one should be okay? :/ (Check with MVP 07, sbp == 0x39a0)
-			if (rect_pages.z > dst_pgw)
-			{
-				if (!is_invalidation)
-					return GSVector4i::zero();
-
-				// const u32 offset = rect_pages.z - (dst_pgw);
-				new_rect.x = 0;
-				new_rect.z = dst_pgw * dst_page_size.x;
-				new_rect.w += dst_page_size.y;
-			}
-		}
-		else
-		{
-			new_rect = GSVector4i(rect_pages.x * dst_page_size.x, rect_pages.y * dst_page_size.y, rect_pages.z * dst_page_size.x, rect_pages.w * dst_page_size.y);
-		}
-	}
-
-	new_rect = (new_rect + GSVector4i(0, vertical_offset).xyxy()).max_i32(GSVector4i(0));
-	new_rect = (new_rect + GSVector4i(horizontal_offset, 0).xyxy()).max_i32(GSVector4i(0));
-
-	if (new_rect.z > (static_cast<int>(tbw) * dst_page_size.x))
-	{
-		new_rect.z = (dst_pgw * dst_page_size.x);
-		new_rect.w += dst_page_size.y;
-	}
-
-	return new_rect;
-}*/
-
 GSVector4i GSTextureCache::TranslateAlignedRectByPage(Target* t, u32 sbp, u32 spsm, u32 sbw, GSVector4i src_r, bool is_invalidation)
 {
 	return TranslateAlignedRectByPage(t->m_TEX0.TBP0, t->EndBlock(), t->m_TEX0.TBW, t->m_TEX0.PSM, t->m_valid, sbp, spsm, sbw, src_r, is_invalidation);
@@ -1181,8 +1017,6 @@ __ri static GSTextureCache::Source* FindSourceInMap(const GIFRegTEX0& TEX0, cons
 	const GSLocalMemory::psm_t& psm_s, const u32* clut, const GSTexture* gpu_clut, const GSVector2i& compare_lod,
 	const GSTextureCache::SourceRegion& region, u32 fixed_tex0, GSTextureCache::SourceMap& map, u32 page, const GIFRegCLAMP& CLAMP, GSVector4i read_area)
 {
-	GSTextureCache::Source* best_s = nullptr;
-
 	const FastList<GSTextureCache::Source*>& list = map.List(page);
 	for (auto i = list.begin(); i != list.end(); ++i)
 	{
@@ -1228,7 +1062,7 @@ __ri static GSTextureCache::Source* FindSourceInMap(const GIFRegTEX0& TEX0, cons
 					if (!region_area.rintersect(read_region).eq(read_region))
 						continue;
 				}
-				else if (((s->m_region.bits | fixed_tex0) != 0) && s->m_region.bits != region.bits)
+				else if (s->m_region.bits != region.bits)
 				{
 					continue;
 				}
@@ -1244,10 +1078,7 @@ __ri static GSTextureCache::Source* FindSourceInMap(const GIFRegTEX0& TEX0, cons
 		return s;
 	}
 
-	if (best_s != nullptr)
-		return best_s;
-	else
-		return nullptr;
+	return nullptr;
 }
 
 GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color, bool req_alpha, bool palette, bool* failed)
@@ -1366,11 +1197,6 @@ GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, c
 				}
 				else if (!t->m_valid_rgb || dst->m_unscaled_size != t->m_unscaled_size)
 				{
-					if (dst->m_unscaled_size != t->m_unscaled_size)
-					{
-						t->ResizeTexture(t->m_unscaled_size.x, t->m_unscaled_size.y);
-					}
-
 					if (!CopyRGBFromDepthToColor(t, dst))
 						return fail();
 				}
@@ -1511,11 +1337,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 	// we want to create a temporary source and load the data from memory.
 	bool target_bp_hit_outside_valid_area = false;
 
-#ifdef DISABLE_HW_TEXTURE_CACHE
-	if (0)
-#else
 	if (!src && (GSConfig.UserHacks_CPUFBConversion || TEX0.PSM != PSMT4))
-#endif
 	{
 		const u32 bp = TEX0.TBP0;
 		const u32 psm = TEX0.PSM;
@@ -1545,9 +1367,11 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 		const u32 first_block = GSLocalMemory::FirstBlockNoWrap(bp, bw, psm, block_boundary_rect);
 		const u32 last_block = GSLocalMemory::LastBlockNoWrap(bp, bw, psm, block_boundary_rect);
 		auto& list = m_dst[RenderTarget];
-		for (auto i = list.begin(); i != list.end(); ++i)
+		for (auto i = list.begin(); i != list.end();)
 		{
-			Target* t = *i;
+			// Step on first: a target deleted below leaves i on the one behind it.
+			const auto j = i++;
+			Target* t = *j;
 			// Make sure it is page aligned, otherwise things get messy with the pixel order (Tomb Raider Legend).
 			if (t->m_used)
 			{
@@ -1602,7 +1426,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 					if (!can_use)
 					{
 						InvalidateSourcesFromTarget(t);
-						i = list.erase(i);
+						i = list.erase(j);
 						delete t;
 						continue;
 					}
@@ -1711,7 +1535,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 						if (!can_use)
 						{
 							InvalidateSourcesFromTarget(t);
-							i = list.erase(i);
+							i = list.erase(j);
 							delete t;
 							continue;
 						}
@@ -1806,7 +1630,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 						{
 							// Probably a bad overlapping target.
 							InvalidateSourcesFromTarget(t);
-							i = list.erase(i);
+							i = list.erase(j);
 							delete t;
 							continue;
 						}
@@ -3259,9 +3083,11 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTargetWalk(GIFRegTEX0 TEX0, co
 			// Depth stencil/RT can be an older RT/DS but only check recent RT/DS to avoid to pick
 			// some bad data.
 			auto& rev_list = m_dst[rev_type];
-			for (auto i = rev_list.begin(); i != rev_list.end(); ++i)
+			for (auto i = rev_list.begin(); i != rev_list.end();)
 			{
-				Target* t = *i;
+				// Step on first: a target deleted below leaves i on the one behind it.
+				const auto j = i++;
+				Target* t = *j;
 				// Don't pull in targets without valid lower 24 bits unless the Z is 32bits and the alpha is valid, it makes no sense to convert them otherwise.
 				// FIXME: Technically the difference in size is fine, but if the target gets reinterpreted, the hw renderer doesn't rearrange the target.
 				// This does cause some extra uploads in some games (like Burnout), but without this, bad data gets displayed in games like Transformers.
@@ -3277,7 +3103,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTargetWalk(GIFRegTEX0 TEX0, co
 				{
 					GL_CACHE("TC: Deleting Z draw %d", GSRendererHW::GetInstance()->s_n);
 					InvalidateSourcesFromTarget(t, src);
-					i = rev_list.erase(i);
+					i = rev_list.erase(j);
 					delete t;
 					continue;
 				}
@@ -3308,7 +3134,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTargetWalk(GIFRegTEX0 TEX0, co
 						// DT Racer hits this path and causes a crash when RT in RT is disabled: the draw's source keeps
 						// the target's texture.
 						InvalidateSourcesFromTarget(t, src);
-						i = rev_list.erase(i);
+						i = rev_list.erase(j);
 						delete t;
 						continue;
 					}
@@ -3562,6 +3388,7 @@ GSTextureCache::Target* GSTextureCache::ProcessTargetAfterLookup(RescaleHelper& 
 		if (!tex)
 			return nullptr;
 		g_gs_device->StretchRectAuto(dst->m_texture, FullSrcRect, tex, rescaler.m_dRect, Nearest, 32, 24);
+		m_target_memory_usage = (m_target_memory_usage - dst->m_texture->GetMemUsage()) + tex->GetMemUsage();
 		g_gs_device->Recycle(dst->m_texture);
 
 		dst->m_texture = tex;
@@ -3643,10 +3470,7 @@ GSTextureCache::Target* GSTextureCache::ProcessTargetAfterLookup(RescaleHelper& 
 				dst->m_unscaled_size = rescaler.m_new_size;
 			}
 			if (keep_old)
-			{
-				src->m_target_direct = false;
-				src->m_shared_texture = false;
-			}
+				GiveTextureToSource(src);
 		}
 		dst->m_valid = valid;
 
@@ -4524,7 +4348,11 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 									g_gs_device->CopyRect(old_dst->m_texture, tex, GSVector4i(0, ScaleNativeToDevice(height_adjust, old_dst->m_scale), old_dst->m_texture->GetWidth(), old_dst->m_texture->GetHeight()), 0, 0);
 									// The draw's source keeps the old texture when it shares it.
 									if (!source_reads(old_dst) || !SourceTakesTargetTexture(src, old_dst))
+									{
+										m_target_memory_usage -= old_dst->m_texture->GetMemUsage();
 										g_gs_device->Recycle(old_dst->m_texture);
+									}
+									m_target_memory_usage += tex->GetMemUsage();
 									old_dst->m_texture = tex;
 								}
 							}
@@ -4556,9 +4384,11 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 	auto* list = &m_dst[RenderTarget];
 
 	// Let's try to find a perfect frame that contains valid data
-	for (auto i = list->begin(); i != list->end(); ++i)
+	for (auto i = list->begin(); i != list->end();)
 	{
-		Target* t = *i;
+		// Step on first: a target deleted below leaves i on the one behind it.
+		const auto j = i++;
+		Target* t = *j;
 
 		// Only checks that the texure starts at the requested bp, size isn't considered.
 		if (bp == t->m_TEX0.TBP0 && t->EndBlock() >= bp)
@@ -4582,7 +4412,7 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 					{
 						DevCon.Warning("Wanted %x psm %x bw %x, got %x psm %x bw %x, deleting", TEX0.TBP0, TEX0.PSM, TEX0.TBW, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW);
 						InvalidateSourcesFromTarget(t);
-						i = list->erase(i);
+						i = list->erase(j);
 						delete t;
 						continue;
 					}
@@ -4600,9 +4430,10 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 	// 2nd try ! Try to find a frame at the requested bp -> bp + size is inside of (or equal to)
 	if (!dst)
 	{
-		for (auto i = list->begin(); i != list->end(); ++i)
+		for (auto i = list->begin(); i != list->end();)
 		{
-			Target* t = *i;
+			const auto j = i++;
+			Target* t = *j;
 			const u32 end_block = GSLocalMemory::GetEndBlockAddress(bp, TEX0.TBW, TEX0.PSM, GSVector4i(0, size.y, size.x, size.y + 1));
 			const u32 bp_adj = (end_block < t->m_TEX0.TBP0 && t->UnwrappedEndBlock() > GS_MAX_BLOCKS) ? (bp + GS_MAX_BLOCKS) : bp;
 			const bool half_buffer_match = GSConfig.UserHacks_TextureInsideRt >= GSTextureInRtMode::InsideTargets && TEX0.TBW == t->m_TEX0.TBW && TEX0.PSM == t->m_TEX0.PSM &&
@@ -4620,7 +4451,7 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 					{
 						DevCon.Warning("2 Wanted %x psm %x bw %x, got %x psm %x bw %x, deleting", TEX0.TBP0, TEX0.PSM, TEX0.TBW, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW);
 						InvalidateSourcesFromTarget(t);
-						i = list->erase(i);
+						i = list->erase(j);
 						delete t;
 						continue;
 					}
@@ -4645,19 +4476,6 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 			Target* t = *i;
 			if (bp == t->m_TEX0.TBP0 && TEX0.TBW == t->m_TEX0.TBW)
 			{
-				if (TEX0.TBW != t->m_TEX0.TBW && t->m_TEX0.TBW > 1 && t->m_age > 0)
-				{
-					// If frame is old and dirty, probably modified by the EE, so kill the wrong dimension version.
-					if (!t->m_dirty.empty())
-					{
-						DevCon.Warning("3 Wanted %x psm %x bw %x, got %x psm %x bw %x, deleting", TEX0.TBP0, TEX0.PSM, TEX0.TBW, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW);
-						InvalidateSourcesFromTarget(t);
-						i = list->erase(i);
-						delete t;
-						continue;
-					}
-				}
-
 				dst = t;
 				GL_CACHE("TC: Lookup Frame %dx%d, empty hit: (0x%x -> 0x%x %s)", size.x, size.y, bp, t->EndBlock(), GSUtil::GetPSMName(TEX0.PSM));
 				break;
@@ -4791,20 +4609,8 @@ GSTextureCache::Target* GSTextureCache::LookupDisplayTarget(GIFRegTEX0 TEX0, con
 		}
 		return tgt;
 	}
-	else
-	{
-		return nullptr;
-	}
 
-	if (dst)
-	{
-		dst->m_used = true;
-		dst->readbacks_since_draw = 0;
-
-		pxAssert(dst->m_texture && dst->m_scale == scale);
-	}
-
-	return dst;
+	return nullptr;
 }
 
 void GSTextureCache::Target::ScaleRTAlpha()
@@ -5093,7 +4899,7 @@ bool GSTextureCache::PrepareDownloadTexture(u32 width, u32 height, GSTexture::Fo
 	const u32 new_height = ctex ? std::max(ctex->GetHeight(), height) : height;
 	tex->reset();
 	*tex = g_gs_device->CreateDownloadTexture(new_width, new_height, format);
-	if (!tex)
+	if (!*tex)
 	{
 		Console.WriteLn("TC: Failed to create %ux%u download texture", new_width, new_height);
 		return false;
@@ -5245,66 +5051,6 @@ void GSTextureCache::DiscardPendingDownloads()
 	m_read_stash = {};
 }
 
-/*void GSTextureCache::InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 write_psm, u32 write_bw)
-{
-	const bool preserve_alpha = (GSLocalMemory::m_psm[write_psm].trbpp == 24);
-	for (int type = 0; type < 2; type++)
-	{
-		auto& list = m_dst[type];
-		for (auto i = list.begin(); i != list.end();)
-		{
-			Target* const t = *i;
-			if ((start_bp > t->UnwrappedEndBlock() || end_bp < t->m_TEX0.TBP0) || (start_bp != t->m_TEX0.TBP0 && (t->m_TEX0.TBP0 < start_bp || t->UnwrappedEndBlock() > end_bp) && t->m_dirty.empty()))
-			{
-				++i;
-				continue;
-			}
-
-			//const u32 total_pages = ((end_bp + 1) - t->m_TEX0.TBP0) >> 5;
-			// Not covering the whole target, and a different format, so just dirty it.
-			//if (start_bp >= t->m_TEX0.TBP0 && (t->UnwrappedEndBlock() > end_bp) && write_psm != t->m_TEX0.PSM && write_bw == t->m_TEX0.TBW)
-			//{
-			//	const GSLocalMemory::psm_t& target_psm = GSLocalMemory::m_psm[write_psm];
-			//	const u32 page_offset = ((start_bp - t->m_TEX0.TBP0) >> 5);
-			//	const u32 vertical_offset = (page_offset / t->m_TEX0.TBW) * target_psm.pgs.y;
-			//	GSVector4i dirty_area = GSVector4i(page_offset % t->m_TEX0.TBW, vertical_offset, t->m_valid.z, vertical_offset + ((total_pages / t->m_TEX0.TBW) * target_psm.pgs.y));
-			//	InvalidateVideoMem(g_gs_renderer->m_mem.GetOffset(t->m_TEX0.TBP0, t->m_TEX0.TBW, t->m_TEX0.PSM), dirty_area, true);
-			//	++i;
-			//	continue;
-			//}
-
-			InvalidateSourcesFromTarget(t);
-
-			t->m_valid_alpha_low &= preserve_alpha;
-			t->m_valid_alpha_high &= preserve_alpha;
-			t->m_valid_rgb &= !(t->m_TEX0.TBP0 == start_bp);
-
-			// Don't keep partial depth buffers around.
-			if ((!t->m_valid_alpha_low && !t->m_valid_alpha_high && !t->m_valid_rgb) || type == DepthStencil)
-			{
-				auto& rev_list = m_dst[1 - type];
-				for (auto j = rev_list.begin(); j != rev_list.end();)
-				{
-					Target* const rev_t = *j;
-					if (rev_t->m_TEX0.TBP0 == t->m_TEX0.TBP0 && GSLocalMemory::m_psm[rev_t->m_TEX0.PSM].bpp == GSLocalMemory::m_psm[t->m_TEX0.PSM].bpp)
-					{
-						rev_t->m_was_dst_matched = false;
-						break;
-					}
-					++j;
-				}
-
-				GL_CACHE("TC: InvalidateContainedTargets: Remove Target %s[%x, %s]", to_string(type), t->m_TEX0.TBP0, GSUtil::GetPSMName(t->m_TEX0.PSM));
-				i = list.erase(i);
-				delete t;
-				continue;
-			}
-
-			GL_CACHE("TC: InvalidateContainedTargets: Clear RGB valid on %s[%x, %s]", to_string(type), t->m_TEX0.TBP0, GSUtil::GetPSMName(t->m_TEX0.PSM));
-			++i;
-		}
-	}
-}*/
 void GSTextureCache::InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 write_psm, u32 write_bw, u32 fb_mask, bool ignore_exact)
 {
 	const bool preserve_alpha = (GSLocalMemory::m_psm[write_psm].trbpp == 24) || (fb_mask & 0xFF000000);
@@ -5407,6 +5153,7 @@ void GSTextureCache::InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 wr
 							else
 							{
 								GL_CACHE("TC: InvalidateContainedTargets: Remove Target %s[%x, %s]", to_string(1 - type), rev_t->m_TEX0.TBP0, GSUtil::GetPSMName(rev_t->m_TEX0.PSM));
+								InvalidateSourcesFromTarget(rev_t);
 								rev_list.erase(j);
 								delete rev_t;
 							}
@@ -7439,9 +7186,17 @@ bool GSTextureCache::SourceTakesTargetTexture(Source* src, const Target* t)
 {
 	if (!SourceSharesTargetTexture(src, t))
 		return false;
+	GiveTextureToSource(src);
+	return true;
+}
+
+void GSTextureCache::GiveTextureToSource(Source* src)
+{
+	const u64 bytes = src->m_texture->GetMemUsage();
+	g_texture_cache->m_target_memory_usage -= bytes;
+	g_texture_cache->m_source_memory_usage += bytes;
 	src->m_target_direct = false;
 	src->m_shared_texture = false;
-	return true;
 }
 
 void GSTextureCache::InvalidateSourcesFromTarget(Target* t, Source* keep)
@@ -7578,14 +7333,19 @@ void GSTextureCache::IncAge()
 	}
 }
 
-//Fixme: Several issues in here. Not handling depth stencil, pitch conversion doesnt work.
+// FIXME: A target with another buffer width (TBW) is read in its own layout; nothing rearranges it. The exception is an
+// 8-bit texture at the target's own address: ConvertToIndexedTexture gets both widths and moves the blocks.
 GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, Target* dst, int x_offset, int y_offset, const GSVector2i* lod, const GSVector4i* src_range, GSTexture* gpu_clut, SourceRegion region, bool force_temp)
 {
 	const GSLocalMemory::psm_t& psm = GSLocalMemory::m_psm[TEX0.PSM];
 	Source* src = new Source(TEX0, TEXA);
-
-	// For debugging, we have an option to force copies instead of sampling the target directly.
-	static constexpr bool force_target_copy = false;
+	// Out without a source. Once src is the draw's temporary source, InvalidateTemporarySource would delete it again.
+	const auto fail = [&]() -> Source* {
+		if (m_temporary_source == src)
+			m_temporary_source = nullptr;
+		delete src;
+		return nullptr;
+	};
 
 	// Normally we wouldn't use the region with targets, but for the case where we're drawing UVs and the
 	// clamp rectangle exceeds the TW/TH (which is now unused), we do need to use it. Timesplitters 2 does
@@ -7612,81 +7372,37 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 	if (dst && (x_offset != 0 || y_offset != 0) && (TEX0.PSM != PSMT8 || channel_shuffle))
 	{
 		const float scale = dst->m_scale;
-		// The offset names the first device pixel its native pixel owns, and the extent is what the
-		// native rect owns from there. Truncating the offset read the copy one device column and row
-		// early, out of the previous native pixel; ceiling the extent on its own read one past the
-		// rect's far edge.
-		const int x = ScaleNativeToDevice(x_offset, scale);
-		const int y = ScaleNativeToDevice(y_offset, scale);
-		const int w = ScaleNativeSpanToDevice(x_offset, tw, scale);
-		const int h = ScaleNativeSpanToDevice(y_offset, th, scale);
-
 		const GSVector4i read_rect = GSVector4i(x_offset, y_offset, x_offset + tw, y_offset + th);
 		// Do this first as we could be adding in alpha from an upgraded 24bit target. if the rect intersects a dirty area.
 		if (!dst->m_dirty.empty() && !read_rect.rintersect(dst->m_dirty.GetTotalRect(dst->m_TEX0, dst->m_unscaled_size)).rempty() && !dst->Update())
 		{
-			delete src;
-			return nullptr;
+			return fail();
 		}
 
 		// If we have a source larger than the target (from tex-in-rt), texelFetch() for target region will return black.
-		if constexpr (force_target_copy)
+		GL_CACHE("TC: Sample offset (%d,%d) reduced region directly from target: %dx%d -> %dx%d @ %d,%d",
+			x_offset, y_offset, dst->m_texture->GetWidth(), dst->m_texture->GetHeight(),
+			ScaleNativeSpanToDevice(x_offset, tw, scale), ScaleNativeSpanToDevice(y_offset, th, scale), x_offset, y_offset);
+
+		if (!GSRendererHW::GetInstance()->IsTBPFrameOrZ(TEX0.TBP0) || !channel_shuffle)
 		{
-			// If we have a source larger than the target, we need to clear it, otherwise we'll read junk
-			const bool outside_target = ((x + w) > dst->m_texture->GetWidth() || (y + h) > dst->m_texture->GetHeight());
-			GSTexture::Usage usage = outside_target ? dst->m_texture->GetUsage() : GSTexture::Texture;
-			GSTexture* sTex = dst->m_texture;
-			GSTexture* dTex = g_gs_device->FetchSurface(usage, w, h, outside_target ? 1 : tlevels, sTex->GetFormat(), true, PreferReusedLabelledTexture());
-			if (!dTex) [[unlikely]]
-			{
-				Console.Error("Failed to allocate %dx%d texture for offset source", w, h);
-				delete src;
-				return nullptr;
-			}
-
-			m_target_memory_usage += dTex->GetMemUsage();
-
-			// copy the rt in
-			const GSVector4i area(GSVector4i(x, y, x + w, y + h).rintersect(GSVector4i(sTex->GetSize()).zwxy()));
-			if (!area.rempty())
-			{
-				if (dst->m_rt_alpha_scale)
-				{
-					const GSVector4 sRectF = GSVector4(area) / GSVector4(1, 1, sTex->GetWidth(), sTex->GetHeight());
-					g_gs_device->StretchRect(sTex, sRectF, dTex, GSVector4(area), ShaderConvert::RTA_DECORRECTION, Nearest);
-				}
-				else
-					g_gs_device->CopyRect(sTex, dTex, area, 0, 0);
-			}
-
-			src->m_texture = dTex;
-			src->m_unscaled_size = GSVector2i(tw, th);
+			if (x_offset < 0)
+				src->m_region.SetX(x_offset, region.GetMaxX() + x_offset);
+			else
+				src->m_region.SetX(x_offset, x_offset + tw);
+			if (y_offset < 0)
+				src->m_region.SetY(y_offset, region.GetMaxY() + y_offset);
+			else
+				src->m_region.SetY(y_offset, y_offset + th);
 		}
-		else
-		{
-			GL_CACHE("TC: Sample offset (%d,%d) reduced region directly from target: %dx%d -> %dx%d @ %d,%d",
-				dst->m_texture->GetWidth(), x_offset, y_offset, dst->m_texture->GetHeight(), w, h, x_offset, y_offset);
 
-			if (!GSRendererHW::GetInstance()->IsTBPFrameOrZ(TEX0.TBP0) || !channel_shuffle)
-			{
-				if (x_offset < 0)
-					src->m_region.SetX(x_offset, region.GetMaxX() + x_offset);
-				else
-					src->m_region.SetX(x_offset, x_offset + tw);
-				if (y_offset < 0)
-					src->m_region.SetY(y_offset, region.GetMaxY() + y_offset);
-				else
-					src->m_region.SetY(y_offset, y_offset + th);
-			}
+		src->m_target_direct = true;
+		src->m_texture = dst->m_texture;
+		src->m_unscaled_size = dst->m_unscaled_size;
+		src->m_shared_texture = true;
 
-			src->m_target_direct = true;
-			src->m_texture = dst->m_texture;
-			src->m_unscaled_size = dst->m_unscaled_size;
-			src->m_shared_texture = true;
-
-			if (channel_shuffle)
-				m_temporary_source = src;
-		}
+		if (channel_shuffle)
+			m_temporary_source = src;
 
 		// Invalidate immediately on recursive draws, because if we don't here, InvalidateVideoMem() will.
 		if (GSRendererHW::GetInstance()->IsTBPFrameOrZ(dst->m_TEX0.TBP0))
@@ -7780,8 +7496,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 		// Do this first as we could be adding in alpha from an upgraded 24bit target. if the rect intersects a dirty area.
 		if (!dst->m_dirty.empty() && !src_range->rintersect(dst->m_dirty.GetTotalRect(dst->m_TEX0, dst->m_unscaled_size)).rempty() && !dst->Update())
 		{
-			delete src;
-			return nullptr;
+			return fail();
 		}
 
 		src->m_valid_alpha_minmax = true;
@@ -7837,72 +7552,18 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 			}
 		}
 
-		// pitch conversion
-
-		if (dst->m_TEX0.TBW != TEX0.TBW) // && dst->m_TEX0.PSM == TEX0.PSM
-		{
-			// This is so broken :p
-			////Better not do the code below, "fixes" like every game that ever gets here..
-			////Edit: Ratchet and Clank needs this to show most of it's graphics at all.
-			////Someone else fix this please, I can't :p
-			////delete src; return NULL;
-
-			//// sfex3 uses this trick (bw: 10 -> 5, wraps the right side below the left)
-
-			//ASSERT(dst->m_TEX0.TBW > TEX0.TBW); // otherwise scale.x need to be reduced to make the larger texture fit (TODO)
-
-			//src->m_texture = g_gs_device->CreateRenderTarget(dstsize.x, dstsize.y, false);
-
-			//GSVector4 size = GSVector4(dstsize).xyxy();
-			//GSVector4 scale = GSVector4(dst->m_texture->GetScale()).xyxy();
-
-			//int blockWidth  = 64;
-			//int blockHeight = TEX0.PSM == PSMCT32 || TEX0.PSM == PSMCT24 ? 32 : 64;
-
-			//GSVector4i br(0, 0, blockWidth, blockHeight);
-
-			//int sw = (int)dst->m_TEX0.TBW << 6;
-
-			//int dw = (int)TEX0.TBW << 6;
-			//int dh = 1 << TEX0.TH;
-
-			//if (sw != 0)
-			//for (int dy = 0; dy < dh; dy += blockHeight)
-			//{
-			//	for (int dx = 0; dx < dw; dx += blockWidth)
-			//	{
-			//		int off = dy * dw / blockHeight + dx;
-
-			//		int sx = off % sw;
-			//		int sy = off / sw;
-
-			//		GSVector4 sRect = GSVector4(GSVector4i(sx, sy).xyxy() + br) * scale / size;
-			//		GSVector4 dRect = GSVector4(GSVector4i(dx, dy).xyxy() + br) * scale;
-
-			//		g_gs_device->StretchRect(dst->m_texture, sRect, src->m_texture, dRect);
-
-			//		// TODO: this is quite a lot of StretchRect, do it with one Draw
-			//	}
-			//}
-		}
-		else if (tw < 1024)
+		if (dst->m_TEX0.TBW == TEX0.TBW && tw < 1024)
 		{
 			// FIXME: timesplitters blurs the render target by blending itself over a couple of times
 			hack = true;
-			//if (tw == 256 && th == 128 && (TEX0.TBP0 == 0 || TEX0.TBP0 == 0x00e00))
-			//{
-			//	delete src;
-			//	return NULL;
-			//}
 		}
+
 		// width/height conversion
 
 		const float scale = is_8bits ? 1.0f : dst->m_scale;
 		src->m_scale = scale;
 
 		GSVector4i sRect = GSVector4i::loadh(new_size);
-		int destX = 0;
-		int destY = 0;
 
 		// Create a cleared RT if we somehow end up with an empty source rect (because the RT isn't large enough).
 		const bool source_rect_empty = sRect.rempty();
@@ -7913,8 +7574,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 		// It's the same as doing the copy first, except we save GPU time.
 		// TODO: We still need to copy if the TBW is mismatched. Except when TBW <= 1 (Jak 2).
 		const GSVector2i dst_texture_size = dst->m_texture->GetSize();
-		if (use_texture && // not reinterpreting the RT
-			!force_target_copy)
+		if (use_texture) // not reinterpreting the RT
 		{
 			// sample the target directly
 			src->m_texture = dst->m_texture;
@@ -7947,41 +7607,20 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 		{
 			// Don't be fooled by the name. 'dst' is the old target (hence the input)
 			// 'src' is the new texture cache entry (hence the output)
-			GSTexture::Usage usage = use_texture ? GSTexture::Texture : dst->m_texture->GetUsage();
 			GSTexture* sTex = dst->m_texture;
-			GSTexture* dTex = g_gs_device->FetchSurface(usage, new_size, 1, sTex->GetFormat(), source_rect_empty || destX != 0 || destY != 0, PreferReusedLabelledTexture());
+			GSTexture* dTex = g_gs_device->FetchSurface(sTex->GetUsage(), new_size, 1, sTex->GetFormat(), source_rect_empty, PreferReusedLabelledTexture());
 			if (!dTex) [[unlikely]]
 			{
 				Console.Error("Failed to allocate %dx%d texture for target copy to source", new_size.x, new_size.y);
-				delete src;
-				return nullptr;
+				return fail();
 			}
 
 			src->m_shared_texture = false;
 			src->m_target_direct = false;
-			m_target_memory_usage += dTex->GetMemUsage();
+			m_source_memory_usage += dTex->GetMemUsage();
 			src->m_texture = dTex;
 
-			if (use_texture)
-			{
-				if (dst->m_rt_alpha_scale)
-				{
-					const GSVector4 sRectF = GSVector4(sRect) / GSVector4(1, 1, sTex->GetWidth(), sTex->GetHeight());
-					g_gs_device->StretchRect(
-						sTex, sRectF, dTex, GSVector4(destX, destY, sRect.width(), sRect.height()), ShaderConvert::RTA_DECORRECTION, Nearest);
-				}
-				else
-					g_gs_device->CopyRect(sTex, dTex, sRect, destX, destY);
-
-#ifdef PCSX2_DEVBUILD
-				if (GSConfig.UseDebugDevice)
-				{
-					src->m_texture->SetDebugName(TinyString::from_format("{}x{} copy of 0x{:X} {}", new_size.x, new_size.y,
-						static_cast<u32>(TEX0.TBP0), GSUtil::GetPSMName(TEX0.PSM)));
-				}
-#endif
-			}
-			else if (!source_rect_empty)
+			if (!source_rect_empty)
 			{
 				if (is_8bits)
 				{
@@ -7989,8 +7628,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 					{
 						if (!dst->UnscaleRTAlpha())
 						{
-							delete src;
-							return nullptr;
+							return fail();
 						}
 						sTex = dst->m_texture;
 					}
@@ -7998,8 +7636,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 					const u32 destination_tbw = (dst->m_TEX0.TBP0 == TEX0.TBP0) ? (std::max<u32>(TEX0.TBW, 1u) * 64) : std::max<u32>(dst->m_TEX0.TBW, 1u) * 128;
 					if (!GSConfig.UserHacks_NativePaletteDraw && dst->GetScale() > 1.0f)
 					{
-						GSTexture::Usage usage = use_texture ? GSTexture::Texture : dst->m_texture->GetUsage();
-						GSTexture* tmpTex = g_gs_device->FetchSurface(usage, dst->m_unscaled_size, 1, dst->m_texture->GetFormat(), false, PreferReusedLabelledTexture());
+						GSTexture* tmpTex = g_gs_device->FetchSurface(dst->m_texture->GetUsage(), dst->m_unscaled_size, 1, dst->m_texture->GetFormat(), false, PreferReusedLabelledTexture());
 
 						const GSVector4 dRect = GSVector4(GSVector4i::loadh(dst->m_unscaled_size));
 
@@ -8039,11 +7676,8 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 				}
 				else
 				{
-					if (dst->m_rt_alpha_scale && shader.Shader() == ShaderConvert::COPY)
-						shader = ShaderConvert::RTA_DECORRECTION;
-
 					const GSVector4 sRectF = GSVector4(sRect) / GSVector4(1, 1, sTex->GetWidth(), sTex->GetHeight());
-					g_gs_device->StretchRect(sTex, sRectF, dTex, GSVector4(destX, destY, new_size.x, new_size.y), shader, Nearest);
+					g_gs_device->StretchRect(sTex, sRectF, dTex, GSVector4(0, 0, new_size.x, new_size.y), shader, Nearest);
 				}
 
 #ifdef PCSX2_DEVBUILD
@@ -8159,8 +7793,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 			if (!src->m_texture) [[unlikely]]
 			{
 				Console.Error("Failed to allocate %dx%d paltex texture", tw, th);
-				delete src;
-				return nullptr;
+				return fail();
 			}
 
 			m_source_memory_usage += src->m_texture->GetMemUsage();
@@ -8175,8 +7808,7 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 			if (!src->m_texture) [[unlikely]]
 			{
 				Console.Error("Failed to allocate %dx%d source texture", tw, th);
-				delete src;
-				return nullptr;
+				return fail();
 			}
 
 			m_source_memory_usage += src->m_texture->GetMemUsage();
@@ -8636,7 +8268,6 @@ GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0
 		request.key = key;
 		request.TEXA = TEXA;
 		request.region = region;
-		request.mipmap = (lod != nullptr);
 		request.cpu_mips = (lod != nullptr && !GSConfig.HWMipmap);
 
 		// The levels the native path would upload: the base, plus the guest mips when the lod range
@@ -8765,7 +8396,7 @@ GSTexture* GSTextureCache::GetNativeTexture(const Source* s)
 GSTextureCache::HashCacheMap::iterator GSTextureCache::RemoveFromHashCache(HashCacheMap::iterator it)
 {
 	HashCacheEntry& e = it->second;
-	const u32 mem_usage = e.texture->GetMemUsage();
+	const u64 mem_usage = e.texture->GetMemUsage();
 	if (e.is_replacement)
 		m_hash_cache_replacement_memory_usage -= mem_usage;
 	else
@@ -9128,12 +8759,6 @@ GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i&
 	if (!PrepareDownloadTexture(drc.z, drc.w, fmt, dltex))
 		return ReadIssue::None;
 
-	// PrepareDownloadTexture() reports success even when CreateDownloadTexture() returned
-	// null (it null-checks the pointer-to-unique_ptr, not the unique_ptr). Don't let that
-	// put a null texture into the pending queue, where Poll() would dereference it.
-	if (!dltex->get())
-		return ReadIssue::None;
-
 	g_gs_device->FlushBeforeReadback();
 
 	if (direct_read)
@@ -9455,17 +9080,9 @@ GSTextureCache::Source::~Source()
 	// to recycle.
 	if (!m_shared_texture && !m_from_hash_cache && m_texture)
 	{
-		if (m_from_target)
-			g_texture_cache->m_target_memory_usage -= m_texture->GetMemUsage();
-		else
-			g_texture_cache->m_source_memory_usage -= m_texture->GetMemUsage();
+		g_texture_cache->m_source_memory_usage -= m_texture->GetMemUsage();
 		g_gs_device->Recycle(m_texture);
 	}
-}
-
-bool GSTextureCache::Source::IsPaletteFormat() const
-{
-	return (GSLocalMemory::m_psm[m_TEX0.PSM].pal > 0);
 }
 
 void GSTextureCache::Source::SetPages()
@@ -10279,9 +9896,16 @@ bool GSTextureCache::Target::ResizeTexture(int new_unscaled_width, int new_unsca
 		g_texture_cache->m_target_memory_usage = (g_texture_cache->m_target_memory_usage - m_texture->GetMemUsage()) + tex->GetMemUsage();
 
 		if (recycle_old)
+		{
 			g_gs_device->Recycle(m_texture);
+		}
 		else
+		{
+			// Copying the old texture draws whatever the device holds back. Passing a clear on copies nothing, so a held
+			// draw may still sample the old texture.
+			g_gs_device->FlushDeferredDrawsFor(m_texture);
 			delete m_texture;
+		}
 	}
 	else
 		g_texture_cache->m_target_memory_usage += tex->GetMemUsage();
@@ -10471,15 +10095,6 @@ void GSTextureCache::AttachPaletteToSource(Source* s, GSTexture* gpu_clut)
 	s->m_alpha_minmax.second = 255;
 }
 
-GSTextureCache::SurfaceOffset GSTextureCache::ComputeSurfaceOffset(const GSOffset& off, const GSVector4i& r, const Target* t)
-{
-	// Computes offset from Target to offset+rectangle in Target coords.
-	if (!t)
-		return {false};
-	const SurfaceOffset so = ComputeSurfaceOffset(off.bp(), off.bw(), off.psm(), r, t);
-	return so;
-}
-
 GSTextureCache::SurfaceOffset GSTextureCache::ComputeSurfaceOffset(const uint32_t bp, const uint32_t bw, const uint32_t psm, const GSVector4i& r, const Target* t)
 {
 	// Computes offset from Target to bp+bw+psm+r in Target coords.
@@ -10549,9 +10164,7 @@ GSTextureCache::SurfaceOffset GSTextureCache::ComputeSurfaceOffset(const Surface
 	if (a_el.bp >= b_el.bp)
 	{
 		// A starts after B, search <x,y> offset from B to A in B coords.
-		const u32 b_bw = b_psm_s.trbpp > 8 ? std::max(1U, b_el.bw) : std::max(1U, b_el.bw / 2);
-		const int y_page_offset = std::max(b_rect.y, static_cast<int>((((a_el.bp >= b_el.bp) >> 5) / b_bw) * b_psm_s.pgs.y));
-		for (b2a_offset.y = y_page_offset; b2a_offset.y < b_rect.w; b2a_offset.y += dy)
+		for (b2a_offset.y = b_rect.y; b2a_offset.y < b_rect.w; b2a_offset.y += dy)
 		{
 			for (b2a_offset.x = b_rect.x; b2a_offset.x < b_rect.z; b2a_offset.x += dx)
 			{
@@ -10939,21 +10552,10 @@ void GSTextureCache::PaletteMap::Clear()
 
 std::size_t GSTextureCache::SurfaceOffsetKeyHash::operator()(const GSTextureCache::SurfaceOffsetKey& key) const
 {
-	std::hash<u32> hash_fn_u32;
-	std::hash<int> hash_fn_int;
-	std::hash<size_t> hash_fn_szt;
-	size_t hash = 0x9e3779b9;
+	std::size_t h = 0;
 	for (const SurfaceOffsetKeyElem& elem : key.elems)
-	{
-		hash = hash ^ hash_fn_u32(elem.bp) << 1;
-		hash = hash ^ hash_fn_u32(elem.bw) << 1;
-		hash = hash ^ hash_fn_u32(elem.psm) << 1;
-		hash = hash ^ hash_fn_int(elem.rect.x) << 1;
-		hash = hash ^ hash_fn_int(elem.rect.y) << 1;
-		hash = hash ^ hash_fn_int(elem.rect.z) << 1;
-		hash = hash ^ hash_fn_int(elem.rect.w) << 1;
-	}
-	return hash_fn_szt(hash);
+		HashCombine(h, elem.bp, elem.bw, elem.psm, elem.rect.x, elem.rect.y, elem.rect.z, elem.rect.w);
+	return h;
 }
 
 bool GSTextureCache::SurfaceOffsetKeyEqual::operator()(const GSTextureCache::SurfaceOffsetKey& lhs, const GSTextureCache::SurfaceOffsetKey& rhs) const
@@ -10998,13 +10600,6 @@ GSVector4i GSTextureCache::SourceRegion::GetRect(int tw, int th) const
 	return GSVector4i(HasX() ? GetMinX() : 0, HasY() ? GetMinY() : 0, HasX() ? GetMaxX() : tw, HasY() ? GetMaxY() : th);
 }
 
-GSVector4i GSTextureCache::SourceRegion::GetOffset(int tw, int th) const
-{
-	const int xoffs = (GetMaxX() > tw) ? GetMinX() : 0;
-	const int yoffs = (GetMaxY() > th) ? GetMinY() : 0;
-	return GSVector4i(xoffs, yoffs, xoffs, yoffs);
-}
-
 GSTextureCache::SourceRegion GSTextureCache::SourceRegion::AdjustForMipmap(u32 level) const
 {
 	// Texture levels must be at least one pixel wide/high.
@@ -11022,12 +10617,6 @@ GSTextureCache::SourceRegion GSTextureCache::SourceRegion::AdjustForMipmap(u32 l
 		ret.SetY(new_miny, new_maxy);
 	}
 	return ret;
-}
-
-void GSTextureCache::SourceRegion::AdjustTEX0(GIFRegTEX0* TEX0) const
-{
-	const GSOffset offset(GSLocalMemory::m_psm[TEX0->PSM].info, TEX0->TBP0, TEX0->TBW, TEX0->PSM);
-	TEX0->TBP0 += offset.bn(GetMinX(), GetMinY());
 }
 
 GSTextureCache::SourceRegion GSTextureCache::SourceRegion::Create(GIFRegTEX0 TEX0, GIFRegCLAMP CLAMP)
@@ -11365,10 +10954,6 @@ void GSTextureCache::PreloadTexture(const GIFRegTEX0& TEX0, const GIFRegTEXA& TE
 	{
 		rtx(mem, off, block_rect, map.bits, map.pitch, TEXA);
 		tex->Unmap();
-
-		// Temporary, can't read the texture here so we need to come up with a smarter solution, but this will get around it being broken.
-		if (alpha_minmax)
-			*alpha_minmax = std::make_pair<u8, u8>(0, 255);
 	}
 	else
 	{

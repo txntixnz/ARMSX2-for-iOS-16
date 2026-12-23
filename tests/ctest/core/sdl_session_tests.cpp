@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
+// SPDX-License-Identifier: GPL-3.0+
+
+// What the SDL frontend decides about a start, a stop and its settings.
+
+#include <gtest/gtest.h>
+
+#include "pcsx2-sdl/Session.h"
+
+#include "CDVD/CDVDcommon.h"
+#include "Config.h"
+#include "VMManager.h"
+
+#include "common/MemorySettingsInterface.h"
+
+#include <string>
+
+using SDLFrontend::StartMode;
+
+TEST(SDLSession, ADiscOrTheBiosOnTheCommandLineBoots)
+{
+	VMBootParameters disc;
+	disc.filename = "game.chd";
+	EXPECT_EQ(SDLFrontend::ChooseStart(disc, true), StartMode::Boot);
+	EXPECT_EQ(SDLFrontend::ChooseStart(disc, false), StartMode::Boot);
+
+	VMBootParameters bios;
+	bios.source_type = CDVD_SourceType::NoDisc;
+	EXPECT_EQ(SDLFrontend::ChooseStart(bios, true), StartMode::Boot);
+}
+
+TEST(SDLSession, NothingToBootOpensBigPictureUnlessItIsOff)
+{
+	EXPECT_EQ(SDLFrontend::ChooseStart(VMBootParameters(), true), StartMode::BigPicture);
+	EXPECT_EQ(SDLFrontend::ChooseStart(VMBootParameters(), false), StartMode::Nothing);
+}
+
+// Big Picture's "Exit And Save State", with EmuCore/SaveStateOnShutdown off as it is by default.
+TEST(SDLSession, AStopThatAsksForAStateSavesOne)
+{
+	SDLFrontend::StopRequest stop;
+	stop.Ask(true);
+	EXPECT_TRUE(stop.Take(false));
+}
+
+// "Exit Without Saving", or a game that turns the console off.
+TEST(SDLSession, AStopThatAsksForNoStateSavesNoneEvenWithTheSettingOn)
+{
+	SDLFrontend::StopRequest stop;
+	stop.Ask(false);
+	EXPECT_FALSE(stop.Take(true));
+}
+
+// SIGTERM, which is how a firmware closes the emulator, and the Quit Application hotkey.
+TEST(SDLSession, QuittingTheProgramFollowsTheSetting)
+{
+	SDLFrontend::StopRequest stop;
+	EXPECT_TRUE(stop.Take(true));
+	EXPECT_FALSE(stop.Take(false));
+}
+
+TEST(SDLSession, TheFirstAnswerCountsAndLastsForOneStop)
+{
+	SDLFrontend::StopRequest stop;
+	stop.Ask(true);
+	stop.Ask(false);
+	EXPECT_TRUE(stop.Take(false));
+	EXPECT_FALSE(stop.Take(false));
+
+	stop.Ask(false);
+	EXPECT_FALSE(stop.Take(true));
+	EXPECT_TRUE(stop.Take(true));
+}
+
+// A firmware starts a game with its disc path. The state that "Exit And Save State" left is offered on the next start.
+TEST(SDLSession, OnlyADiscStartedWithoutAStateAsksToResume)
+{
+	VMBootParameters params;
+	EXPECT_FALSE(SDLFrontend::AsksToResume(params));
+
+	params.filename = "game.chd";
+	EXPECT_TRUE(SDLFrontend::AsksToResume(params));
+
+	params.save_state = "chosen.p2s";
+	EXPECT_FALSE(SDLFrontend::AsksToResume(params));
+
+	params.save_state.clear();
+	params.source_type = CDVD_SourceType::NoDisc;
+	EXPECT_FALSE(SDLFrontend::AsksToResume(params));
+}
+
+// Big Picture's Reset Settings asks for the core group.
+TEST(SDLSession, ResettingTheSettingsRestoresTheDefaults)
+{
+	MemorySettingsInterface si;
+	VMManager::SetDefaultSettings(si, true, true, true, true, true);
+	const float default_scale = si.GetFloatValue("EmuCore/GS", "upscale_multiplier", -1.0f);
+	ASSERT_NE(default_scale, 4.0f);
+	si.SetFloatValue("EmuCore/GS", "upscale_multiplier", 4.0f);
+
+	SDLFrontend::ResetSettings(si, false, true, false, false, false);
+	EXPECT_EQ(si.GetFloatValue("EmuCore/GS", "upscale_multiplier", -1.0f), default_scale);
+}
+
+TEST(SDLSession, AResetLeavesTheGroupsThatWereNotAskedFor)
+{
+	MemorySettingsInterface si;
+	VMManager::SetDefaultSettings(si, true, true, true, true, true);
+	si.SetStringValue("Pad1", "Cross", "SDL-0/FaceEast");
+	si.SetStringValue("Hotkeys", "OpenPauseMenu", "SDL-0/Guide");
+	si.SetBoolValue("UI", "StartBigPictureMode", false);
+	si.SetStringValue("Folders", "Savestates", "/roms/states");
+
+	SDLFrontend::ResetSettings(si, false, true, false, false, false);
+	EXPECT_EQ(si.GetStringValue("Pad1", "Cross", ""), "SDL-0/FaceEast");
+	EXPECT_EQ(si.GetStringValue("Hotkeys", "OpenPauseMenu", ""), "SDL-0/Guide");
+	EXPECT_FALSE(si.GetBoolValue("UI", "StartBigPictureMode", true));
+	EXPECT_EQ(si.GetStringValue("Folders", "Savestates", ""), "/roms/states");
+}
+
+// EmuCore/GS FullscreenMode is a display mode such as "1280x720@60", or empty for the display's own.
+TEST(SDLSession, AFreshConfigurationNamesNoDisplayMode)
+{
+	MemorySettingsInterface si;
+	VMManager::SetDefaultSettings(si, true, true, true, true, true);
+	SDLFrontend::ApplyFrontendSettings(si);
+	EXPECT_EQ(si.GetStringValue("EmuCore/GS", "FullscreenMode", ""), "");
+}
+
+// Pads reach the game and the menus only through SDL here.
+TEST(SDLSession, SdlInputIsAlwaysOn)
+{
+	MemorySettingsInterface si;
+	si.SetBoolValue("InputSources", "SDL", false);
+	SDLFrontend::ApplyFrontendSettings(si);
+	EXPECT_TRUE(si.GetBoolValue("InputSources", "SDL", false));
+}
+
+TEST(SDLSession, AResetOfTheControllersKeepsSdlInput)
+{
+	MemorySettingsInterface si;
+	si.SetBoolValue("InputSources", "SDL", false);
+	SDLFrontend::ResetSettings(si, false, false, true, false, false);
+	EXPECT_TRUE(si.GetBoolValue("InputSources", "SDL", false));
+}
+
+// A state holds no disc, so it cannot start a game alone. Opening Big Picture would drop the state without a word.
+TEST(SDLSession, AStateFileWithoutADiscStartsNothing)
+{
+	VMBootParameters params;
+	params.save_state = "resume.p2s";
+	EXPECT_NE(SDLFrontend::ChooseStart(params, true), StartMode::BigPicture);
+	EXPECT_NE(SDLFrontend::ChooseStart(params, true), StartMode::Boot);
+
+	params.filename = "game.chd";
+	EXPECT_EQ(SDLFrontend::ChooseStart(params, true), StartMode::Boot);
+	params.filename.clear();
+	params.source_type = CDVD_SourceType::NoDisc;
+	EXPECT_EQ(SDLFrontend::ChooseStart(params, true), StartMode::Boot);
+}

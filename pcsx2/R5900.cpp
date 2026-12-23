@@ -14,6 +14,7 @@
 #include "VUmicro.h"
 #include "COP0.h"
 #include "MTVU.h"
+#include "SaveState.h"
 #include "VMManager.h"
 
 #include "Hardware.h"
@@ -109,6 +110,7 @@ void cpuReset()
 	g_osdsys_str = 0;
 
 	CBreakPoints::ClearSkipFirst();
+	SaveState_OnMachineReset();
 }
 
 // Taking an exception costs an SCPH-30001 9 cycles more than the table charges
@@ -320,6 +322,13 @@ static __fi bool _cpuTestInterrupts()
 	if (!dmacRegs.ctrl.DMAE || (psHu8(DMAC_ENABLER+2) & 1))
 	{
 		//Console.Write("DMAC Disabled or suspended");
+
+		// VIF1 takes what its FIFO holds without the DMAC. If D1 has been started its data follows, so that waits for the DMAC.
+		if (vif1FifoWords() != 0 && !vif1ch.chcr.STR)
+		{
+			TESTINT(VU_MTVU_BUSY, MTVUInterrupt);
+			TESTINT(VIF_VU1_FINISH, vif1VUFinish);
+		}
 		return false;
 	}
 

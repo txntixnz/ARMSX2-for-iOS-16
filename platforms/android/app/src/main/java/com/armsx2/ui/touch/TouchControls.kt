@@ -12,6 +12,7 @@ import kr.co.iefriends.pcsx2.NativeApp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.zip.CRC32
 import androidx.core.content.edit
 
 /**
@@ -920,6 +921,11 @@ object TouchControls {
         load()
     }
 
+    /** Put [profile]'s layout for the orientation on screen on the controls. */
+    private fun showLayoutOf(profile: TouchProfile) {
+        activeLayout.value = profile.layoutFor(portrait.value).copy()
+    }
+
     private fun load() {
         val raw = MainActivityRuntime.prefs.getString(KEY_PROFILES, null)
         val list = mutableListOf<TouchProfile>()
@@ -935,7 +941,7 @@ object TouchControls {
         // Merge in portable profiles from <DataRoot>/inputprofiles/ that aren't
         // already in prefs — lets profiles survive a data-folder move (the user's
         // pain point) and be shared/hand-dropped. Prefs stays the live source.
-        importFolderProfilesInto(list)
+        profilesDir()?.let { importFolderProfilesInto(it, list) }
         if (list.isEmpty()) {
             list.add(TouchProfile("Default", TouchLayout.default()))
         }
@@ -945,7 +951,7 @@ object TouchControls {
         val active = MainActivityRuntime.prefs.getString(KEY_ACTIVE, list.first().name) ?: list.first().name
         activeProfileName.value = active
         val match = list.firstOrNull { it.name == active } ?: list.first()
-        activeLayout.value = match.layoutFor(portrait.value).copy()
+        showLayoutOf(match)
         opacity.floatValue = MainActivityRuntime.prefs.getFloat(KEY_OPACITY, 0.55f).coerceIn(0.0f, 1.0f)
         pressurePercent.intValue = MainActivityRuntime.prefs.getInt(KEY_PRESSURE_PERCENT, 50).coerceIn(5, 95)
         stickTravelPercent.intValue = MainActivityRuntime.prefs.getInt(KEY_STICK_TRAVEL, 100)
@@ -1087,7 +1093,7 @@ object TouchControls {
                 .putInt(KEY_TOUCH_PLAYER, touchPlayer.intValue)
                 .putBoolean(KEY_PAUSE_TAP_REVEAL, pauseTapToReveal.value)
         }
-        syncFolder()
+        profilesDir()?.let(::syncFolder)
     }
 
     /** Set the on-screen controls visibility mode (see [visibilityMode]). */
@@ -1137,12 +1143,6 @@ object TouchControls {
         noteTouchInteraction()
     }
 
-    /** Commit the live edit. When a game is running, store the edited layout as
-     *  that game's OWN per-serial layout (touch.layout.game.<serial>) so it is
-     *  isolated from every other game and from the shared profiles — this is what
-     *  stops one game's edit from bleeding into the next. When no game is running
-     *  (library/global edit), fall back to overwriting the active profile so the
-     *  global Default still reflects the edit. */
     /** Re-read the active PROFILE for the current orientation.
      *
      *  The in-game path re-applies on rotate via applyForSerial, but that only runs while a VM is
@@ -1150,10 +1150,24 @@ object TouchControls {
      *  the screen opened, and rotating showed the wrong one. */
     fun applyActiveProfileForOrientation() {
         val match = profiles.firstOrNull { it.name == activeProfileName.value } ?: return
-        activeLayout.value = match.layoutFor(portrait.value).copy()
+        showLayoutOf(match)
         selectedButton.value = null
     }
 
+    /** [profile] with the live layout as its layout for the orientation on screen. The other one stays,
+     *  or becomes its default with [resetBoth]. */
+    private fun withLiveLayout(profile: TouchProfile, resetBoth: Boolean): TouchProfile {
+        val other = !portrait.value
+        val kept = if (resetBoth) profile.withLayoutFor(other, TouchLayout.defaultFor(other)) else profile
+        return kept.withLayoutFor(portrait.value, activeLayout.value.copy())
+    }
+
+    /** Commit the live edit. When a game is running, store the edited layout as
+     *  that game's OWN per-serial layout (touch.layout.game.<serial>) so it is
+     *  isolated from every other game and from the shared profiles — this is what
+     *  stops one game's edit from bleeding into the next. When no game is running
+     *  (library/global edit), fall back to overwriting the active profile so the
+     *  global Default still reflects the edit. */
     fun saveLiveLayoutToActive() {
         val resetBoth = resetBothPending
         resetBothPending = false
@@ -1208,13 +1222,7 @@ object TouchControls {
             // active profile.
             val idx = profiles.indexOfFirst { it.name == activeProfileName.value }
             if (idx >= 0) {
-                // Only the orientation currently being edited. Writing .copy(layout = ...) here
-                // unconditionally is what made landscape and portrait clobber each other.
-                val profile = if (resetBoth) profiles[idx]
-                    .withLayoutFor(false, TouchLayout.defaultFor(false))
-                    .withLayoutFor(true, TouchLayout.defaultFor(true))
-                else profiles[idx]
-                profiles[idx] = profile.withLayoutFor(portrait.value, activeLayout.value.copy())
+                profiles[idx] = withLiveLayout(profiles[idx], resetBoth)
                 persist()
             }
         }
@@ -1222,12 +1230,16 @@ object TouchControls {
     }
 
     /** Persist the live edit state under a new profile name. If the name
-     *  collides, the existing profile is overwritten. Switches to the new
-     *  profile. */
+     *  collides, the existing profile's layout for the orientation on screen is
+     *  overwritten; a new profile takes the other orientation's from the one in
+     *  use. Switches to the new profile. */
     fun saveAsNewProfile(name: String) {
         val trimmed = name.trim().ifEmpty { return }
-        val newProf = TouchProfile(trimmed, activeLayout.value.copy())
         val existing = profiles.indexOfFirst { it.name == trimmed }
+        val base = profiles.getOrNull(existing)
+            ?: profiles.firstOrNull { it.name == activeProfileName.value }?.copy(name = trimmed)
+            ?: TouchProfile(trimmed, TouchLayout.default())
+        val newProf = withLiveLayout(base, resetBothPending)
         if (existing >= 0) profiles[existing] = newProf
         else profiles.add(newProf)
         activeProfileName.value = trimmed
@@ -1245,7 +1257,7 @@ object TouchControls {
     fun switchProfile(name: String) {
         val match = profiles.firstOrNull { it.name == name } ?: return
         activeProfileName.value = name
-        activeLayout.value = match.layout.copy()
+        showLayoutOf(match)
         // When a game is running, remember this profile FOR that game so it
         // auto-applies on the next boot (per-game tier). With no game (library),
         // it's just the global default, persisted via KEY_ACTIVE in persist().
@@ -1265,7 +1277,7 @@ object TouchControls {
         if (activeProfileName.value == name) {
             val fallback = profiles.first()
             activeProfileName.value = fallback.name
-            activeLayout.value = fallback.layout.copy()
+            showLayoutOf(fallback)
         }
         // Drop any per-game overrides that pointed at the deleted profile.
         clearGameOverridesFor(name)
@@ -1352,7 +1364,7 @@ object TouchControls {
             val match = profiles.firstOrNull { it.name == name }
             if (match != null) {
                 activeProfileName.value = name
-                activeLayout.value = match.layout.copy()
+                showLayoutOf(match)
                 return
             }
         }
@@ -1362,10 +1374,10 @@ object TouchControls {
         val def = profiles.firstOrNull { it.name == "Default" } ?: profiles.firstOrNull()
         if (def != null) {
             activeProfileName.value = def.name
-            activeLayout.value = def.layout.copy()
+            showLayoutOf(def)
         } else {
             activeProfileName.value = "Default"
-            activeLayout.value = TouchLayout.default()
+            activeLayout.value = TouchLayout.defaultFor(portrait.value)
         }
     }
 
@@ -1403,36 +1415,41 @@ object TouchControls {
      *  which mirror into the same folder under a different suffix. */
     private fun profilesDir(): File? = MainActivityRuntime.inputProfilesDir()
 
-    private fun fileNameFor(name: String): String =
-        name.replace(Regex("[^A-Za-z0-9 _.-]"), "_") + PROFILE_FILE_SUFFIX
+    /** The file name of a profile's copy: its name, with an underscore for every letter a file system might
+     *  not take, and a hash of the whole name. Names alike but for such letters, or for upper and lower case,
+     *  get a file each. */
+    private fun fileNameFor(name: String): String {
+        val hash = CRC32().apply { update(name.toByteArray()) }.value.toString(16)
+        return name.replace(Regex("[^A-Za-z0-9 _.-]"), "_") + "-" + hash + PROFILE_FILE_SUFFIX
+    }
 
-    /** Mirror the in-memory profiles to the portable folder: write each one and
-     *  delete orphaned files (covers delete/rename). Best-effort. */
-    private fun syncFolder() {
-        val dir = profilesDir() ?: return
+    /** The profile in [file], or null when it does not hold one. */
+    private fun readCopy(file: File): TouchProfile? =
+        runCatching { TouchProfile.fromJson(JSONObject(file.readText())) }.getOrNull()
+
+    /** Mirror the in-memory profiles to the portable folder [dir]: write each one and
+     *  delete orphaned files (covers delete/rename). A file that cannot be read, such
+     *  as one with a slip in it from editing by hand, was never taken in, so it stays.
+     *  Best-effort. */
+    internal fun syncFolder(dir: File) {
         runCatching {
             val want = HashMap<String, TouchProfile>()
             for (p in profiles) want[fileNameFor(p.name)] = p
             for ((fn, p) in want) File(dir, fn).writeText(p.toJson().toString())
             dir.listFiles { f -> f.name.endsWith(PROFILE_FILE_SUFFIX) }?.forEach { f ->
-                if (f.name !in want) runCatching { f.delete() }
+                if (f.name !in want && readCopy(f) != null) runCatching { f.delete() }
             }
         }
     }
 
-    /** Add portable folder profiles not already present (by name) into [list]. */
-    private fun importFolderProfilesInto(list: MutableList<TouchProfile>) {
-        val dir = profilesDir() ?: return
+    /** Add the profiles in the portable folder [dir] not already present (by name) into [list]. */
+    internal fun importFolderProfilesInto(dir: File, list: MutableList<TouchProfile>) {
         runCatching {
             val have = list.map { it.name }.toHashSet()
             dir.listFiles { f -> f.name.endsWith(PROFILE_FILE_SUFFIX) }
                 ?.sortedBy { it.name }
-                ?.forEach { f ->
-                    runCatching {
-                        val prof = TouchProfile.fromJson(JSONObject(f.readText()))
-                        if (prof.name !in have) { list.add(prof); have.add(prof.name) }
-                    }
-                }
+                ?.mapNotNull(::readCopy)
+                ?.forEach { prof -> if (have.add(prof.name)) list.add(prof) }
         }
     }
 

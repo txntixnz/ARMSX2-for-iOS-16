@@ -1553,7 +1553,12 @@ std::string QtHost::GetRuntimeDownloadedResourceURL(std::string_view name)
 
 void QtHost::NoteGameSettingEdited(SettingsInterface* sif, const char* section, const char* key)
 {
-	AutoTune::DisableForManualChange(*sif, section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+	AutoTune::NoteManualEdit(*static_cast<INISettingsInterface*>(sif), section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+}
+
+bool QtHost::RereadGameSettings(SettingsInterface* sif)
+{
+	return static_cast<INISettingsInterface*>(sif)->Reload();
 }
 
 bool QtHost::SaveGameSettings(SettingsInterface* sif, bool delete_if_empty)
@@ -2551,7 +2556,13 @@ int main(int argc, char* argv[])
 	if (!s_batch_mode)
 		g_main_window->refreshGameList(false, false);
 	else
+	{
 		GameList::Refresh(false, true);
+
+		// Big Picture looks for missing covers when no game runs. With a game to boot, that is only as the program ends.
+		if (!autoboot)
+			FullscreenUI::OnGameListRefreshed();
+	}
 
 	// Don't bother showing the window in no-gui mode.
 	if (!s_nogui_mode)

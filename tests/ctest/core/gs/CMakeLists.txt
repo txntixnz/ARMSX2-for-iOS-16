@@ -90,6 +90,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_copy_run_tests.cpp
 	gs_deferred_scratch_copy_tests.cpp
 	gs_native_scaling_region_copy_tests.cpp
+	gs_stretch_rect_tests.cpp
 	gs_alpha_known_bits_tests.cpp
 	gs_alpha_known_rects_tests.cpp
 	gs_alpha_known_rects_draw_tests.cpp
@@ -126,6 +127,8 @@ add_pcsx2_test(gs_vertex_tests
 	gs_depth_format_move_tests.cpp
 	gs_frame_depth_same_address_tests.cpp
 	gs_shared_address_target_tests.cpp
+	gs_stale_target_walk_tests.cpp
+	gs_allocation_failure_tests.cpp
 	gs_preload_target_source_tests.cpp
 	gs_target_update_tests.cpp
 	gs_target_rebase_tests.cpp
@@ -137,6 +140,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_point_safe_features_tests.cpp
 	gs_field_shift_detector_tests.cpp
 	gs_device_loss_tests.cpp
+	gs_device_textures_tests.cpp
 	gs_channel_shuffle_cover_tests.cpp
 	gs_depth_shuffle_tests.cpp
 	gs_sw_palette_block_copy_tests.cpp
@@ -150,6 +154,8 @@ add_pcsx2_test(gs_vertex_tests
 	gs_vk_cache_stamp_tests.cpp
 	gs_hash_cache_inject_tests.cpp
 	gs_hash_cache_limits_tests.cpp
+	gs_texture_memory_tests.cpp
+	gs_surface_offset_key_tests.cpp
 	gs_xxh_block_hasher_tests.cpp
 	gs_texture_replacement_loader_tests.cpp
 	gs_texture_replacement_worker_tests.cpp

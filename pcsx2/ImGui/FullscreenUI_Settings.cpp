@@ -559,7 +559,8 @@ void FullscreenUI::DrawIntListSetting(SettingsInterface* bsi, const char* title,
 				(i == static_cast<size_t>(index)));
 		}
 		OpenChoiceDialog(title, false, std::move(cd_options),
-			[game_settings, section, key, option_offset](s32 index, const std::string& title, bool checked) {
+			[game_settings, section = std::string(section), key = std::string(key), option_offset](
+				s32 index, const std::string& title, bool checked) {
 				if (index >= 0)
 				{
 					auto lock = Host::GetSettingsLock();
@@ -567,16 +568,16 @@ void FullscreenUI::DrawIntListSetting(SettingsInterface* bsi, const char* title,
 					if (game_settings)
 					{
 						if (index == 0)
-							bsi->DeleteValue(section, key);
+							bsi->DeleteValue(section.c_str(), key.c_str());
 						else
-							bsi->SetIntValue(section, key, index - 1 + option_offset);
+							bsi->SetIntValue(section.c_str(), key.c_str(), index - 1 + option_offset);
 					}
 					else
 					{
-						bsi->SetIntValue(section, key, index + option_offset);
+						bsi->SetIntValue(section.c_str(), key.c_str(), index + option_offset);
 					}
 
-					SetSettingsChanged(bsi, section, key);
+					SetSettingsChanged(bsi, section.c_str(), key.c_str());
 				}
 
 				CloseChoiceDialog();
@@ -1223,7 +1224,8 @@ void FullscreenUI::DrawStringListSetting(SettingsInterface* bsi, const char* tit
 				(value.has_value() && i == static_cast<size_t>(index)));
 		}
 		OpenChoiceDialog(title, false, std::move(cd_options),
-			[game_settings, section, key, option_values_copy = std::move(option_values_copy)](s32 index, const std::string& title, bool checked) {
+			[game_settings, section = std::string(section), key = std::string(key), option_values_copy = std::move(option_values_copy)](
+				s32 index, const std::string& title, bool checked) {
 				if (index >= 0)
 				{
 					auto lock = Host::GetSettingsLock();
@@ -1231,16 +1233,16 @@ void FullscreenUI::DrawStringListSetting(SettingsInterface* bsi, const char* tit
 					if (game_settings)
 					{
 						if (index == 0)
-							bsi->DeleteValue(section, key);
+							bsi->DeleteValue(section.c_str(), key.c_str());
 						else
-							bsi->SetStringValue(section, key, option_values_copy[index - 1].c_str());
+							bsi->SetStringValue(section.c_str(), key.c_str(), option_values_copy[index - 1].c_str());
 					}
 					else
 					{
-						bsi->SetStringValue(section, key, option_values_copy[index].c_str());
+						bsi->SetStringValue(section.c_str(), key.c_str(), option_values_copy[index].c_str());
 					}
 
-					SetSettingsChanged(bsi, section, key);
+					SetSettingsChanged(bsi, section.c_str(), key.c_str());
 				}
 
 				CloseChoiceDialog();
@@ -1267,7 +1269,8 @@ void FullscreenUI::DrawStringListSetting(SettingsInterface* bsi, const char* tit
 		for (size_t i = 0; i < raw_options.size(); i++)
 			cd_options.emplace_back(raw_options[i].second, (value.has_value() && value.value() == raw_options[i].first));
 		OpenChoiceDialog(title, false, std::move(cd_options),
-			[game_settings, section, key, raw_options = std::move(raw_options)](s32 index, const std::string& title, bool checked) {
+			[game_settings, section = std::string(section), key = std::string(key), raw_options = std::move(raw_options)](
+				s32 index, const std::string& title, bool checked) {
 				if (index >= 0)
 				{
 					auto lock = Host::GetSettingsLock();
@@ -1275,16 +1278,16 @@ void FullscreenUI::DrawStringListSetting(SettingsInterface* bsi, const char* tit
 					if (game_settings)
 					{
 						if (index == 0)
-							bsi->DeleteValue(section, key);
+							bsi->DeleteValue(section.c_str(), key.c_str());
 						else
-							bsi->SetStringValue(section, key, raw_options[index - 1].first.c_str());
+							bsi->SetStringValue(section.c_str(), key.c_str(), raw_options[index - 1].first.c_str());
 					}
 					else
 					{
-						bsi->SetStringValue(section, key, raw_options[index].first.c_str());
+						bsi->SetStringValue(section.c_str(), key.c_str(), raw_options[index].first.c_str());
 					}
 
-					SetSettingsChanged(bsi, section, key);
+					SetSettingsChanged(bsi, section.c_str(), key.c_str());
 				}
 
 				CloseChoiceDialog();
@@ -1337,7 +1340,8 @@ void FullscreenUI::DrawFloatListSetting(SettingsInterface* bsi, const char* titl
 				(value.has_value() && i == static_cast<size_t>(index)));
 		}
 		OpenChoiceDialog(title, false, std::move(cd_options),
-			[game_settings, section, key, option_values](s32 index, const std::string& title, bool checked) {
+			[game_settings, section = std::string(section), key = std::string(key), option_values](
+				s32 index, const std::string& title, bool checked) {
 				if (index >= 0)
 				{
 					auto lock = Host::GetSettingsLock();
@@ -1345,16 +1349,16 @@ void FullscreenUI::DrawFloatListSetting(SettingsInterface* bsi, const char* titl
 					if (game_settings)
 					{
 						if (index == 0)
-							bsi->DeleteValue(section, key);
+							bsi->DeleteValue(section.c_str(), key.c_str());
 						else
-							bsi->SetFloatValue(section, key, option_values[index - 1]);
+							bsi->SetFloatValue(section.c_str(), key.c_str(), option_values[index - 1]);
 					}
 					else
 					{
-						bsi->SetFloatValue(section, key, option_values[index]);
+						bsi->SetFloatValue(section.c_str(), key.c_str(), option_values[index]);
 					}
 
-					SetSettingsChanged(bsi, section, key);
+					SetSettingsChanged(bsi, section.c_str(), key.c_str());
 				}
 
 				CloseChoiceDialog();
@@ -1388,7 +1392,8 @@ void FullscreenUI::DrawEnumSetting(SettingsInterface* bsi, const char* title, co
 				(typed_value.has_value() && i == static_cast<u32>(typed_value.value())));
 		OpenChoiceDialog(
 			title, false, std::move(cd_options),
-			[section, key, to_string_function, game_settings](s32 index, const std::string& title, bool checked) {
+			[section = std::string(section), key = std::string(key), to_string_function, game_settings](
+				s32 index, const std::string& title, bool checked) {
 				if (index >= 0)
 				{
 					auto lock = Host::GetSettingsLock();
@@ -1396,16 +1401,16 @@ void FullscreenUI::DrawEnumSetting(SettingsInterface* bsi, const char* title, co
 					if (game_settings)
 					{
 						if (index == 0)
-							bsi->DeleteValue(section, key);
+							bsi->DeleteValue(section.c_str(), key.c_str());
 						else
-							bsi->SetStringValue(section, key, to_string_function(static_cast<DataType>(index - 1)));
+							bsi->SetStringValue(section.c_str(), key.c_str(), to_string_function(static_cast<DataType>(index - 1)));
 					}
 					else
 					{
-						bsi->SetStringValue(section, key, to_string_function(static_cast<DataType>(index)));
+						bsi->SetStringValue(section.c_str(), key.c_str(), to_string_function(static_cast<DataType>(index)));
 					}
 
-					SetSettingsChanged(bsi, section, key);
+					SetSettingsChanged(bsi, section.c_str(), key.c_str());
 				}
 
 				CloseChoiceDialog();
@@ -1532,7 +1537,8 @@ void FullscreenUI::DrawIPAddressSetting(SettingsInterface* bsi, const char* titl
 			message,
 			"",
 			std::string(FSUI_ICONSTR(ICON_FA_CHECK, "OK")),
-			[bsi, section, key, default_value](std::string text) {
+			[game_settings, section = std::string(section), key = std::string(key), default_value = std::string(default_value)](
+				std::string text) {
 				// Validate and clean up the IP address
 				std::array<int, 4> new_octets = {0, 0, 0, 0};
 				std::istringstream iss(text);
@@ -1547,10 +1553,12 @@ void FullscreenUI::DrawIPAddressSetting(SettingsInterface* bsi, const char* titl
 				char ip_str[16];
 				std::snprintf(ip_str, sizeof(ip_str), "%d.%d.%d.%d", new_octets[0], new_octets[1], new_octets[2], new_octets[3]);
 
-				if (IsEditingGameSettings(bsi) && strcmp(ip_str, default_value) == 0)
-					bsi->DeleteValue(section, key);
+				auto lock = Host::GetSettingsLock();
+				SettingsInterface* bsi = GetEditingSettingsInterface(game_settings);
+				if (IsEditingGameSettings(bsi) && default_value == ip_str)
+					bsi->DeleteValue(section.c_str(), key.c_str());
 				else
-					bsi->SetStringValue(section, key, ip_str);
+					bsi->SetStringValue(section.c_str(), key.c_str(), ip_str);
 				SetSettingsChanged(bsi);
 			},
 			ip_str_value,
@@ -1680,7 +1688,7 @@ void FullscreenUI::SwitchToGameSettings(const std::string_view serial, u32 crc)
 	s_game_settings_entry.reset();
 	s_game_settings_serial = serial;
 	s_game_settings_crc = crc;
-	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::GetGameSettingsPath(serial, crc));
+	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::FindGameSettingsPath(serial, crc));
 	s_game_settings_interface->Load();
 	RefreshGameAutoTuneLines();
 	PopulatePatchesAndCheatsList(serial, crc);
@@ -2185,6 +2193,11 @@ void FullscreenUI::DrawSummarySettingsPage()
 								const GameList::Entry* entry = GameList::GetEntryForPath(s_game_settings_entry->path.c_str());
 								if (entry)
 									*s_game_settings_entry = *entry;
+							}
+							else
+							{
+								ShowToast(ICON_FA_TRIANGLE_EXCLAMATION,
+									FSUI_STR("Disc path saved. The disc cannot be read right now; the game list will show its serial after the next scan."));
 							}
 						}
 					}
@@ -3480,7 +3493,7 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 
 		if (!IsEditingGameSettings(bsi))
 		{
-			DrawFolderSetting(bsi, FSUI_ICONSTR(ICON_FA_FOLDER_OPEN, "Search Directory"), FSUI_CSTR("Folders"), "Textures", EmuFolders::Textures);
+			DrawFolderSetting(bsi, FSUI_ICONSTR(ICON_FA_FOLDER_OPEN, "Search Directory"), "Folders", "Textures", EmuFolders::Textures);
 		}
 
 		MenuHeading(FSUI_CSTR("Texture Dumping"));
@@ -3769,7 +3782,7 @@ void FullscreenUI::DrawOSDSettingsPage()
 		"OsdShowInputRec", true);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_IMAGES, "Show Texture Replacement Status"),
 		FSUI_CSTR("Shows the status of the number of dumped and loaded texture replacements in the top-right corner of the display."), "EmuCore/GS",
-		"OsdShowTextureReplacements", true);
+		"OsdShowTextureReplacements", false);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_TRIANGLE_EXCLAMATION, "Warn About Unsafe Settings"),
 		FSUI_CSTR("Displays warnings when settings are enabled which may break games."), "EmuCore", "WarnAboutUnsafeSettings", true);
 
@@ -3814,7 +3827,7 @@ void FullscreenUI::DrawAudioSettingsPage()
 	DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_BUCKET, "Buffer Size"),
 		FSUI_CSTR("Determines the amount of audio buffered before being pulled by the host API."),
 		"SPU2/Output", "BufferMS", AudioStreamParameters::DEFAULT_BUFFER_MS, 10, 500, FSUI_CSTR("%d ms"));
-	if (!GetEffectiveBoolSetting(bsi, "Audio", "OutputLatencyMinimal", AudioStreamParameters::DEFAULT_OUTPUT_LATENCY_MINIMAL))
+	if (!GetEffectiveBoolSetting(bsi, "SPU2/Output", "OutputLatencyMinimal", AudioStreamParameters::DEFAULT_OUTPUT_LATENCY_MINIMAL))
 	{
 		DrawIntRangeSetting(
 			bsi, FSUI_ICONSTR(ICON_FA_STOPWATCH_20, "Output Latency"),
@@ -5038,61 +5051,6 @@ void FullscreenUI::DrawAchievementsSettingsPage()
 		FSUI_CSTR(
 			"\"Challenge\" mode for achievements, including leaderboard tracking. Disables save state, cheats, and slowdown functions."),
 		"Achievements", "ChallengeMode", false, enabled);
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_BELL, "Achievement Notifications"),
-		FSUI_CSTR("Displays popup messages on events such as achievement unlocks and leaderboard submissions."), "Achievements",
-		"Notifications", true, enabled);
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LIST_OL, "Leaderboard Notifications"),
-		FSUI_CSTR("Displays popup messages when starting, submitting, or failing a leaderboard challenge."), "Achievements",
-		"LeaderboardNotifications", true, enabled);
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_HEADPHONES, "Sound Effects"),
-		FSUI_CSTR("Plays sound effects for events such as achievement unlocks and leaderboard submissions."), "Achievements",
-		"SoundEffects", true, enabled);
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_PF_HEARTBEAT_ALT, "Enable In-Game Overlays"),
-		FSUI_CSTR("Shows icons in the screen when a challenge/primed achievement is active."), "Achievements",
-		"Overlays", true, enabled);
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_PF_HEARTBEAT_ALT, "Enable In-Game Leaderboard Overlays"),
-		FSUI_CSTR("Shows icons in the screen when leaderboard tracking is active."), "Achievements",
-		"LBOverlays", true, enabled);
-
-	if (enabled)
-	{
-		const char* alignment_options[] = {
-			TRANSLATE_NOOP("FullscreenUI", "Top Left"),
-			TRANSLATE_NOOP("FullscreenUI", "Top Center"),
-			TRANSLATE_NOOP("FullscreenUI", "Top Right"),
-			TRANSLATE_NOOP("FullscreenUI", "Center Left"),
-			TRANSLATE_NOOP("FullscreenUI", "Center"),
-			TRANSLATE_NOOP("FullscreenUI", "Center Right"),
-			TRANSLATE_NOOP("FullscreenUI", "Bottom Left"),
-			TRANSLATE_NOOP("FullscreenUI", "Bottom Center"),
-			TRANSLATE_NOOP("FullscreenUI", "Bottom Right")};
-
-		DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_ALIGN_CENTER, "Overlay Position"),
-			FSUI_CSTR("Determines where achievement/leaderboard overlays are positioned on the screen."), "Achievements", "OverlayPosition",
-			8, alignment_options, std::size(alignment_options), true, 0, enabled);
-
-		const bool notifications_enabled = GetEffectiveBoolSetting(bsi, "Achievements", "Notifications", true) ||
-		                                   GetEffectiveBoolSetting(bsi, "Achievements", "LeaderboardNotifications", true);
-		if (notifications_enabled)
-		{
-			DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_BELL, "Notification Position"),
-				FSUI_CSTR("Determines where achievement/leaderboard notification popups are positioned on the screen."), "Achievements", "NotificationPosition",
-				2, alignment_options, std::size(alignment_options), true, 0, enabled);
-
-			const bool achievement_notifications_enabled = enabled && GetEffectiveBoolSetting(bsi, "Achievements", "Notifications", true);
-			DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_CLOCK, "Unlock Notification Duration"),
-				FSUI_CSTR("Determines the display duration for achievement unlock popups."),
-				"Achievements", "NotificationsDuration", 5, 3, 30, "%d seconds", achievement_notifications_enabled);
-
-			const bool leaderboard_notifications_enabled = enabled && GetEffectiveBoolSetting(bsi, "Achievements", "LeaderboardNotifications", true);
-			DrawIntRangeSetting(bsi, FSUI_ICONSTR(ICON_FA_CLOCK, "Leaderboard Notification Duration"),
-				FSUI_CSTR("Determines the display duration for leaderboard popups."),
-				"Achievements", "LeaderboardsDuration", 10, 3, 30, "%d seconds", leaderboard_notifications_enabled);
-		}
-	}
-	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LOCK, "Encore Mode"),
-		FSUI_CSTR("When enabled, each session will behave as if no achievements have been unlocked."), "Achievements", "EncoreMode", false,
-		enabled);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_EYE, "Spectator Mode"),
 		FSUI_CSTR("When enabled, ARMSX2 will assume all achievements are locked and not send any unlock notifications to the server."),
 		"Achievements", "SpectatorMode", false, enabled);
@@ -5192,6 +5150,7 @@ void FullscreenUI::DrawAchievementsSettingsPage()
 						auto callback = [bsi, key = key](const std::string& path) {
 							if (!path.empty())
 							{
+								auto lock = Host::GetSettingsLock();
 								bsi->SetStringValue("Achievements", key.c_str(), path.c_str());
 								SetSettingsChanged(bsi);
 							}
@@ -5201,7 +5160,9 @@ void FullscreenUI::DrawAchievementsSettingsPage()
 					}
 					else if (index == 1)
 					{
+						auto lock = Host::GetSettingsLock();
 						const TinyString preview_path = bsi->GetTinyStringValue("Achievements", key.c_str(), default_path.c_str());
+						lock.unlock();
 						if (!Common::PlaySoundAsync(preview_path.c_str()))
 						{
 							ShowToast(ICON_FA_TRIANGLE_EXCLAMATION,
@@ -5211,6 +5172,7 @@ void FullscreenUI::DrawAchievementsSettingsPage()
 					}
 					else if (index == 2)
 					{
+						auto lock = Host::GetSettingsLock();
 						if (bsi->ContainsValue("Achievements", key.c_str()))
 						{
 							bsi->DeleteValue("Achievements", key.c_str());
@@ -5246,11 +5208,13 @@ void FullscreenUI::ResetControllerSettings()
 		[](bool result) {
 			if (result)
 			{
+				auto lock = Host::GetSettingsLock();
 				SettingsInterface* dsi = GetEditingSettingsInterface();
 
 				Pad::SetDefaultControllerConfig(*dsi);
 				Pad::SetDefaultHotkeyConfig(*dsi);
 				USB::SetDefaultConfiguration(dsi);
+				SetSettingsChanged(dsi);
 				ShowToast(ICON_FA_CIRCLE_CHECK, FSUI_STR("Controller settings reset to default."));
 			}
 		});
@@ -5507,7 +5471,9 @@ void FullscreenUI::DrawControllerSettingsPage()
 							break;
 						}
 					}
-					pretty_binds_string.append_format("{}{}", pretty_binds_string.empty() ? "" : " ", dispname);
+					// A macro made for another controller type can name a button this one does not have.
+					if (dispname)
+						pretty_binds_string.append_format("{}{}", pretty_binds_string.empty() ? "" : " ", dispname);
 				}
 			}
 			if (MenuButtonWithValue(FSUI_ICONSTR(ICON_FA_KEYBOARD, "Buttons"), nullptr, pretty_binds_string.empty() ? FSUI_CSTR("-") : pretty_binds_string.c_str(), true,
@@ -5515,6 +5481,7 @@ void FullscreenUI::DrawControllerSettingsPage()
 			{
 				std::vector<std::string_view> buttons_split(StringUtil::SplitString(binds_string, '&', true));
 				ImGuiFullscreen::ChoiceDialogOptions options;
+				std::vector<const char*> names; // the bind names of the options
 				for (const InputBindingInfo& bi : ci->bindings)
 				{
 					if (bi.bind_type != InputBindingInfo::Type::Button && bi.bind_type != InputBindingInfo::Type::Axis &&
@@ -5525,26 +5492,15 @@ void FullscreenUI::DrawControllerSettingsPage()
 					options.emplace_back(Host::TranslateToCString("Pad", bi.display_name),
 						std::any_of(
 							buttons_split.begin(), buttons_split.end(), [bi](const std::string_view& it) { return (it == bi.name); }));
+					names.push_back(bi.name);
 				}
 
 				OpenChoiceDialog(fmt::format(FSUI_FSTR("Select Macro {} Binds"), macro_index + 1).c_str(), true, std::move(options),
-					[section, macro_index, ci](s32 index, const std::string& title, bool checked) {
-						// convert display name back to bind name
-						std::string_view to_modify;
-						for (const InputBindingInfo& bi : ci->bindings)
-						{
-							if (bi.display_name == title)
-							{
-								to_modify = bi.name;
-								break;
-							}
-						}
-						if (to_modify.empty())
-						{
-							// wtf?
+					[section, macro_index, names = std::move(names)](s32 index, const std::string& title, bool checked) {
+						if (index < 0)
 							return;
-						}
 
+						const std::string_view to_modify = names[index];
 						auto lock = Host::GetSettingsLock();
 						SettingsInterface* bsi = GetEditingSettingsInterface();
 						const std::string key(fmt::format("Macro{}Binds", macro_index + 1));
@@ -5661,7 +5617,7 @@ void FullscreenUI::DrawControllerSettingsPage()
 			}
 
 			for (const SettingInfo& si : ci->settings)
-				DrawSettingInfoSetting(bsi, section, Host::TranslateToCString("Pad", si.name), si, "Pad");
+				DrawSettingInfoSetting(bsi, section, si.name, si, "Pad");
 		}
 
 		ImGui::PopID();
@@ -6114,7 +6070,7 @@ void FullscreenUI::DrawGameFixesSettingsPage()
 		FSUI_CSTR("For Tri-Ace Games: Star Ocean 3, Radiata Stories, Valkyrie Profile 2."), "EmuCore/Gamefixes",
 		"VuAddSubHack", false);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_WAVE_SQUARE, "VU Overflow Hack"), FSUI_CSTR("To check for possible float overflows (Superman Returns)."),
-		"EmuCore/Gamefixes", "VUOverflowHack", false, false);
+		"EmuCore/Gamefixes", "VUOverflowHack", false);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_ARROWS_ROTATE, "VU Sync"), FSUI_CSTR("Run behind. To avoid sync problems when reading or writing VU registers."),
 		"EmuCore/Gamefixes", "VUSyncHack", false);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_CLOCK, "VU XGKick Sync"), FSUI_CSTR("Use accurate timing for VU XGKicks (slower)."), "EmuCore/Gamefixes",
@@ -6145,6 +6101,7 @@ TRANSLATE_NOOP("FullscreenUI", "Game type copied to clipboard.");
 TRANSLATE_NOOP("FullscreenUI", "Game region copied to clipboard.");
 TRANSLATE_NOOP("FullscreenUI", "Game compatibility copied to clipboard.");
 TRANSLATE_NOOP("FullscreenUI", "Game path copied to clipboard.");
+TRANSLATE_NOOP("FullscreenUI", "Disc path saved. The disc cannot be read right now; the game list will show its serial after the next scan.");
 TRANSLATE_NOOP("FullscreenUI", "Put back the settings that automatic performance tuning changed for this game? Settings you changed yourself since are left as they are, and auto-tune may try the same settings again.");
 TRANSLATE_NOOP("FullscreenUI", "None");
 TRANSLATE_NOOP("FullscreenUI", "Automatic");
@@ -6342,7 +6299,6 @@ TRANSLATE_NOOP("FullscreenUI", "Texture Replacement");
 TRANSLATE_NOOP("FullscreenUI", "Loads replacement textures where available and user-provided.");
 TRANSLATE_NOOP("FullscreenUI", "Loads replacement textures on a worker thread, reducing microstutter when replacements are enabled.");
 TRANSLATE_NOOP("FullscreenUI", "Preloads all replacement textures to memory. Not necessary with asynchronous loading.");
-TRANSLATE_NOOP("FullscreenUI", "Folders");
 TRANSLATE_NOOP("FullscreenUI", "Texture Dumping");
 TRANSLATE_NOOP("FullscreenUI", "Dumps replaceable textures to disk. Will reduce performance.");
 TRANSLATE_NOOP("FullscreenUI", "Includes mipmaps when dumping textures.");
@@ -6462,7 +6418,6 @@ TRANSLATE_NOOP("FullscreenUI", "Game Info");
 TRANSLATE_NOOP("FullscreenUI", "Settings");
 TRANSLATE_NOOP("FullscreenUI", "When enabled and logged in, ARMSX2 will scan for achievements on startup.");
 TRANSLATE_NOOP("FullscreenUI", "\"Challenge\" mode for achievements, including leaderboard tracking. Disables save state, cheats, and slowdown functions.");
-TRANSLATE_NOOP("FullscreenUI", "Displays popup messages on events such as achievement unlocks and leaderboard submissions.");
 TRANSLATE_NOOP("FullscreenUI", "Displays popup messages when starting, submitting, or failing a leaderboard challenge.");
 TRANSLATE_NOOP("FullscreenUI", "Plays sound effects for events such as achievement unlocks and leaderboard submissions.");
 TRANSLATE_NOOP("FullscreenUI", "Shows icons in the screen when a challenge/primed achievement is active.");
@@ -6470,7 +6425,6 @@ TRANSLATE_NOOP("FullscreenUI", "Shows icons in the screen when leaderboard track
 TRANSLATE_NOOP("FullscreenUI", "Determines where achievement/leaderboard overlays are positioned on the screen.");
 TRANSLATE_NOOP("FullscreenUI", "Determines where achievement/leaderboard notification popups are positioned on the screen.");
 TRANSLATE_NOOP("FullscreenUI", "Determines the display duration for achievement unlock popups.");
-TRANSLATE_NOOP("FullscreenUI", "Determines the display duration for leaderboard popups.");
 TRANSLATE_NOOP("FullscreenUI", "When enabled, each session will behave as if no achievements have been unlocked.");
 TRANSLATE_NOOP("FullscreenUI", "When enabled, ARMSX2 will assume all achievements are locked and not send any unlock notifications to the server.");
 TRANSLATE_NOOP("FullscreenUI", "When enabled, ARMSX2 will list achievements from unofficial sets. These achievements are not tracked by RetroAchievements, so they unlock every time.");
@@ -7094,15 +7048,12 @@ TRANSLATE_NOOP("FullscreenUI", "Not Logged In");
 TRANSLATE_NOOP("FullscreenUI", "Game: {0} ({1})");
 TRANSLATE_NOOP("FullscreenUI", "Rich presence inactive or unsupported.");
 TRANSLATE_NOOP("FullscreenUI", "Game not loaded or no RetroAchievements available.");
-TRANSLATE_NOOP("FullscreenUI", "Achievement Notifications");
-TRANSLATE_NOOP("FullscreenUI", "Leaderboard Notifications");
 TRANSLATE_NOOP("FullscreenUI", "Enable In-Game Overlays");
 TRANSLATE_NOOP("FullscreenUI", "Enable In-Game Leaderboard Overlays");
 TRANSLATE_NOOP("FullscreenUI", "Overlay Position");
 TRANSLATE_NOOP("FullscreenUI", "Notification Position");
 TRANSLATE_NOOP("FullscreenUI", "Unlock Notification Duration");
 TRANSLATE_NOOP("FullscreenUI", "Leaderboard Notification Duration");
-TRANSLATE_NOOP("FullscreenUI", "Encore Mode");
 TRANSLATE_NOOP("FullscreenUI", "Spectator Mode");
 TRANSLATE_NOOP("FullscreenUI", "Enable Encore Mode");
 TRANSLATE_NOOP("FullscreenUI", "Test Unofficial Achievements");

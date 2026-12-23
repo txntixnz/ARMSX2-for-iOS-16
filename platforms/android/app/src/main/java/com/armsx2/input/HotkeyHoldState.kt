@@ -77,3 +77,15 @@ internal class HotkeyButtons {
         return true
     }
 }
+
+/**
+ * What a key event of the button [h] is bound to does. [press] runs the hotkey, once per press: Android
+ * repeats the press for as long as the button is held, and [repeatCount] counts the repeats. The gyro
+ * hold follows the button down and up instead, through [aim].
+ */
+internal fun hotkeyKeyEvent(
+    h: ControllerMappings.SysHotkey, down: Boolean, repeatCount: Int, aim: (Boolean) -> Unit, press: () -> Unit,
+) {
+    if (repeatCount != 0) return
+    if (h == ControllerMappings.SysHotkey.GYRO_HOLD) aim(down) else if (down) press()
+}

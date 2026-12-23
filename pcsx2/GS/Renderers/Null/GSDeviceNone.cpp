@@ -237,8 +237,8 @@ void GSDeviceNone::DoCopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i
 {
 }
 
-void GSDeviceNone::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
-	PresentShader shader, float shaderTime, Filter filter)
+void GSDeviceNone::PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
+	PresentShader shader, Filter filter)
 {
 }
 
@@ -303,10 +303,5 @@ bool GSDeviceNone::DoCAS(GSTexture* sTex, GSTexture* dTex, bool sharpen_only, co
 
 void GSDeviceNone::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
 	ShaderConvertSelector shader, Filter filter)
-{
-}
-
-void GSDeviceNone::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
-	PresentShader shader, Filter filter)
 {
 }

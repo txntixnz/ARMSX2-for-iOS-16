@@ -36,7 +36,9 @@ namespace GSTextureReplacements
 
 	void Initialize();
 	void GameChanged();
-	void ReloadReplacementMap();
+	/// Reads the list of the game's replacement files again and drops the textures made from the old ones. On the GS
+	/// thread. Does nothing without a hardware renderer: one reads the list when it is created.
+	void ReloadPack();
 	void UpdateConfig(Pcsx2Config::GSOptions& old_config);
 	void Shutdown();
 
@@ -45,7 +47,7 @@ namespace GSTextureReplacements
 	bool HasAnyReplacementTextures();
 	bool HasReplacementTextureWithOtherPalette(const GSTextureCache::HashCacheKey& hash);
 	GSTexture* LookupReplacementTexture(const GSTextureCache::HashCacheKey& hash, bool mipmap, bool* pending, std::pair<u8, u8>* alpha_minmax);
-	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex, bool mipmap);
+	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex);
 	void ProcessAsyncLoadedTextures();
 
 	/// Texture upscaling. A generated texture is looked up, uploaded and injected like a pack
@@ -70,10 +72,6 @@ namespace GSTextureReplacements
 		/// guest mips only when the lod range is set and HWMipmap is on.
 		GIFRegTEX0 level_tex0[7];
 		u32 guest_levels;
-
-		/// The lod range is set, so the native texture has mips (the same value LookupReplacementTexture
-		/// takes as `mipmap`).
-		bool mipmap;
 
 		/// The lod range is set but HWMipmap is off, so the native texture gets driver-generated
 		/// mips. The upscaled texture gets a CPU box filtered chain from its own base level.

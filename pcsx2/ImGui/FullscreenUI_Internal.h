@@ -332,11 +332,14 @@ namespace FullscreenUI
 		std::unique_ptr<GSTexture> preview_texture;
 		time_t timestamp;
 		s32 slot;
+		bool backup = false; // the state a newer one in this slot replaced
 	};
 
 	void InitializePlaceholderSaveStateListEntry(SaveStateListEntry* li, s32 slot);
 	bool InitializeSaveStateListEntry(
 		SaveStateListEntry* li, const std::string& title, const std::string& serial, u32 crc, s32 slot, bool backup = false);
+	/// Reads the picture in the state at li->path.
+	void LoadSaveStateListEntryThumbnail(SaveStateListEntry* li);
 	void ClearSaveStateEntryList();
 	u32 PopulateSaveStateListEntries(const std::string& title, const std::string& serial, u32 crc);
 	bool OpenLoadStateSelectorForGame(const std::string& game_path);
@@ -354,6 +357,8 @@ namespace FullscreenUI
 	inline bool s_save_state_selector_open = false;
 	inline bool s_save_state_selector_loading = true;
 	inline bool s_save_state_selector_resuming = false;
+	inline bool s_save_state_selector_leave_on_cancel = false;
+	inline std::optional<bool> s_save_state_selector_fast_boot;
 
 	//////////////////////////////////////////////////////////////////////////
 	// Game List
@@ -558,7 +563,7 @@ namespace FullscreenUI
 	void LocalLinkApiSelected(SettingsInterface* bsi, const std::string& api);
 	void DrawAutoCoverSettings(SettingsInterface* bsi);
 	void DrawCoverRegionPinSetting(const GameList::Entry& entry);
-	/// Once per frame: starts the automatic cover download after the game list has settled.
+	/// Once per frame: starts the automatic cover download that OnGameListRefreshed() or the settings page asked for.
 	void PollAutoCovers();
 	void ShutdownAutoCovers();
 

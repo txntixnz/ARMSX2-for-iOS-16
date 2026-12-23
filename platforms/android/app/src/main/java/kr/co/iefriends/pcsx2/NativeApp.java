@@ -250,8 +250,17 @@ public class NativeApp {
 	 * for that category plus the selected subset; persisted, then call
 	 * {@link #reloadPatches()} to apply. Writing the .pnach file alone is NOT
 	 * enough — a patch is inert unless its name is enabled here.
+	 * <p>
+	 * {@code disabledNames}, of allNames too, go in the "Disable" list. It holds off a patch that runs
+	 * without being enabled by name: by the widescreen or no-interlacing option, or for an arcade game.
+	 * <p>
+	 * {@code serial} and {@code crc} (hex digits) name the game, null for the running one. False, with
+	 * nothing switched on, when that does not say which game's list it is: the global list counts for
+	 * every game, so names are only ever taken out of it.
 	 */
-	public static native void setEnabledPatches(boolean cheats, String[] allNames, String[] enabledNames, String serial);
+	public static native boolean setEnabledPatches(boolean cheats, String[] allNames, String[] enabledNames, String[] disabledNames, String serial, String crc);
+	/** The names in a game's "Enable" or "Disable" list, as {@link #setEnabledPatches} stores them and the core reads them. */
+	public static native String[] getPatchNames(boolean cheats, boolean disabled, String serial, String crc);
 	/**
 	 * The pnach files compiled into the core whose names start with {@code prefix}, ignoring case:
 	 * name, text, name, text, and so on, each as the file's bytes. Needs no running game.
@@ -579,9 +588,10 @@ public class NativeApp {
 	public static native String getHostfsDir();
 
 	/** Copy an ISO's files into hostfs/&lt;subdir&gt;/ so a host:-loading ELF can read them.
-	 *  Android cannot mount an ISO, so the app has to do this itself. Returns the file
-	 *  count, or -1 on failure. Must not be called while a game is running. */
-	public static native int extractIsoToHostfs(String isoPath, String subdir);
+	 *  Android cannot mount an ISO, so the app has to do this itself. Returns how many files
+	 *  were written and how many could not be, or null when the disc could not be read at
+	 *  all. Must not be called while a game is running. */
+	public static native int[] extractIsoToHostfs(String isoPath, String subdir);
 
 	/** Pair a boot ELF with the disc it needs -- desktop's "Properties -> Disc Path".
 	 *  Without it VMManager boots the ELF with NoDisc and a game that reads from the disc
@@ -1169,8 +1179,8 @@ public class NativeApp {
 
 	public static native void renderPreloading(int value);
 
-	/** Flip texture dumping on/off live (PCSX2's ToggleTextureDumping hotkey).
-	 *  Returns the new state. Runtime-only; no-op (returns false) with no VM. */
+	/** Flip texture dumping on/off live, without storing it: it stays that way until the stored setting
+	 *  changes or the game ends. Returns the new state; no-op (returns false) with no VM. */
 	public static native boolean toggleTextureDumping();
 
 	/** Create a memory card in the memcards folder. type: 1=File, 2=Folder.
@@ -1199,6 +1209,8 @@ public class NativeApp {
 	public static native void setAppBackgrounded(boolean backgrounded);
 	public static native void shutdown();
 	public static native boolean hasActiveVM();
+	/** What the VM does: an ordinal of com.armsx2.runtime.CoreState. */
+	public static native int getVMState();
 
 	// ---- Remote play (com.armsx2.remoteplay; core side in cpp/remote_play.cpp) ----
 	// The running game's frames and sound for the stream to a friend's device, pulled by the app's
@@ -1329,7 +1341,10 @@ public class NativeApp {
 	// the load picker's autosave tile. That file is the newest autosave: saving shifts the older
 	// ones back a place, keeping `keep` (1-5) in all. The *At(n) calls reach the n-th newest
 	// (1 = the newest) for the picker's tiles, null / false when there is none.
+	/** False when nothing was saved: the memory card was busy (isMemcardBusy), or the save failed. */
 	public static native boolean saveAutosaveState(int keep);
+	/** Whether what is running is a GS dump and not a game. */
+	public static native boolean isReplayingDump();
 	public static native boolean loadAutosaveState();
 	public static native boolean hasAutosaveState();
 	public static native byte[] getAutosaveImage();

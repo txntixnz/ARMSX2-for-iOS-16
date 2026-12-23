@@ -65,6 +65,11 @@ extern bool SaveState_UnzipFromDisk(const std::string& filename, Error* error);
 extern bool SaveState_ZipToBuffer(std::unique_ptr<ArchiveEntryList> srclist,
 	std::unique_ptr<SaveStateScreenshotData> screenshot, std::vector<u8>* out_data, Error* error);
 extern bool SaveState_UnzipFromBuffer(const void* data, size_t size, Error* error);
+/// True from a load that failed part way until the machine is reset or a state loads in full. Until then some of the
+/// machine is the state's and some the running game's, and SaveState_DownloadState() refuses it. CPU thread only.
+extern bool SaveState_IsPartlyLoaded();
+/// Called by cpuReset(), on the CPU thread.
+extern void SaveState_OnMachineReset();
 // Verify an immutable runner checkpoint before allowing any component to change the VM.
 bool SaveState_ValidateCheckpoint(std::span<const u8> data, std::string_view executable, u32 crc, Error* error);
 
@@ -83,6 +88,7 @@ protected:
 	VmStateBuffer& m_memory;
 
 	u32 m_version = 0;		// version of the savestate being loaded.
+	bool m_vu1_thread;		// the VU1 thread was on when the state was saved. A load reads it in the "Gif Unit" block.
 
 	int m_idx = 0;			// current read/write index of the allocation
 

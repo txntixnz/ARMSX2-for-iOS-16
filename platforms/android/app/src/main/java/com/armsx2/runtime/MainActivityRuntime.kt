@@ -119,7 +119,6 @@ private const val STICK_DIGITAL_THRESHOLD = 0.5f
 // direction ("up also presses right"). 0.15 ≈ snaps only ~<9° diagonals to the cardinal;
 // genuine diagonals (minor axis well above this) pass through untouched.
 private const val STICK_CROSS_GATE = 0.15f
-private const val UI_NAV_DEAD = 0.20f
 private const val UI_NAV_RELEASE_DEAD = 0.06f
 private const val UI_HAT_DEAD = 0.50f
 private const val UI_NAV_DOMINANCE = 1.35f
@@ -674,7 +673,8 @@ open class MainActivityRuntime : ComponentActivity() {
          *  is up; Cancel, B or BACK goes back to it. Cancel is selected first, and the open prompt
          *  swallows the hotkey itself, so pressing it twice cannot close the game. */
         fun confirmCloseGame(quit: Boolean) {
-            if (com.armsx2.ui.common.GlobalConfirm.pending.value != null) return
+            // A stop already under way can run the game for some seconds (stopOnStopThread).
+            if (com.armsx2.ui.common.GlobalConfirm.pending.value != null || vmStopInProgress) return
             val wasRunning = eState.value == EmuState.RUNNING
             if (wasRunning) pauseForOverlay()
             com.armsx2.ui.common.GlobalConfirm.ask(
@@ -1114,35 +1114,23 @@ open class MainActivityRuntime : ComponentActivity() {
             }
         }
 
-        /** The settings [game] boots with: per-game (∘ global), and the card of its own if it has one. */
-        private fun bootSettings(game: GameInfo?): com.armsx2.config.Settings {
-            // Resolve via settingsKey (serial for discs, filename stem for
-            // serial-less ELF/homebrew) so ELF per-game settings survive a reboot
-            // instead of falling back to global (issue #253).
-            val resolved = com.armsx2.config.ConfigStore.resolveForGame(game?.settingsKey)
-            // Per-game memory cards (NetherSX2-style): when the global toggle is
-            // on, point Slot 1 at a serial-named card (the core auto-creates +
-            // formats it at boot) — but ONLY for games still on the factory-default
-            // card. A user who assigned a real card (imported/created, globally OR
-            // per-game) has a non-default filename, so we must NOT clobber it with a
-            // blank serial card. (Bug: the old guard compared against the current
-            // global, which a global assignment always equals, so it wiped it.)
-            val serial = game?.serial?.takeIf { it.isNotBlank() } ?: return resolved
-            if (!prefs.getBoolean("memcard.perGame", false) ||
-                !resolved.system.memoryCardSlot1Filename.equals("mcd001.ps2", ignoreCase = true)) return resolved
-            return resolved.copy(
-                system = resolved.system.copy(
-                    memoryCardSlot1Filename = "$serial.ps2",
-                    memoryCardSlot1Enabled = true,
-                ),
-            )
-        }
+        /** The serial of the game that slot 1 got its card for, at its start. [currentGame] will not do: for a
+         *  game started from another app it can be filled in while the game already runs on the shared card. */
+        @Volatile internal var cardSerial: String? = null
+
+        /** The settings [game] boots with: per-game (∘ global). Resolved via settingsKey (serial for discs,
+         *  filename stem for serial-less ELF/homebrew) so ELF per-game settings survive a reboot
+         *  instead of falling back to global (issue #253). */
+        private fun bootSettings(game: GameInfo?): com.armsx2.config.Settings =
+            com.armsx2.config.ConfigStore.resolveForGame(game?.settingsKey)
 
         private fun applyRendererPrefs() {
             // Resolve per-game (∘ global) settings up front so the renderer backend
             // and internal resolution come from THIS title's tier, not a stale
             // global value. Sync the session state the Renderer UI reads, too.
-            val resolved = bootSettings(currentGame.value)
+            val game = currentGame.value
+            val resolved = bootSettings(game)
+            cardSerial = game?.serial
             com.armsx2.ui.emulation.DiscSwap.forget()
             // Build immutable input maps before the VM starts so the first ABXY
             // edge never pays SharedPreferences parsing on the UI thread.
@@ -1197,6 +1185,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 else -> NativeApp.renderAuto()
             }
             InGameOverlay.frameLimitOn.value = resolved.frameLimit.frameLimitEnable
+            instance?.runOnUiThread { InGameOverlay.loadStartedGame() }
             resolved.applyTo()
             // applyTo() pushed the per-stat OSD flags (= "Custom"); re-assert the stored OSD
             // mode on top so a Full / Min / Off choice from the menu or hotkey survives a
@@ -1463,6 +1452,8 @@ open class MainActivityRuntime : ComponentActivity() {
          * once BIOS finishes booting.
          */
         fun startBios() {
+            // Like a game from the library, on the settings alone.
+            com.armsx2.LaunchExtras.clear()
             currentGame.value = null
             m_szGamefile = ""
             val shouldStart = synchronized(vmLifecycleLock) {
@@ -1615,10 +1606,12 @@ open class MainActivityRuntime : ComponentActivity() {
             }
         }
 
-        fun stop(saveAutosave: Boolean = false, restartAfterStop: Boolean = false) {
+        /** [closeUnsaved]: the player was told that the autosave could not be written, and closes the game without it. */
+        fun stop(saveAutosave: Boolean = false, restartAfterStop: Boolean = false, closeUnsaved: Boolean = false) {
             // Drop any latched fast-forward / slow-down toggle; the next game boots
             // at normal speed. Same for the gyro hotkey latch — a game left with gyro
             // toggled off must not silently start the next one with gyro dead.
+            val speedChanged = hasSpeedOverride()
             speed.reset()
             gyroActive.value = true
             val nativeActive = runCatching { NativeApp.hasActiveVM() }.getOrDefault(false)
@@ -1650,6 +1643,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 if (repeat) {
                     // The stop under way returns to the library (or restarts) when it is done.
                     println("@@ANDROID_STOP_JAVA@@ repeat dropped: a stop is under way")
+                    if (waitsForCard && !restartAfterStop) showExitWait()
                     return
                 }
                 // Nothing left to stop (the VM self-terminated). Still reconcile the library
@@ -1665,9 +1659,11 @@ open class MainActivityRuntime : ComponentActivity() {
             // autosave state when the user has the toggle on, so the next boot can
             // auto-load it. An explicit Save-and-Exit still forces it via saveAutosave.
             // A stop tried again never saves: its first try did, from the game as it was.
-            val doAutosave = !repeat && (saveAutosave ||
+            val doAutosave = !repeat && !closeUnsaved && (saveAutosave ||
                 (!restartAfterStop &&
                     runCatching { prefs.getBoolean("autoSaveOnExit", false) }.getOrDefault(false)))
+            // The game can run on for its autosave, and stay open if there is none.
+            if (doAutosave && speedChanged) applySpeed()
             vmStopControl.execute {
                 try {
                     stopOnStopThread(doAutosave, saveAutosave, restartAfterStop)
@@ -1677,10 +1673,85 @@ open class MainActivityRuntime : ComponentActivity() {
             }
         }
 
+        /**
+         * Runs and holds the game for a stop's autosave. [eState] stands still during a stop
+         * (NativeApp.vmSetPaused), so it cannot say whether the game runs: the game is always let
+         * run and then held, which does nothing to one that already is, and nothing here waits for it.
+         */
+        private object StopControl : com.armsx2.bugreport.GameControl {
+            override fun isPaused() = true
+            override fun resume() = NativeApp.resume()
+            override fun pause() = pauseForOverlayOnVmThread()
+            override fun awaitRunning(timeoutMs: Long) = true
+            override fun awaitPaused(timeoutMs: Long) = true
+        }
+
+        private fun coreState(): CoreState = CoreState.entries[NativeApp.getVMState()]
+
+        /** A stop lets the game run until it is done with its memory card. */
+        @Volatile private var waitsForCard = false
+
+        /** The menu has closed and the game runs again: says what it is waiting for. */
+        private fun showExitWait() {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                com.armsx2.ui.WelcomeBanner.show(com.armsx2.i18n.I18n.get("exitsave.waiting"))
+            }
+        }
+
+        /**
+         * Calls a stop off because its autosave was not written: the game stays open, held, and the
+         * player is told and asked whether to close it all the same. False when a restart or another
+         * launch was asked for meanwhile: that stop goes on.
+         */
+        private fun stayOpen(why: ExitAutosave): Boolean {
+            val quit = synchronized(vmLifecycleLock) {
+                if (vmRestartAfterStop) return false
+                vmStopInProgress = false
+                quitAfterStop.also { quitAfterStop = false }
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                // By now the game can have ended by itself, or another stop be under way.
+                if (!ExitAutosave.canAsk(vmStopInProgress, eState.value, coreState())) return@post
+                pauseForOverlay()
+                // The core's own report of the pause is dropped when it comes during a stop
+                // (NativeApp.vmSetPaused).
+                eState.value = EmuState.PAUSED
+                val lost = com.armsx2.i18n.I18n.get("hotkeys.confirmClose.message")
+                com.armsx2.ui.common.GlobalConfirm.ask(
+                    title = com.armsx2.i18n.I18n.get("exitsave.failed.title"),
+                    message = if (why == ExitAutosave.CARD_BUSY)
+                        com.armsx2.i18n.I18n.get("exitsave.failed.card") + "\n\n" + lost else lost,
+                    confirmLabel = com.armsx2.i18n.I18n.get(if (quit) "games.toolbar.exit" else "action.close"),
+                    destructive = true,
+                    // The stop closed the menu, so the game goes on, unless the menu was opened again.
+                    onDismiss = { if (!WindowImpl.overlayVisible.value) resume() },
+                ) {
+                    quitAfterStop = quit
+                    stop(closeUnsaved = true)
+                }
+            }
+            return true
+        }
+
         private fun stopOnStopThread(doAutosave: Boolean, saveAutosave: Boolean, restartAfterStop: Boolean) {
             println("@@ANDROID_STOP_JAVA@@ begin saveAutosave=$doAutosave forced=$saveAutosave restart=$restartAfterStop")
-            if (doAutosave)
-                NativeApp.saveAutosaveState(autosaveKeep())
+            // Auto-save on exit has nothing to do in the BIOS, which has no save states. Save State &
+            // Exit still says that it could not save.
+            if (doAutosave && (saveAutosave || ExitAutosave.canSave(
+                    NativeApp.getPauseGameSerial(), NativeApp.isArcadeSession(), NativeApp.isReplayingDump()))) {
+                waitsForCard = NativeApp.isMemcardBusy()
+                if (waitsForCard) showExitWait()
+                val outcome = ExitAutosave.run(
+                    save = { NativeApp.saveAutosaveState(autosaveKeep()) },
+                    memcardBusy = { NativeApp.isMemcardBusy() },
+                    control = StopControl,
+                    restarting = { vmRestartAfterStop },
+                    core = ::coreState,
+                )
+                waitsForCard = false
+                println("@@ANDROID_STOP_JAVA@@ autosave=$outcome")
+                if (outcome != ExitAutosave.CLOSE && stayOpen(outcome)) return
+            }
             NativeApp.shutdown()
             println("@@ANDROID_STOP_JAVA@@ shutdown_return active=${NativeApp.hasActiveVM()} runLoop=$vmRunLoopActive state=${eState.value}")
             if (!vmRunLoopActive && (eState.value == EmuState.STOPPED || !NativeApp.hasActiveVM())) {
@@ -1777,6 +1848,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 contextGame.value = game
                 m_szGamefile = disc.uri
                 val settings = bootSettings(game)
+                cardSerial = game.serial
                 InGameOverlay.loadRunningGame()
                 InGameOverlay.refreshFrameLimit()
                 usbKeyboardActive = settings.system.usbKeyboard
@@ -2019,7 +2091,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 while (true) {
                     kotlinx.coroutines.delay(AUTOSAVE_POLL_MS)
                     val minutes = runCatching { prefs.getInt(KEY_AUTOSAVE_INTERVAL_MIN, 0) }.getOrDefault(0)
-                    if (minutes <= 0 || eState.value != EmuState.RUNNING || WindowImpl.frontendCovers) {
+                    if (minutes <= 0 || eState.value != EmuState.RUNNING || WindowImpl.frontendCovers || vmStopInProgress) {
                         // Reset the clock while it can't fire, so re-entering a game doesn't
                         // immediately dump a save from time that accrued in a menu.
                         lastSaveAt = 0L
@@ -2073,6 +2145,7 @@ open class MainActivityRuntime : ComponentActivity() {
                         return
                     }
                     currentGame.value = gameFromDisc(path, serial) ?: return
+                    InGameOverlay.loadStartedGame()
                 }
             })
         }
@@ -3729,7 +3802,8 @@ open class MainActivityRuntime : ComponentActivity() {
         }
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             when (kc) {
-                KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER ->
+                    com.armsx2.ui.home.LibraryKeyboard.submit()
                 KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
                     com.armsx2.ui.home.LibraryKeyboard.close()
                 KeyEvent.KEYCODE_BUTTON_X -> com.armsx2.ui.home.LibraryKeyboard.backspace()
@@ -4330,152 +4404,12 @@ open class MainActivityRuntime : ComponentActivity() {
             val matched = ControllerMappings.matchHotkey(kc, matchKeys)
             if (!down && matched != null && padHeldKey(event) in padHeldKeys)
                 dispatchGameplayKey(event)
-            when (matched) {
-                // Pressure modifier is a hold, handled (and consumed) earlier in
-                // dispatchKeyEvent; it never reaches this one-shot action switch.
-                ControllerMappings.SysHotkey.PRESSURE_MOD -> {}
-                ControllerMappings.SysHotkey.MENU -> {
-                    if (down) InGameOverlay.toggle()
-                    return true
+            // Two buttons bound to the pressure modifier stay the game's own; one button was taken above.
+            if (matched != null && matched != ControllerMappings.SysHotkey.PRESSURE_MOD) {
+                com.armsx2.input.hotkeyKeyEvent(matched, down, event.repeatCount, aim = { gyroActive.value = it }) {
+                    runEdgeHotkey(matched, event.deviceId)
                 }
-                ControllerMappings.SysHotkey.SCREENSHOT -> {
-                    if (down) com.armsx2.Screenshots.capture(applicationContext)
-                    return true
-                }
-                // Once per press: a key repeat of a held combo must not start another save or load.
-                ControllerMappings.SysHotkey.SAVE_STATE -> {
-                    if (down && event.repeatCount == 0) quickState(currentSaveSlot.value, saving = true)
-                    return true
-                }
-                ControllerMappings.SysHotkey.LOAD_STATE -> {
-                    if (down && event.repeatCount == 0) quickState(currentSaveSlot.value, saving = false)
-                    return true
-                }
-                ControllerMappings.SysHotkey.CYCLE_SLOT -> {
-                    if (down) cycleSaveSlot()
-                    return true
-                }
-                ControllerMappings.SysHotkey.PREV_SLOT -> {
-                    if (down) cycleSaveSlot(-1)
-                    return true
-                }
-                // The twenty per-slot save/load hotkeys share one branch — the slot and the
-                // direction both come out of the enum name, so adding slots later needs nothing
-                // here.
-                in slotHotkeys -> {
-                    if (down && event.repeatCount == 0) matched?.let { fireSlotHotkey(it) }
-                    return true
-                }
-                ControllerMappings.SysHotkey.TEXTURE_DUMP -> {
-                    if (down) {
-                        val on = runCatching { NativeApp.toggleTextureDumping() }.getOrDefault(false)
-                        android.widget.Toast.makeText(
-                            this,
-                            if (on) "Texture dumping ON" else "Texture dumping OFF",
-                            android.widget.Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                    return true
-                }
-                ControllerMappings.SysHotkey.TOGGLE_OSD -> {
-                    if (down && event.repeatCount == 0) hotkeyToast(InGameOverlay.cycleOsd())
-                    return true
-                }
-                ControllerMappings.SysHotkey.GYRO_TOGGLE -> {
-                    if (down && event.repeatCount == 0) toggleGyro()
-                    return true
-                }
-                ControllerMappings.SysHotkey.PRESSURE_MOD_TOGGLE -> {
-                    if (down && event.repeatCount == 0) togglePressureModifier()
-                    return true
-                }
-                ControllerMappings.SysHotkey.GYRO_RECENTER -> {
-                    if (down && event.repeatCount == 0) recenterGyro()
-                    return true
-                }
-                ControllerMappings.SysHotkey.TOGGLE_KEYBOARD -> {
-                    if (down && event.repeatCount == 0) toggleSoftKeyboard()
-                    return true
-                }
-                ControllerMappings.SysHotkey.DISPLAY_REFRESH -> {
-                    if (down && event.repeatCount == 0) cycleDisplayRefresh()
-                    return true
-                }
-                ControllerMappings.SysHotkey.SECOND_SCREEN -> {
-                    if (down && event.repeatCount == 0) toggleSecondScreen()
-                    return true
-                }
-                ControllerMappings.SysHotkey.GYRO_HOLD -> {
-                    // "Only while aiming": gyro is live only while the button is held.
-                    // Same shape as the FAST_FORWARD hold — act on both edges, ignore
-                    // auto-repeat. No toast: it would fire on every aim.
-                    if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-                        if (event.repeatCount == 0) gyroActive.value = down
-                    }
-                    return true
-                }
-                ControllerMappings.SysHotkey.FAST_FORWARD -> {
-                    // Hold to fast-forward (Turbo), release to return to the user's
-                    // current limiter mode (Nominal if frame-limit is on, else Unlimited)
-                    // — not blindly Nominal, which would re-enable a disabled limiter.
-                    // Release was handled above using the binding active at press time.
-                    if (down && event.repeatCount == 0) startFastForwardHold(event.deviceId)
-                    return true
-                }
-                ControllerMappings.SysHotkey.FAST_FORWARD_TOGGLE -> {
-                    // Press once to lock fast-forward (Turbo) on, press again to return
-                    // to the user's current limiter mode. Shared with the on-screen
-                    // fast-forward touch button (FastForwardWidget).
-                    if (down && event.repeatCount == 0) toggleFastForward()
-                    return true
-                }
-                ControllerMappings.SysHotkey.SLOW_DOWN -> {
-                    if (down && event.repeatCount == 0) toggleSlowDown()
-                    return true
-                }
-                ControllerMappings.SysHotkey.RES_UP -> {
-                    if (down) stepResolution(1)
-                    return true
-                }
-                ControllerMappings.SysHotkey.RES_DOWN -> {
-                    if (down) stepResolution(-1)
-                    return true
-                }
-                ControllerMappings.SysHotkey.ACHIEVEMENTS -> {
-                    if (down) com.armsx2.ui.emulation.EmulationMenuInputController.openAchievements()
-                    return true
-                }
-                ControllerMappings.SysHotkey.CLOSE_GAME -> {
-                    if (down && event.repeatCount == 0) confirmCloseGame(quit = false)
-                    return true
-                }
-                ControllerMappings.SysHotkey.QUIT_APP -> {
-                    if (down && event.repeatCount == 0) confirmCloseGame(quit = true)
-                    return true
-                }
-                ControllerMappings.SysHotkey.CLOSE_GAME_NOW -> {
-                    if (down && event.repeatCount == 0) closeGameNow(quit = false)
-                    return true
-                }
-                ControllerMappings.SysHotkey.QUIT_APP_NOW -> {
-                    if (down && event.repeatCount == 0) closeGameNow(quit = true)
-                    return true
-                }
-                ControllerMappings.SysHotkey.SAVE_AND_EXIT -> {
-                    // Write an autosave state, THEN close the game — the frontend "exit"
-                    // case (Cocoon/ES-DE) that returns to the launcher without losing
-                    // progress. closeGame() applies the exit-to-launcher opt-in.
-                    if (down) closeGame(saveAutosave = true)
-                    return true
-                }
-                ControllerMappings.SysHotkey.RESET_GAME -> {
-                    if (down) restart()
-                    return true
-                }
-                null -> {}
-                // The per-slot hotkeys are all handled by the `in slotHotkeys` branch above;
-                // the compiler cannot prove that covers them, so this closes the when.
-                else -> {}
+                return true
             }
         }
         // Gameplay buttons take the shortest path after every higher-priority
@@ -4846,7 +4780,7 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
-    /** Every per-slot save/load hotkey, for the dispatch branch above. */
+    /** Every per-slot save/load hotkey. */
     private val slotHotkeys: Set<ControllerMappings.SysHotkey> by lazy {
         ControllerMappings.SysHotkey.values()
             .filter { ControllerMappings.slotForHotkey(it) >= 0 }
@@ -4869,25 +4803,9 @@ open class MainActivityRuntime : ComponentActivity() {
         android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    /** Step the internal resolution multiplier up/down (1x..5x), apply live, and
-     *  persist to the running game's tier — per-game when it has a serial — so it
-     *  survives a reboot without bleeding into other titles. */
     private fun stepResolution(dir: Int) {
-        val next = (upscale.value.toInt() + dir).coerceIn(1, 8)
-        val nf = next.toFloat()
-        upscale.value = nf
-        runCatching { NativeApp.renderUpscalemultiplier(nf) }
-        runCatching {
-            val serial = currentGame.value?.serial?.takeIf { it.isNotBlank() }
-            val resolved = com.armsx2.config.ConfigStore.resolveForGame(serial)
-            com.armsx2.config.ConfigStore.save(
-                if (serial != null) com.armsx2.config.SettingsScope.Game
-                else com.armsx2.config.SettingsScope.Global,
-                serial,
-                resolved.copy(output = resolved.output.copy(upscaleFloat = nf)),
-            )
-        }
-        android.widget.Toast.makeText(this, "Resolution ${next}x", android.widget.Toast.LENGTH_SHORT).show()
+        val now = InGameOverlay.stepResolution(dir)
+        android.widget.Toast.makeText(this, "Resolution ${now}x", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     /** Cycle the panel through the refresh rates it supports AT THE CURRENT RESOLUTION, so the
@@ -5802,7 +5720,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Accept BOTH the left stick and the D-pad (HAT axis on this hardware) so
         // handhelds with or without a stick can browse the library.
         val (leftX, leftY) = leftStickAxes(ev.deviceId)
-        val (stickDx, stickDy) = uiDominantStickDirection(
+        val (stickDx, stickDy) = com.armsx2.ui.common.PadInput.stickDirection(
             ev.getAxisValue(leftX),
             ev.getAxisValue(leftY),
         )
@@ -5834,7 +5752,7 @@ open class MainActivityRuntime : ComponentActivity() {
         handleControllerUiScroll(uiScrollValue(ev.getAxisValue(rightStickAxes(ev.deviceId).second)))
 
         val (leftX, leftY) = leftStickAxes(ev.deviceId)
-        val (stickDx, stickDy) = uiDominantStickDirection(
+        val (stickDx, stickDy) = com.armsx2.ui.common.PadInput.stickDirection(
             ev.getAxisValue(leftX),
             ev.getAxisValue(leftY),
         )
@@ -5966,23 +5884,6 @@ open class MainActivityRuntime : ComponentActivity() {
     private fun uiHatDirection(value: Float): Int = when {
         value > UI_HAT_DEAD -> 1
         value < -UI_HAT_DEAD -> -1
-        else -> 0
-    }
-
-    private fun uiDominantStickDirection(x: Float, y: Float): Pair<Int, Int> {
-        val absX = abs(x)
-        val absY = abs(y)
-        if (absX < UI_NAV_DEAD && absY < UI_NAV_DEAD)
-            return 0 to 0
-        return if (absX >= absY)
-            (if (x > 0f) 1 else -1) to 0
-        else
-            0 to (if (y > 0f) 1 else -1)
-    }
-
-    private fun uiAxisDirection(value: Float): Int = when {
-        value > UI_NAV_DEAD -> 1
-        value < -UI_NAV_DEAD -> -1
         else -> 0
     }
 
@@ -6266,6 +6167,7 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
+    /** What a hotkey does when its button, trigger or stick direction is pressed. */
     private fun runEdgeHotkey(h: ControllerMappings.SysHotkey, deviceId: Int, customKey: Int? = null) {
         when (h) {
             ControllerMappings.SysHotkey.MENU -> InGameOverlay.toggle()
@@ -6283,9 +6185,8 @@ open class MainActivityRuntime : ComponentActivity() {
             ControllerMappings.SysHotkey.FAST_FORWARD_TOGGLE -> toggleFastForward()
             ControllerMappings.SysHotkey.GYRO_TOGGLE -> toggleGyro()
             ControllerMappings.SysHotkey.PRESSURE_MOD_TOGGLE -> togglePressureModifier()
-            // GYRO_HOLD needs key up/down edges, which this edge-triggered path (stick
-            // directions / combos) doesn't provide — behave as a toggle here rather than
-            // latching gyro on with no release.
+            // From a stick direction only: a button or trigger has the hold follow it down and up
+            // (hotkeyKeyEvent, sendTrigger). A stick direction gives no release here, so it toggles.
             ControllerMappings.SysHotkey.GYRO_HOLD -> toggleGyro()
             ControllerMappings.SysHotkey.GYRO_RECENTER -> recenterGyro()
             ControllerMappings.SysHotkey.RES_UP -> stepResolution(1)

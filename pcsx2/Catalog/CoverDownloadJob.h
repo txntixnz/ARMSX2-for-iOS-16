@@ -13,6 +13,9 @@
 //  * Before each game `has_cover` is asked again, and once more after the bytes arrived, so a
 //    cover that showed up meanwhile (the user ran the manual downloader, dropped a file in) is
 //    never overwritten. Same discipline as GameList::DownloadCovers.
+//  * A download the user asked for (`force`) replaces a cover the downloader wrote. A cover the
+//    player chose stays, and nothing is requested for that game. If the owner is not known, the
+//    cover is copied to <covers_dir>/replaced first (CoverRecord).
 //  * A URL that answered 404 (or sent something that is not an image) is remembered on disk for
 //    a few days (CoverMissCache), so 500 games without covers do not hit the network 500 times
 //    on every launch.
@@ -34,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -78,6 +82,39 @@ namespace Catalog
 		bool m_dirty = false;
 	};
 
+	enum class CoverOwner
+	{
+		Downloader, ///< The file is what the downloader wrote.
+		Player, ///< The player chose it: its name is one the downloader never uses, or its bytes are not the ones it wrote.
+		Unknown, ///< Named <serial>.<ext> with no record: the player's, or a download that was not recorded.
+	};
+
+	/// Which cover files the downloader wrote, kept beside them in <covers_dir>/downloaded.json as file
+	/// name -> SHA-256 of the bytes written, or "" for a cover the player chose. The UI writes it too
+	/// while a job runs, so every call reads the file again. Safe to use from any thread.
+	class CoverRecord
+	{
+	public:
+		static constexpr const char* FILE_NAME = "downloaded.json";
+
+		explicit CoverRecord(std::string covers_dir);
+
+		/// Whose the existing cover `path` of the game `serial` is. A file that cannot be read is the player's.
+		CoverOwner OwnerOf(const std::string& serial, const std::string& path) const;
+
+		/// Notes that the downloader wrote `bytes` to `path`, a file in the covers folder.
+		bool SetDownloaded(const std::string& path, std::string_view bytes);
+
+		/// Notes that the player chose the cover at `path`, a file in the covers folder.
+		bool SetPlayers(const std::string& path);
+
+	private:
+		std::map<std::string, std::string> Load() const;
+		bool Set(const std::string& path, std::string hash);
+
+		std::string m_path;
+	};
+
 	struct CoverWorkItem
 	{
 		std::string id; ///< The caller's handle for the game (the game-list path); echoed back in callbacks.
@@ -86,11 +123,12 @@ namespace Catalog
 		CoverPlatform platform = CoverPlatform::PS2;
 
 		/// Download even if `has_cover` says one exists and even if the URL is in the miss cache.
-		/// Used when the user changed the style or region of a game that already has a cover.
+		/// Used when the user changed the style or region of a game that already has a cover. A cover
+		/// the player chose is kept all the same.
 		bool force = false;
 
-		/// With `force`: the existing cover file, deleted once the new one is written (when it is
-		/// a different file).
+		/// With `force`: the cover the game shows. Unless it is the player's, it is deleted once the
+		/// new one is written (when that is a different file).
 		std::string replace_path;
 	};
 
@@ -121,12 +159,13 @@ namespace Catalog
 	struct CoverJobSummary
 	{
 		CoverJobEnd end = CoverJobEnd::Completed;
-		u32 total = 0; ///< Games after removing duplicate serials.
+		u32 total = 0; ///< Games after removing duplicate serials and covers not named as a download is.
 		u32 downloaded = 0;
-		u32 already_had_cover = 0; ///< has_cover said yes (before or after the download).
+		u32 already_had_cover = 0; ///< has_cover said yes (before or after the download). Not for `force`.
 		u32 skipped_known_miss = 0; ///< Every URL was in the miss cache; no request made.
 		u32 missed = 0; ///< Asked, and every URL answered 404 or sent no image.
 		u32 failed = 0; ///< Transport or server errors; not remembered, retried next run.
+		u32 kept_own = 0; ///< With `force`: games that keep the cover the player chose. Not all are in `total`.
 		u32 requests = 0;
 	};
 

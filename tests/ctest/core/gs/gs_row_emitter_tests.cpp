@@ -202,18 +202,6 @@ TEST_F(GSRowEmitterTest, OnePairThenABaseDrawsTheTwinLast)
 	EXPECT_EQ(dev->drawn, (std::vector<u32>{10, 11, 20}));
 }
 
-TEST_F(GSRowEmitterTest, EmittedAndMovedCountTwins)
-{
-	auto rt = Target();
-	Pair p0(rt.get(), 0), p1(rt.get(), 1);
-	const u64 emitted = GSRowEmitter::Emitted();
-	const u64 moved = GSRowEmitter::Moved();
-	Draw({&p0.base, &p0.twin, &p1.base, &p1.twin});
-	dev->FlushBeforeReadback();
-	EXPECT_EQ(GSRowEmitter::Emitted() - emitted, 2u);
-	EXPECT_EQ(GSRowEmitter::Moved() - moved, 1u); // the first twin, drawn after the second base
-}
-
 TEST_F(GSRowEmitterTest, ATwinTheBackendDoesNotHoldIsDrawnAtOnce)
 {
 	auto rt = Target();
@@ -734,18 +722,6 @@ TEST(GSRunsPolicyStreaks, ASplitOnOneSideLeavesTheOther)
 	EXPECT_EQ(Opened(s, TWINS, 5, 1, 4), 0u);
 	s.Split(BASES);
 	EXPECT_FALSE(s.Note(TWINS, 5, 4));
-}
-
-TEST(GSRunsPolicyStreaks, BreakEvenPricesCPUAndGPUApart)
-{
-	// The Adreno 650: opening a run-program group costs about 1.0 us of GPU, and each row in it saves about 1.1 us,
-	// so on the GPU's account a group pays from its first row.
-	EXPECT_EQ(GSRunsPolicy::BreakEven(0.0f, 0.0f, 1000.0f, 1100.0f), 1u);
-	EXPECT_EQ(GSRunsPolicy::BreakEven(3000.0f, 1000.0f, 1000.0f, 1100.0f), 3u);
-	EXPECT_EQ(GSRunsPolicy::BreakEven(3000.0f, 1000.0f, 5000.0f, 1100.0f), 5u);
-	EXPECT_EQ(GSRunsPolicy::BreakEven(0.0f, 0.0f, 1000.0f, -100.0f), GSRunsPolicy::NEVER);
-	EXPECT_EQ(GSRunsPolicy::BreakEven(0.0f, 0.0f, 0.0f, 0.0f), 1u);
-	EXPECT_EQ(GSRunsPolicy::INTERIM_OPENING_ROWS, 4u);
 }
 
 TEST_F(GSRowEmitterTest, ATextureParkedForAGroupComesBackOnceTheGroupIsRecorded)

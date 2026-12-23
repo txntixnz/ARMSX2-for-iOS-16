@@ -1,0 +1,656 @@
+// SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
+// SPDX-License-Identifier: GPL-3.0+
+
+// Big Picture's settings rows (ImGui/FullscreenUI_Settings.cpp) in a real ImGui context with no renderer: a test
+// presses a row, picks an answer in the dialog it opens, and looks at what the settings hold afterwards.
+
+#include <gtest/gtest.h>
+
+#include "Achievements.h"
+#include "CDVD/CDVDcommon.h"
+#include "Catalog/CoverAutoDownload.h"
+#include "Config.h"
+#include "GS/GS.h"
+#include "GS/Renderers/Common/GSDevice.h"
+#include "GS/Renderers/Common/GSTexture.h"
+#include "GameList.h"
+#include "Host.h"
+#include "INISettingsInterface.h"
+#include "ImGui/FullscreenUI_Internal.h"
+#include "ImGui/ImGuiFullscreen.h"
+#include "Patch.h"
+#include "StubHostTasks.h"
+#include "VMManager.h"
+
+#include "common/FileSystem.h"
+#include "common/Path.h"
+#include "common/ScopedGuard.h"
+
+#include "IconsFontAwesome.h"
+#include "IconsPromptFont.h"
+#include "imgui.h"
+#include "imgui_internal.h"
+
+#include "fmt/format.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace FullscreenUI;
+
+namespace
+{
+	using Page = std::function<void()>;
+
+	class BigPictureSettings : public ::testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			m_context = ImGui::CreateContext();
+			ImGuiIO& io = ImGui::GetIO();
+			io.IniFilename = nullptr;
+			io.DisplaySize = ImVec2(1280.0f, 8000.0f); // room for every row of the longest page
+			io.DeltaTime = 1.0f / 60.0f;
+			io.BackendFlags |= ImGuiBackendFlags_HasGamepad | ImGuiBackendFlags_RendererHasTextures;
+
+			ImFont* font = io.Fonts->AddFontDefault();
+			ImGuiFullscreen::g_standard_font = {font, 14.0f};
+			g_medium_font = {font, 14.0f};
+			g_large_font = {font, 22.0f};
+			ImGuiFullscreen::SetTheme("Dark");
+			ImGuiFullscreen::UpdateLayoutScale();
+
+			m_dir = Path::Combine(testing::TempDir(),
+				std::string("big_picture_settings_") + testing::UnitTest::GetInstance()->current_test_info()->name());
+			std::error_code ec;
+			std::filesystem::remove_all(m_dir, ec);
+			ASSERT_TRUE(FileSystem::CreateDirectoryPath(m_dir.c_str(), true));
+			// The file selector returns real paths, and the temporary folder is behind a symbolic link on macOS.
+			m_dir = Path::RealPath(m_dir);
+			m_old_data_root = std::exchange(EmuFolders::DataRoot, m_dir);
+			m_old_game_settings = std::exchange(EmuFolders::GameSettings, m_dir);
+			m_old_working_directory = FileSystem::GetWorkingDirectory();
+			ASSERT_TRUE(FileSystem::SetWorkingDirectory(m_dir.c_str())); // where the file selector opens
+
+			Base().Clear();
+			s_settings_changed = false;
+		}
+
+		void TearDown() override
+		{
+			ImGuiFullscreen::Shutdown(true);
+			ImGuiFullscreen::ClearToast();
+			ImGui::DestroyContext(m_context);
+			ImGuiFullscreen::g_standard_font = {};
+			g_medium_font = {};
+			g_large_font = {};
+
+			s_game_settings_interface.reset();
+			s_game_settings_entry.reset();
+			s_game_settings_serial.clear();
+			s_game_settings_crc = 0;
+			s_game_settings_changed = false;
+			s_settings_changed = false;
+			s_current_main_window = MainWindowType::None;
+			StubHost::TakeCpuThreadTasks();
+			StubHost::ClearTranslations();
+			Base().Clear();
+
+			FileSystem::SetWorkingDirectory(m_old_working_directory.c_str());
+			EmuFolders::DataRoot = m_old_data_root;
+			EmuFolders::GameSettings = m_old_game_settings;
+			std::error_code ec;
+			std::filesystem::remove_all(m_dir, ec);
+		}
+
+		static SettingsInterface& Base() { return StubHost::BaseSettings(); }
+
+		// One frame of Big Picture: `page`, drawn with the settings lock held as DrawSettingsWindow holds it, then the
+		// open dialog, drawn without.
+		static void Frame(const Page& page = {})
+		{
+			ImGui::NewFrame();
+			ImGuiFullscreen::BeginLayout();
+			if (page)
+			{
+				ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+				ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+				ImGui::Begin("page", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
+				auto lock = Host::GetSettingsLock();
+				page();
+				lock.unlock();
+				ImGui::End();
+			}
+			ImGuiFullscreen::EndLayout();
+			ImGui::EndFrame();
+			ImGuiFullscreen::ResetCloseMenuIfNeeded();
+
+			// There is no renderer to upload the font to; say it has been.
+			for (ImTextureData* texture : ImGui::GetPlatformIO().Textures)
+			{
+				if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates)
+				{
+					texture->SetTexID(static_cast<ImTextureID>(1));
+					texture->SetStatus(ImTextureStatus_OK);
+				}
+			}
+		}
+
+		static ImGuiWindow* PageWindow() { return ImGui::FindWindowByName("page"); }
+
+		static void PressId(const Page& page, ImGuiID id)
+		{
+			ImGui::ActivateItemByID(id);
+			Frame(page);
+			Frame(page);
+		}
+
+		// Presses the row of `page` with this title, icon included.
+		static void Press(const Page& page, const char* title)
+		{
+			Frame(page);
+			PressId(page, PageWindow()->GetID(title));
+		}
+
+		// The same for a row drawn inside ImGui::PushID(scope).
+		static void Press(const Page& page, int scope, const char* title)
+		{
+			Frame(page);
+			PressId(page, IdIn(scope, title));
+		}
+
+		static ImGuiID IdIn(int scope, const char* title) { return ImHashStr(title, 0, PageWindow()->GetID(scope)); }
+
+		// The rows of `page` that can be pressed, from the top down, as the mouse finds them.
+		static std::vector<ImGuiID> Rows(const Page& page)
+		{
+			std::vector<ImGuiID> rows;
+			ImGuiIO& io = ImGui::GetIO();
+			for (float y = 8.0f; y < io.DisplaySize.y; y += 16.0f)
+			{
+				io.AddMousePosEvent(io.DisplaySize.x * 0.5f, y);
+				Frame(page);
+				const ImGuiID id = ImGui::GetCurrentContext()->HoveredId;
+				if (id != 0 && (rows.empty() || rows.back() != id))
+					rows.push_back(id);
+			}
+			io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+			Frame(page);
+			return rows;
+		}
+
+		static ImGuiWindow* DialogWindow()
+		{
+			const auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+			return popups.empty() ? nullptr : popups.back().Window;
+		}
+
+		// Asks for this answer of the open dialog. The next frame takes it.
+		static void Choose(const char* answer)
+		{
+			Frame();
+			Frame();
+			ASSERT_NE(DialogWindow(), nullptr) << "no dialog to answer " << answer;
+			ImGui::ActivateItemByID(DialogWindow()->GetID(answer));
+		}
+
+		static void Pick(const char* answer)
+		{
+			Choose(answer);
+			Frame();
+		}
+
+		// Draws the next frame while another thread has the settings, and says whether the dialog waited for them.
+		static bool TheDialogWaitsForTheSettings()
+		{
+			std::unique_lock settings = Host::GetSettingsLock();
+			std::future<void> frame = std::async(std::launch::async, [] { Frame(); });
+			const bool waited = (frame.wait_for(100ms) == std::future_status::timeout);
+			settings.unlock();
+			frame.get();
+			return waited;
+		}
+
+		static bool SettingsWereChanged() { return s_settings_changed.exchange(false); }
+
+		std::string m_dir;
+
+	private:
+		ImGuiContext* m_context = nullptr;
+		std::string m_old_data_root, m_old_game_settings, m_old_working_directory;
+	};
+
+	std::vector<std::pair<std::string, std::string>> Devices()
+	{
+		return {{"mic0", "First Microphone"}, {"mic1", "Second Microphone"}};
+	}
+
+	constexpr const char* kNames[] = {"One", "Two"};
+	constexpr const char* kValues[] = {"one", "two"};
+	constexpr float kFloats[] = {1.0f, 2.0f};
+} // namespace
+
+// ------------------------------------------------------------------ a dialog outlives the frame that opened it
+
+// A USB device's rows are drawn with a section and a key made for that frame.
+TEST_F(BigPictureSettings, AChoiceIsSavedUnderTheNameTheRowHadWhenItWasPressed)
+{
+	struct Widget
+	{
+		const char* what;
+		const char* answer;
+		const char* saved;
+		std::function<void(const char* section, const char* key)> draw;
+	};
+	const Widget widgets[] = {
+		{"int list", "Two", "1",
+			[](const char* section, const char* key) {
+				DrawIntListSetting(&Base(), "Row", nullptr, section, key, 0, kNames, std::size(kNames), true);
+			}},
+		{"string list", "Two", "two",
+			[](const char* section, const char* key) {
+				DrawStringListSetting(&Base(), "Row", nullptr, section, key, "one", kNames, kValues, std::size(kNames), true);
+			}},
+		{"device list", "Second Microphone", "mic1",
+			[](const char* section, const char* key) { DrawStringListSetting(&Base(), "Row", nullptr, section, key, "", &Devices); }},
+		{"float list", "Two", "2.000000",
+			[](const char* section, const char* key) {
+				DrawFloatListSetting(&Base(), "Row", nullptr, section, key, 1.0f, kNames, kFloats, std::size(kNames), true);
+			}},
+	};
+
+	for (const Widget& widget : widgets)
+	{
+		SCOPED_TRACE(widget.what);
+		Base().Clear();
+		char section[] = "USB1";
+		char key[] = "headset_input_device_name";
+		Press([&] { widget.draw(section, key); }, "Row");
+		std::memset(section, 'x', std::strlen(section));
+		std::memset(key, 'x', std::strlen(key));
+		Pick(widget.answer);
+
+		EXPECT_EQ(Base().GetStringValue("USB1", "headset_input_device_name"), widget.saved);
+		EXPECT_FALSE(Base().ContainsValue("xxxx", "xxxxxxxxxxxxxxxxxxxxxxxxx"));
+		EXPECT_TRUE(SettingsWereChanged());
+	}
+}
+
+TEST_F(BigPictureSettings, AnAddressIsSavedUnderTheNameTheRowHadWhenItWasPressed)
+{
+	char section[] = "DEV9/Eth";
+	char key[] = "PS2IP";
+	Press([&] { DrawIPAddressSetting(&Base(), "Row", nullptr, section, key, "192.168.1.7"); }, "Row");
+	std::memset(section, 'x', std::strlen(section));
+	std::memset(key, 'x', std::strlen(key));
+	Frame();
+	Frame();
+
+	ImGui::GetIO().AddKeyAnalogEvent(ImGuiKey_GamepadStart, true, 1.0f); // OK
+	EXPECT_TRUE(TheDialogWaitsForTheSettings());
+	EXPECT_EQ(Base().GetStringValue("DEV9/Eth", "PS2IP"), "192.168.1.7");
+	EXPECT_TRUE(SettingsWereChanged());
+}
+
+// ------------------------------------------------------------------ names in the settings file are not translated
+
+TEST_F(BigPictureSettings, TheTextureFolderIsSavedWhereItIsReadInEveryLanguage)
+{
+	StubHost::SetTranslation("FullscreenUI", "Folders", "Ordner");
+	// A hardware renderer without a list of adapters to ask for on this system.
+	Base().SetIntValue("EmuCore/GS", "Renderer", static_cast<int>(GSRendererType::DX12));
+
+	Press([] { DrawGraphicsSettingsPage(&Base(), false); }, ICON_FA_FOLDER_OPEN " Search Directory");
+	Pick(ICON_FA_FOLDER_PLUS " <Use This Directory>");
+
+	EXPECT_TRUE(Base().ContainsValue("Folders", "Textures"));
+	EXPECT_FALSE(Base().ContainsValue("Ordner", "Textures"));
+}
+
+TEST_F(BigPictureSettings, APadSettingIsSavedWhereItIsReadInEveryLanguage)
+{
+	StubHost::SetTranslation("Pad", "InvertL", "Links umkehren");
+
+	Press(&DrawControllerSettingsPage, 0, ICON_FA_GEAR " Invert Left Stick");
+	Pick("Invert Left/Right");
+
+	EXPECT_EQ(Base().GetStringValue("Pad1", "InvertL"), "1");
+	EXPECT_FALSE(Base().ContainsValue("Pad1", "Links umkehren"));
+}
+
+// ------------------------------------------------------------------ macros
+
+TEST_F(BigPictureSettings, AMacrosButtonsCanBePickedInEveryLanguage)
+{
+	StubHost::SetTranslation("Pad", "D-Pad Up", "Steuerkreuz hoch"); // saved as Up
+	Base().SetStringValue("Pad1", "Macro1Binds", "Circle");
+
+	const Page page = &DrawControllerSettingsPage;
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 1");
+	const std::vector<ImGuiID> rows = Rows(page);
+	const auto heading = std::find(rows.begin(), rows.end(), IdIn(0, ICON_PF_EMPTY_KEYCAP " Macro Button 1"));
+	ASSERT_LT(heading + 2, rows.end());
+	PressId(page, heading[2]); // under the heading: Trigger, then Buttons
+
+	Pick(ICON_FA_SQUARE " Steuerkreuz hoch");
+	EXPECT_EQ(Base().GetStringValue("Pad1", "Macro1Binds"), "Circle & Up");
+	Pick(ICON_FA_SQUARE_CHECK " Circle");
+	EXPECT_EQ(Base().GetStringValue("Pad1", "Macro1Binds"), "Up");
+	Pick(ICON_FA_SQUARE_CHECK " Steuerkreuz hoch");
+	EXPECT_FALSE(Base().ContainsValue("Pad1", "Macro1Binds"));
+
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 1"); // the page remembers which are unfolded
+}
+
+TEST_F(BigPictureSettings, AMacroMadeForAnotherPadTypeCanBeShown)
+{
+	Base().SetStringValue("Pad1", "Type", "Guitar");
+	Base().SetStringValue("Pad1", "Macro2Binds", "Cross & Up"); // a guitar has no Cross
+
+	const Page page = &DrawControllerSettingsPage;
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 2");
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 2");
+	EXPECT_EQ(Base().GetStringValue("Pad1", "Macro2Binds"), "Cross & Up");
+}
+
+// ------------------------------------------------------------------ dialogs that change the settings
+
+TEST_F(BigPictureSettings, ResettingTheControllersIsAppliedAndKept)
+{
+	Base().SetStringValue("Pad1", "Cross", "Keyboard/Q");
+
+	ResetControllerSettings();
+	Choose(ICON_FA_CHECK " Yes");
+	EXPECT_TRUE(TheDialogWaitsForTheSettings());
+
+	EXPECT_NE(Base().GetStringValue("Pad1", "Cross"), "Keyboard/Q");
+	EXPECT_TRUE(SettingsWereChanged());
+}
+
+TEST_F(BigPictureSettings, AnAchievementSoundIsPickedAndPutBackUnderTheSettingsLock)
+{
+	const std::string sound = Path::Combine(m_dir, "ding.wav");
+	ASSERT_TRUE(FileSystem::WriteBinaryFile(sound.c_str(), "RIFF", 4));
+	const Page page = &DrawAchievementsSettingsPage;
+
+	Press(page, ICON_FA_MUSIC " Notification Sound");
+	Pick(ICON_FA_FILE " Select File");
+	Choose(ICON_FA_FILE " ding.wav");
+	EXPECT_TRUE(TheDialogWaitsForTheSettings());
+	EXPECT_EQ(Base().GetStringValue("Achievements", "InfoSoundName"), sound);
+	EXPECT_TRUE(SettingsWereChanged());
+
+	Press(page, ICON_FA_MUSIC " Notification Sound");
+	Choose(ICON_FA_ROTATE_RIGHT " Reset to Default");
+	EXPECT_TRUE(TheDialogWaitsForTheSettings());
+	EXPECT_FALSE(Base().ContainsValue("Achievements", "InfoSoundName"));
+	EXPECT_TRUE(SettingsWereChanged());
+}
+
+// ------------------------------------------------------------------ rows show and switch what the emulator uses
+
+TEST_F(BigPictureSettings, TheVuOverflowHackCanBeSwitched)
+{
+	const Page page = &DrawGameFixesSettingsPage;
+	Press(page, ICON_FA_WAVE_SQUARE " VU Overflow Hack");
+	EXPECT_TRUE(Base().GetBoolValue("EmuCore/Gamefixes", "VUOverflowHack", false));
+	Press(page, ICON_FA_WAVE_SQUARE " VU Overflow Hack");
+	EXPECT_FALSE(Base().GetBoolValue("EmuCore/Gamefixes", "VUOverflowHack", true));
+}
+
+TEST_F(BigPictureSettings, TheOutputLatencyIsOfferedOnlyWhereItIsUsed)
+{
+	const Page page = &DrawAudioSettingsPage;
+	Base().SetBoolValue("SPU2/Output", "OutputLatencyMinimal", true);
+	Press(page, ICON_FA_STOPWATCH_20 " Output Latency");
+	EXPECT_EQ(DialogWindow(), nullptr) << "the row is there although the latency is not used";
+
+	Base().SetBoolValue("SPU2/Output", "OutputLatencyMinimal", false);
+	Press(page, ICON_FA_STOPWATCH_20 " Output Latency");
+	EXPECT_NE(DialogWindow(), nullptr);
+}
+
+TEST_F(BigPictureSettings, TheTextureStatusRowStartsFromTheEmulatorsDefault)
+{
+	Press(&DrawOSDSettingsPage, ICON_FA_IMAGES " Show Texture Replacement Status");
+	EXPECT_EQ(Base().GetBoolValue("EmuCore/GS", "OsdShowTextureReplacements", false),
+		!Pcsx2Config::GSOptions().OsdShowTextureReplacements)
+		<< "the first press has to change what the player sees";
+}
+
+// Rows with one ImGui ID share their focus and the pop-up they open.
+TEST_F(BigPictureSettings, EveryAchievementsRowHasItsOwnId)
+{
+	Base().SetBoolValue("Achievements", "Enabled", true); // the rest of the page is greyed out without it
+	std::vector<ImGuiID> rows = Rows(&DrawAchievementsSettingsPage);
+	EXPECT_GT(rows.size(), 10u);
+	std::sort(rows.begin(), rows.end());
+	EXPECT_EQ(std::adjacent_find(rows.begin(), rows.end()), rows.end());
+}
+
+// ------------------------------------------------------------------ the file of a game's own settings
+
+TEST_F(BigPictureSettings, AGamesOldSettingsFileIsTheOneThatIsEdited)
+{
+	const std::string named = VMManager::GetGameSettingsPath("SLUS-99901", 0x1234abcd);
+	const std::string old = VMManager::GetGameSettingsPath({}, 0x1234abcd);
+	ASSERT_TRUE(FileSystem::WriteStringToFile(old.c_str(), "[EmuCore]\nEnableCheats = true\n"));
+
+	SwitchToGameSettings("SLUS-99901", 0x1234abcd);
+	EXPECT_EQ(s_game_settings_interface->GetFileName(), old);
+	EXPECT_TRUE(s_game_settings_interface->GetBoolValue("EmuCore", "EnableCheats", false));
+
+	// With both, the game reads the one with its serial.
+	ASSERT_TRUE(FileSystem::WriteStringToFile(named.c_str(), "[EmuCore]\nEnableCheats = false\n"));
+	SwitchToGameSettings("SLUS-99901", 0x1234abcd);
+	EXPECT_EQ(s_game_settings_interface->GetFileName(), named);
+
+	// With neither, a new one gets the serial. No game has CRC 0, so nor is 00000000.ini any game's file.
+	SwitchToGameSettings("SLUS-99902", 0x1234abce);
+	EXPECT_EQ(s_game_settings_interface->GetFileName(), VMManager::GetGameSettingsPath("SLUS-99902", 0x1234abce));
+	ASSERT_TRUE(FileSystem::WriteStringToFile(VMManager::GetGameSettingsPath({}, 0).c_str(), "[EmuCore]\nEnableCheats = true\n"));
+	SwitchToGameSettings("NM00001", 0);
+	EXPECT_EQ(s_game_settings_interface->GetFileName(), VMManager::GetGameSettingsPath("NM00001", 0));
+}
+
+// ------------------------------------------------------------------ the disc of an ELF
+
+class BigPictureDiscPath : public BigPictureSettings
+{
+protected:
+	void SetUp() override
+	{
+		BigPictureSettings::SetUp();
+		m_elf = Path::Combine(m_dir, "Homebrew.elf");
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(m_elf.c_str(), "ELF", 3));
+	}
+
+	// Opens the settings of an ELF, picks a disc for it while something else reads one, and checks that it is saved.
+	void PickADisc()
+	{
+		const std::string disc = Path::Combine(m_dir, "Disc.iso");
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(disc.c_str(), "ISO", 3));
+		SwitchToGameSettings({}, 0x1234abcd);
+		s_game_settings_entry = std::make_unique<GameList::Entry>();
+		s_game_settings_entry->type = GameList::EntryType::ELF;
+		s_game_settings_entry->path = m_elf;
+
+		// What a running game or a scan does.
+		std::promise<void> busy, done;
+		std::thread reader([&busy, wait = done.get_future()] {
+			const bool locked = cdvdLock();
+			busy.set_value();
+			wait.wait();
+			if (locked)
+				cdvdUnlock();
+		});
+		busy.get_future().wait();
+
+		Press(&DrawSummarySettingsPage, ICON_FA_COMPACT_DISC " Disc Path");
+		Pick(ICON_FA_FILE " Disc.iso");
+		done.set_value();
+		reader.join();
+
+		INISettingsInterface saved(VMManager::GetGameSettingsPath({}, 0x1234abcd));
+		ASSERT_TRUE(saved.Load());
+		EXPECT_EQ(saved.GetStringValue("EmuCore", "DiscPath"), disc);
+	}
+
+	static bool AMessageIsShown()
+	{
+		std::this_thread::sleep_for(100ms); // it fades in
+		Frame();
+		return !ImGui::GetForegroundDrawList()->VtxBuffer.empty();
+	}
+
+	std::string m_elf;
+};
+
+TEST_F(BigPictureDiscPath, ItIsSavedWhileTheDiscReaderIsBusyAndAMessageSaysTheListIsBehind)
+{
+	PickADisc();
+	EXPECT_TRUE(AMessageIsShown());
+}
+
+// No scan lists these again, so nothing promises the serial after the next one.
+TEST_F(BigPictureDiscPath, NoMessageForAFileThatIsGone)
+{
+	ASSERT_TRUE(FileSystem::DeleteFilePath(m_elf.c_str()));
+	PickADisc();
+	EXPECT_FALSE(AMessageIsShown());
+}
+
+TEST_F(BigPictureDiscPath, NoMessageForAFileInAnExcludedFolder)
+{
+	Base().SetStringList("GameList", "ExcludedPaths", {m_dir});
+	PickADisc();
+	EXPECT_FALSE(AMessageIsShown());
+}
+
+// ------------------------------------------------------------------ the file selector
+
+TEST_F(BigPictureSettings, TheFileSelectorListsAGameWhateverTheCaseOfItsName)
+{
+	for (const char* name : {"GAME.ISO", "Disc.Chd", "other.iso", "README.TXT"})
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(Path::Combine(m_dir, name).c_str(), "x", 1));
+
+	for (const char* name : {"GAME.ISO", "Disc.Chd", "other.iso"})
+	{
+		std::string picked;
+		ImGuiFullscreen::OpenFileSelector("Start File", false, [&picked](const std::string& path) { picked = path; ImGuiFullscreen::CloseFileSelector(); },
+			{"*.iso", "*.chd"}, m_dir);
+		Pick(fmt::format(ICON_FA_FILE " {}", name).c_str());
+		EXPECT_EQ(picked, Path::Combine(m_dir, name));
+		ImGuiFullscreen::CloseFileSelector();
+	}
+}
+
+// ------------------------------------------------------------------ the save states of a game
+
+TEST_F(BigPictureSettings, TheLoadListSaysWhichStatesAreBackups)
+{
+	const std::string old_savestates = std::exchange(EmuFolders::Savestates, m_dir);
+	for (const bool backup : {false, true})
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(VMManager::GetSaveStateFileName("SLUS-99901", 0x1234abcd, 3, backup).c_str(), "x", 1));
+
+	s_save_state_selector_loading = true;
+	EXPECT_EQ(PopulateSaveStateListEntries("Game", "SLUS-99901", 0x1234abcd), 2u);
+	for (const SaveStateListEntry& entry : s_save_state_selector_slots)
+	{
+		EXPECT_EQ(entry.slot, 3);
+		EXPECT_EQ(entry.backup, entry.path.ends_with(".backup")) << entry.path;
+	}
+
+	s_save_state_selector_loading = false;
+	ClearSaveStateEntryList();
+	EmuFolders::Savestates = old_savestates;
+}
+
+// ------------------------------------------------------------------ automatic covers
+
+TEST_F(BigPictureSettings, CoversAreLookedForOnceWhenTheHostHasScannedTheGameList)
+{
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 0u);
+
+	OnGameListRefreshed();
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u);
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 0u);
+}
+
+TEST_F(BigPictureSettings, CoversAreLookedForWhenTheirDownloadIsSwitchedOn)
+{
+	const Page page = [] { DrawAutoCoverSettings(&Base()); };
+	Base().SetBoolValue(Catalog::AutoCovers::SETTINGS_SECTION, Catalog::AutoCovers::KEY_AUTO_DOWNLOAD, false);
+
+	Press(page, ICON_FA_CLOUD_ARROW_DOWN " Download Covers Automatically");
+	EXPECT_TRUE(Catalog::AutoCovers::IsEnabled(Base()));
+	StubHost::TakeCpuThreadTasks();
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u);
+
+	Press(page, ICON_FA_CLOUD_ARROW_DOWN " Download Covers Automatically");
+	EXPECT_FALSE(Catalog::AutoCovers::IsEnabled(Base()));
+	StubHost::TakeCpuThreadTasks();
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 0u);
+}
+
+// The host thread that starts games is the one that starts the download, so a game may have started before it gets to it.
+TEST_F(BigPictureSettings, CoversWaitForTheEndOfAGameThatStartedMeanwhile)
+{
+	Base().SetBoolValue(Catalog::AutoCovers::SETTINGS_SECTION, Catalog::AutoCovers::KEY_AUTO_DOWNLOAD, false); // no network
+	s_initialized = true;
+	ScopedGuard restore = [] {
+		s_initialized = false;
+		VMManager::Internal::SetStateForTests(VMState::Shutdown);
+	};
+
+	OnGameListRefreshed();
+	PollAutoCovers();
+	std::vector<StubHost::CpuThreadTask> tasks = StubHost::TakeCpuThreadTasks();
+	ASSERT_EQ(tasks.size(), 1u);
+	VMManager::Internal::SetStateForTests(VMState::Running);
+	tasks[0].function();
+
+	for (const VMState state : {VMState::Running, VMState::Paused, VMState::Stopping, VMState::Initializing})
+	{
+		VMManager::Internal::SetStateForTests(state);
+		PollAutoCovers();
+		EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 0u) << "state " << static_cast<int>(state);
+	}
+
+	VMManager::Internal::SetStateForTests(VMState::Shutdown);
+	PollAutoCovers();
+	tasks = StubHost::TakeCpuThreadTasks();
+	ASSERT_EQ(tasks.size(), 1u) << "the covers were looked for while the game ran";
+	tasks[0].function();
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 0u);
+}
+
+TEST_F(BigPictureSettings, CoversWaitForBigPictureWhenItClosedMeanwhile)
+{
+	OnGameListRefreshed();
+	PollAutoCovers();
+	std::vector<StubHost::CpuThreadTask> tasks = StubHost::TakeCpuThreadTasks();
+	ASSERT_EQ(tasks.size(), 1u);
+	ASSERT_FALSE(IsInitialized());
+	tasks[0].function();
+
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u);
+}

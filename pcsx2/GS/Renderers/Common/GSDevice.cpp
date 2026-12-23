@@ -1001,12 +1001,8 @@ bool GSDevice::UsesLowerLeftOrigin() const
 	return (api == RenderAPI::OpenGL);
 }
 
-void GSDevice::AgePool()
+void GSDevice::EvictOldPoolTextures()
 {
-	FlushDeferredDraws();
-	m_frame++;
-
-	// Toss out textures when they're not too-recently used.
 	for (u32 pool_idx = 0; pool_idx < m_pool.size(); pool_idx++)
 	{
 		const u32 max_age = GetPoolMaxAge(pool_idx == 0);
@@ -1025,6 +1021,13 @@ void GSDevice::AgePool()
 	}
 }
 
+void GSDevice::AgePool()
+{
+	FlushDeferredDraws();
+	m_frame++;
+	EvictOldPoolTextures();
+}
+
 void GSDevice::AgePoolAfterPresentCapSkip()
 {
 	FlushDeferredDraws();
@@ -1036,24 +1039,7 @@ void GSDevice::AgePoolAfterPresentCapSkip()
 	if (++m_frames_since_pool_cleanup < MAX_CLEANUP_DEFERRAL)
 		return;
 	m_frames_since_pool_cleanup = 0;
-
-	// Toss out textures when they're not too-recently used.
-	for (u32 pool_idx = 0; pool_idx < m_pool.size(); pool_idx++)
-	{
-		const u32 max_age = GetPoolMaxAge(pool_idx == 0);
-		FastList<GSTexture*>& pool = m_pool[pool_idx];
-		while (!pool.empty())
-		{
-			GSTexture* back = pool.back();
-			if ((m_frame - back->GetLastFrameUsed()) < max_age)
-				break;
-
-			m_pool_memory_usage -= back->GetMemUsage();
-			delete back;
-
-			pool.pop_back();
-		}
-	}
+	EvictOldPoolTextures();
 }
 
 void GSDevice::PurgePool()
@@ -1087,16 +1073,6 @@ GSTexture* GSDevice::CreateFeedbackTarget(int w, int h, GSTexture::Format format
 GSTexture* GSDevice::CreateFeedbackTarget(const GSVector2i& size, GSTexture::Format format, bool clear, bool prefer_reuse)
 {
 	return FetchSurface(GSTexture::FeedbackTarget, size.x, size.y, 1, format, clear, prefer_reuse);
-}
-
-GSTexture* GSDevice::CreateShaderWriteTarget(int w, int h, GSTexture::Format format, bool clear, bool prefer_reuse)
-{
-	return FetchSurface(GSTexture::ShaderWriteTarget, w, h, 1, format, clear, prefer_reuse);
-}
-
-GSTexture* GSDevice::CreateShaderWriteTarget(const GSVector2i& size, GSTexture::Format format, bool clear, bool prefer_reuse)
-{
-	return FetchSurface(GSTexture::ShaderWriteTarget, size.x, size.y, 1, format, clear, prefer_reuse);
 }
 
 GSTexture::Usage GSDevice::GetDepthStencilUsage() const
@@ -1256,7 +1232,7 @@ void GSDevice::StretchRectAuto(GSTexture* sTex, const GSVector4& sRect, GSTextur
 	if (shader.SupportsBilinear() && filter == Biln)
 	{
 		// Bilinear is emulated in the shader.
-		shader.SetFilter(Biln);
+		shader = shader.SetFilter(Biln);
 		filter = Nearest;
 	}
 	StretchRect(sTex, sRect, dTex, dRect, shader, filter);
@@ -1331,21 +1307,18 @@ bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
 void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
 {
 	m_rows_serial++;
-	// A backend without a row path of its own (no m_rows_defer: DoDrawRow is the default, DoRenderHW) draws a row
-	// exactly as RenderHW would, so with coalescing on it goes through RenderHW and the scheduler can hold it. Drawn
-	// below, it would flush the queue and start a pass of its own, and since most draws in a frame are state-table
-	// rows, coalescing would never get a run together on those backends (Metal: Dirge of Cerberus ~600 passes per
-	// frame with it on or off).
-	if (!m_rows_defer && GSConfig.CoalesceRenderPasses && !m_flushing)
+	// With coalescing on a row is a draw like any other, so that the render-pass scheduler can hold it. Drawn at once it
+	// would first empty the scheduler's queue, and most draws in a frame are rows, so no run would ever get together.
+	// The rows' own hold below stays out of it: two queues would have to be ordered against each other.
+	if (GSConfig.CoalesceRenderPasses)
 	{
 		RenderHW(config);
 		return;
 	}
-	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
-	// the two would have to be ordered against each other: rows wait only with it off.
+	// m_flushing: a row drawn while pending rows are recorded.
 	// Colour clipping is a state machine across draws that lives in the caller's configuration: the backend writes its
 	// mode and update area back into it, and the next draws read them. Such a draw is drawn now.
-	if (!m_rows_defer || GSConfig.CoalesceRenderPasses || m_flushing || IsDSInRTActive() || m_colclip_rt ||
+	if (!m_rows_defer || m_flushing || IsDSInRTActive() || m_colclip_rt ||
 		config.colclip_mode != GSHWDrawConfig::ColClipMode::NoModify || config.ps.colclip_hw ||
 		config.colclip_native_scale > 1.0f)
 	{
@@ -1374,13 +1347,8 @@ void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
 	// While twins are held, only a base on their targets that reads neither, and that the backend draws in the open
 	// pass, goes ahead of them. Anything else records what is pending first: the open group, then the twins.
 	const bool base = GSRowEmitter::CanBeTwinBase(config);
-	if (rows.Held() != 0)
-	{
-		if (base && rows.MayGoAhead(config) && RowsMayGoAhead(config))
-			rows.NoteAhead();
-		else
-			FlushDeferredDraws();
-	}
+	if (rows.Held() != 0 && !(base && rows.MayGoAhead(config) && RowsMayGoAhead(config)))
+		FlushDeferredDraws();
 
 	if (RowsJoin(config, cache))
 	{
@@ -1440,9 +1408,10 @@ void GSDevice::DoDrawMultiStretchRects(
 {
 	for (u32 i = 0; i < num_rects; i++)
 	{
+		// A shader that filters by itself keeps the filter the caller gave it, and takes a point sampler.
 		const MultiStretchRect& sr = rects[i];
-		g_gs_device->StretchRect(sr.src, sr.src_rect, dTex, sr.dst_rect,
-			shader.SetMask(rects[0].wmask.wrgba).SetFilter(sr.filter), sr.filter);
+		StretchRect(sr.src, sr.src_rect, dTex, sr.dst_rect, shader.SetMask(sr.wmask.wrgba),
+			shader.SupportsBilinear() ? Nearest : sr.filter);
 	}
 }
 
@@ -1822,6 +1791,18 @@ bool GSDevice::GetFSR1ShaderSource(std::string* source, bool easu_pass)
 	return true;
 }
 
+bool GSDevice::ResizeShaderWriteTexture(GSTexture*& tex, int width, int height, const char* name)
+{
+	if (tex && tex->GetWidth() == width && tex->GetHeight() == height)
+		return true;
+
+	delete tex;
+	tex = CreateSurface(GSTexture::ShaderWriteTexture, width, height, 1, GSTexture::Format::Color);
+	if (!tex)
+		Console.Error("Failed to allocate %s texture.", name);
+	return tex != nullptr;
+}
+
 void GSDevice::CAS(GSTexture*& tex, GSVector4i& src_rect, GSVector4& src_uv, const GSVector4& draw_rect, bool sharpen_only)
 {
 	FlushDeferredDraws();
@@ -1831,16 +1812,8 @@ void GSDevice::CAS(GSTexture*& tex, GSVector4i& src_rect, GSVector4& src_uv, con
 	const int src_offset_y = static_cast<int>(src_rect.y);
 
 	GSTexture* src_tex = tex;
-	if (!m_cas || m_cas->GetWidth() != dst_width || m_cas->GetHeight() != dst_height)
-	{
-		delete m_cas;
-		m_cas = CreateSurface(GSTexture::ShaderWriteTexture, dst_width, dst_height, 1, GSTexture::Format::Color);
-		if (!m_cas)
-		{
-			Console.Error("Failed to allocate CAS RW texture.");
-			return;
-		}
-	}
+	if (!ResizeShaderWriteTexture(m_cas, dst_width, dst_height, "CAS RW"))
+		return;
 
 	std::array<u32, NUM_CAS_CONSTANTS> consts;
 	CasSetup(&consts[0], &consts[4], static_cast<float>(GSConfig.CAS_Sharpness) * 0.01f,
@@ -1901,9 +1874,6 @@ void GSDevice::FSR1Upscale(GSTexture*& tex, GSVector4i& src_rect, GSVector4& src
 	if (dst_width <= 0 || dst_height <= 0)
 		return;
 
-	// Anchored inside FSR1Upscale explicitly: the first attempt at this matched an identical
-	// "GSTexture* src_tex = tex;" line in GSDevice::CAS, which FSR REPLACES, so the log could
-	// never fire and made a working pass look dead.
 	static int s_logged_w = 0, s_logged_h = 0;
 	if (s_logged_w != dst_width || s_logged_h != dst_height)
 	{
@@ -1917,25 +1887,10 @@ void GSDevice::FSR1Upscale(GSTexture*& tex, GSVector4i& src_rect, GSVector4& src
 
 	// Two targets, not one: RCAS is a separate dispatch that reads EASU's whole output, so it
 	// cannot write in place.
-	if (!m_fsr1_easu || m_fsr1_easu->GetWidth() != dst_width || m_fsr1_easu->GetHeight() != dst_height)
+	if (!ResizeShaderWriteTexture(m_fsr1_easu, dst_width, dst_height, "FSR1 EASU") ||
+		!ResizeShaderWriteTexture(m_fsr1_output, dst_width, dst_height, "FSR1 RCAS"))
 	{
-		delete m_fsr1_easu;
-		m_fsr1_easu = CreateSurface(GSTexture::ShaderWriteTexture, dst_width, dst_height, 1, GSTexture::Format::Color);
-		if (!m_fsr1_easu)
-		{
-			Console.Error("Failed to allocate FSR1 EASU texture.");
-			return;
-		}
-	}
-	if (!m_fsr1_output || m_fsr1_output->GetWidth() != dst_width || m_fsr1_output->GetHeight() != dst_height)
-	{
-		delete m_fsr1_output;
-		m_fsr1_output = CreateSurface(GSTexture::ShaderWriteTexture, dst_width, dst_height, 1, GSTexture::Format::Color);
-		if (!m_fsr1_output)
-		{
-			Console.Error("Failed to allocate FSR1 RCAS texture.");
-			return;
-		}
+		return;
 	}
 
 	// Zero-initialised, and pushed whole by both passes: the shader reads the fifth vector
@@ -2002,16 +1957,8 @@ void GSDevice::SGSRUpscale(GSTexture*& tex, GSVector4i& src_rect, GSVector4& src
 	}
 
 	// One target, unlike FSR1: SGSR is a single pass, so there is no intermediate to hand on.
-	if (!m_sgsr_output || m_sgsr_output->GetWidth() != dst_width || m_sgsr_output->GetHeight() != dst_height)
-	{
-		delete m_sgsr_output;
-		m_sgsr_output = CreateSurface(GSTexture::ShaderWriteTexture, dst_width, dst_height, 1, GSTexture::Format::Color);
-		if (!m_sgsr_output)
-		{
-			Console.Error("Failed to allocate SGSR output texture.");
-			return;
-		}
-	}
+	if (!ResizeShaderWriteTexture(m_sgsr_output, dst_width, dst_height, "SGSR output"))
+		return;
 
 	// The picture occupies src_rect inside a larger merge target, so the shader is told where it
 	// is rather than assuming the whole texture — the same problem FsrEasuConOffset solves for

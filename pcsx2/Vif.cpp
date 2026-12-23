@@ -26,6 +26,7 @@ void vif1Reset()
 	/* Reset the whole VIF, meaning the internal pcsx2 vars, and all the registers */
 	std::memset(&vif1, 0, sizeof(vif1));
 	std::memset(&vif1Regs, 0, sizeof(vif1Regs));
+	vif1FifoClear();
 
 	resetNewVif(1);
 }
@@ -54,8 +55,7 @@ void vif1MtvuChanged(bool was_mtvu)
 	{
 		vu1Thread.WaitVU();
 		vif1.MaskRow = vu1Thread.vif.MaskRow;
-		// Without MTVU nothing else takes in the VU thread's program ends.
-		vu1Thread.ReadVU1Ends();
+		vu1EndThreadProgram();
 	}
 }
 
@@ -242,6 +242,10 @@ __fi void vif1FBRST(u32 value)
 				break;
 			}
 
+			// VIF1 goes on with what its FIFO holds, also if D1 is off by now.
+			if (vif1FifoWords() != 0)
+				CPU_INT(VIF_VU1_FINISH, 0);
+
 			//vif1ch.chcr.STR = true;
 		}
 	}
@@ -275,6 +279,7 @@ __fi void vif1FBRST(u32 value)
 		vif1.cmd = 0;
 		vif1.vifstalled.enabled = false;
 		vif1Regs.stat._u32 = 0;
+		vif1FifoClear();
 	}
 }
 

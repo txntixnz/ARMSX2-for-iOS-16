@@ -118,6 +118,12 @@ namespace GameList
 	/// Do *not* call while the system is running, it will mess with CDVD state. Hold the CDVD lock for a disc image.
 	bool PopulateEntryFromPath(const std::string& path, GameList::Entry* entry);
 
+	/// PopulateEntryFromPath() for a caller that does not hold the CDVD lock, which must not be the CPU thread or one that
+	/// draws. Takes the lock for a file that is read through the disc reader. A game that is booting or running keeps it, so
+	/// that fails at once then. Otherwise waits up to CDVD_LOCK_WAIT for another image that is being read, or for a game
+	/// that is closing.
+	bool IdentifyPath(const std::string& path, GameList::Entry* entry);
+
 	// Game list access. It's the caller's responsibility to hold the lock while manipulating the entry in any way.
 	std::unique_lock<std::recursive_mutex> GetLock();
 	const Entry* GetEntryByIndex(u32 index);
@@ -131,7 +137,9 @@ namespace GameList
 	/// If only_cache is set, no new files will be scanned, only those present in the cache.
 	void Refresh(bool invalidate_cache, bool only_cache = false, ProgressCallback* progress = nullptr);
 
-	/// Re-scans a single entry in the game list. Fails while something else reads a disc: a running game, or a scan.
+	/// Re-scans a single entry in the game list. Returns false while something else reads a disc: a running game, or a scan.
+	/// The next scan then reads the file again, though it has not changed. A file that is gone or excluded has nothing to scan,
+	/// which is no failure.
 	bool RescanPath(const std::string& path);
 
 	/// Looks up the serial and CRC for a game in the most efficient manner possible (i.e. cache or scan).
@@ -162,7 +170,7 @@ namespace GameList
 	bool DownloadCovers(const std::vector<std::string>& url_templates, bool use_serial = false, ProgressCallback* progress = nullptr,
 		std::function<void(const Entry*, std::string)> save_callback = {});
 
-	// Custom properties support. Saving one changes the listed game and the cache, and reads no disc.
+	// Custom properties support. Saving one changes the listed game and the cache, also during a scan, and reads no disc.
 	void CheckCustomAttributesForPath(const std::string& path, bool& has_custom_title, bool& has_custom_region);
 	void SaveCustomTitleForPath(const std::string& path, const std::string& custom_title);
 	void SaveCustomRegionForPath(const std::string& path, int custom_region);

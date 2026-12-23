@@ -344,6 +344,7 @@ void SettingsWindow::onCopyGlobalSettingsClicked()
 		return;
 	}
 
+	QtHost::RereadGameSettings(m_sif.get());
 	{
 		auto lock = Host::GetSettingsLock();
 		Pcsx2Config::CopyConfiguration(m_sif.get(), *Host::Internal::GetBaseSettingsLayer(), m_serial);
@@ -716,7 +717,7 @@ void SettingsWindow::saveAndReloadGameSettings()
 
 void SettingsWindow::openGamePropertiesDialog(const GameList::Entry* game, const std::string_view title, std::string serial, u32 disc_crc, bool is_elf, const char* category)
 {
-	std::string filename = VMManager::GetGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
+	std::string filename = VMManager::FindGameSettingsPath(!is_elf ? serial : std::string_view(), disc_crc);
 
 	// check for an existing dialog with this filename
 	for (SettingsWindow* dialog : s_open_game_properties_dialogs)
