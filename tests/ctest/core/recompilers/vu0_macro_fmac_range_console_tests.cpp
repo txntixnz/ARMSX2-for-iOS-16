@@ -33,11 +33,10 @@
 //
 // The recompiler's column is scored at vuClampMode 4, the top of the ladder:
 // the adder's guard mask, which moves nothing here, the multiply's MAC U, which
-// moves eight columns across four rows, and MAC O for MUL, ADD and SUB, which
-// moves fourteen across seven. What the O model does not reach is MADD and
-// MSUB, whose accumulate reads a product the host has already saturated -- rows
-// 28-31 and 51-53 -- and the value column, where an exponent-255 operand is a
-// NaN to every host op the arithmetic runs through.
+// moves eight columns across four rows, and the range check, which sends every
+// lane at the top of the range to the exact model for its word, its MAC O and
+// a multiply-add product's sticky bits, which mode 4 also takes from the host
+// product in range. What mode 4 still misses is the adder's U (row 21).
 //
 // All three sit at vuClampMode 4. NoModeBelowFourCarriesTheModels is the same
 // table at every mode under it.
@@ -133,11 +132,13 @@ constexpr u8 kColBit[] = {VSB_VALUE, VSB_MAC, VSB_STAT};
 int PopCount(u8 v) { return (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1); }
 
 // The mode the tables below are scored at, and what the recompiler's column
-// comes to under it, where no exact model is emitted. Mode 2 is one column
+// comes to under it, where no flag model is emitted. Mode 2 is one column
 // better than 1: from there the multiplicands are bounded (cop2ClampProducts),
-// so row 27's 0 * 2^128 is a zero rather than a NaN.
+// so row 27's 0 * 2^128 is a zero rather than a NaN. Mode 3 runs the exact
+// model on every lane at the top of the range, so all of its misses are MAC
+// and STATUS columns: the O and U bits, and the multiply stage's sticky bits.
 constexpr int kVuSatScoredMode = 4;
-constexpr int kVuSatUnmodelledBadJit[] = {0, 76, 75, 75}; // by mode, 1-3
+constexpr int kVuSatUnmodelledBadJit[] = {0, 76, 75, 43}; // by mode, 1-3
 
 } // namespace
 
@@ -214,32 +215,37 @@ TEST(Vu0MacroFmacRangeConsole, ControlsSeparate)
 // whose operands was already zero -- which row 22 is, and which must keep
 // scoring clean at every mode. Below 4 the recompiler carries none of it, so
 // those four rows lose both flag columns, the rows MAC O and the ceiling carry
-// lose theirs, and nothing else may move.
+// lose theirs, and at modes 1 and 2 nothing else may move. At mode 3 the value
+// column is clean on every row.
 TEST(Vu0MacroFmacRangeConsole, NoModeBelowFourCarriesTheModels)
 {
 	for (int mode = 1; mode <= 3; ++mode)
 	{
 		SCOPED_TRACE(::testing::Message() << "vuClampMode " << mode);
-		int bad = 0;
+		int bad = 0, badValues = 0;
 		for (int i = 0; i < kVuSatCaseCount; ++i)
 		{
 			const VuSatCase& c = kVuSatCases[i];
 			const u32 word = Encode(c);
 			ASSERT_NE(word, 0u) << "case " << i << ": no encoder for op " << int(c.op);
-			bad += PopCount(Misses(c, RunCase(c, word, true, mode)));
+			const u8 m = Misses(c, RunCase(c, word, true, mode));
+			bad += PopCount(m);
+			badValues += (m & VSB_VALUE) != 0;
 		}
-		std::printf("vuClampMode %d: %d column misses\n", mode, bad);
+		std::printf("vuClampMode %d: %d column misses, %d of them values\n", mode, bad, badValues);
 		EXPECT_EQ(bad, kVuSatUnmodelledBadJit[mode]);
+		if (mode == 3)
+			EXPECT_EQ(badValues, 0);
 	}
-	EXPECT_GT(kVuSatUnmodelledBadJit[3], kVuSatBadJit)
+	EXPECT_GT(kVuSatUnmodelledBadJit[2], kVuSatBadJit)
 		<< "mode 4 has stopped carrying the models these rows are here for";
 }
 
 // The same rows with the destination on top of the first operand.
 // cop2ResultReg hands fd its own cache register on a full mask, so
-// `vsub.xyzw vf1, vf1, vf2` computes over the very register the saturated
-// word's sign is read from -- which is why cop2EmitGuardedAddSub copies it
-// aside first, and dropping that copy moves no other test in the tree.
+// `vsub.xyzw vf1, vf1, vf2` would compute over an operand the exact model
+// still has to read after the host op; at mode 4 the result goes to a scratch
+// register instead and the dest-mask write moves it (cop2EmitExactRangeFmac).
 //
 // Nothing here is a console claim: the capture only ever ran fd == vf4, and the
 // VU reads both operands before it writes, so what this asserts is that the two
@@ -276,8 +282,8 @@ TEST(Vu0MacroFmacRangeConsole, AliasingTheFirstOperandChangesNothing)
 }
 
 // What passing looks like once the FMAC range model is right, and the source
-// of the known-bad masks. Run it with --gtest_also_run_disabled_tests and feed
-// its VUSAT-MISS lines to captures/vusat/gen_autocases.py.
+// of the known-bad masks. Run it with --gtest_also_run_disabled_tests; each
+// VUSAT-MISS line it prints is one bit of autocases_vusat.h's masks.
 TEST(Vu0MacroFmacRangeConsole, DISABLED_DumpConsoleComparison)
 {
 	for (int i = 0; i < kVuSatCaseCount; ++i)

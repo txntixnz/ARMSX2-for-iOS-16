@@ -12,8 +12,10 @@ namespace a64 = vixl::aarch64;
 // ========================================================================
 //  The VU FMAC's MAC U and MAC O, as four-lane predicates
 // ========================================================================
-// All-ones-or-zero lane masks for armEmitPackSignZeroBits. Both the COP2 macro
-// path (iCOP2-arm64.cpp) and microVU (microVU_Upper-arm64.inl) emit them.
+// All-ones-or-zero lane masks for armEmitPackSignZeroBits. microVU
+// (microVU_Upper-arm64.inl) emits all of them. The COP2 macro path
+// (iCOP2-arm64.cpp) emits the multiply's exact-zero test and takes MAC O, with
+// the saturated word, from the exact model its range check calls.
 //
 // The VU's largest value is 0x7FFFFFFF, a binade above single precision, so
 // overflow cannot be read off a host Inf. Every threshold below is tested on a
@@ -74,10 +76,10 @@ __fi static void armEmitVuMulExactZero(const a64::VRegister& dst, const a64::VRe
 }
 
 // The word the console leaves in a lane that saturated: 0x7FFFFFFF with the
-// result's sign, a binade above the +/-FLT_MAX either emitter's result clamp
-// can reach. It is substituted from the O predicate rather than computed, so
-// that predicate feeds the value and not only the flags -- which is why both
-// emitters build it whether or not anything reads MAC or STATUS.
+// result's sign, a binade above the +/-FLT_MAX microVU's result clamp can
+// reach. It is substituted from the O predicate rather than computed, so that
+// predicate feeds the value and not only the flags -- which is why microVU
+// builds it whether or not anything reads MAC or STATUS.
 //
 // `sign` is the first addend for an add or a sub. ADD overflows only when the
 // two signs agree and SUB only when they differ, so either way the magnitudes
@@ -360,4 +362,130 @@ __fi static void armEmitVuDefectiveMul(const a64::VRegister& dst, const a64::VRe
 	armAsm->Bic(t.V16B(), t.V16B(), u.V16B());
 	armAsm->Umaxv(t.S(), t.V4S());
 	armAsm->Fmov(*floorBlocked, t.S());
+}
+
+// ========================================================================
+//  Pass-throughs of an exponent-255 operand
+// ========================================================================
+// Sums and products the console forms from an exponent-255 word and an operand
+// that leaves it unchanged, where the host has only Inf or NaN for it:
+//
+//   add/sub  the other operand's exponent is at most 230 -- 25 or more below,
+//            where the guard mask keeps nothing of it but its sign; a zero or
+//            a denormal included. The answer is the exponent-255 operand,
+//            negated where it is a sub's ft.
+//   mul      the other operand is +-1.0. The answer is the exponent-255
+//            operand with the product's sign, one ULP low where it is ft and
+//            fires the deficit predicate (`deficit`).
+//
+// `dst` receives the answer in those lanes and 0 in the rest; an answer is
+// never 0. Both read the operands as they are before any clamp. `t1` and `t2`
+// are scratch, and none of dst/t1/t2 may be `a` or `b`.
+__fi static void armEmitVuAddPassThrough(const a64::VRegister& dst, const a64::VRegister& a,
+	const a64::VRegister& b, bool issub, const a64::VRegister& t1, const a64::VRegister& t2)
+{
+	for (const a64::VRegister& r : {dst, t1, t2})
+		pxAssert(!r.Is(a) && !r.Is(b));
+	pxAssert(!dst.Is(t1) && !dst.Is(t2) && !t1.Is(t2));
+
+	armAsm->Shl(t1.V4S(), a.V4S(), 1);
+	armAsm->Shl(t2.V4S(), b.V4S(), 1);
+	armAsm->Umax(dst.V4S(), t1.V4S(), t2.V4S());
+	armAsm->Umin(t1.V4S(), t1.V4S(), t2.V4S());
+	armAsm->Movi(t2.V4S(), 0xFF, a64::LSL, 24);
+	armAsm->Cmhs(dst.V4S(), dst.V4S(), t2.V4S()); // the larger at exponent 255
+	armAsm->Movi(t2.V4S(), 0xE7, a64::LSL, 24);
+	armAsm->Cmhi(t1.V4S(), t2.V4S(), t1.V4S());   // the smaller at 230 or below
+	armAsm->And(t1.V16B(), t1.V16B(), dst.V16B());
+
+	armAsm->Shl(dst.V4S(), a.V4S(), 1);
+	armAsm->Shl(t2.V4S(), b.V4S(), 1);
+	armAsm->Cmhi(dst.V4S(), t2.V4S(), dst.V4S()); // b is the larger
+	if (issub)
+	{
+		armAsm->Fneg(t2.V4S(), b.V4S());
+		armAsm->Bsl(dst.V16B(), t2.V16B(), a.V16B());
+	}
+	else
+	{
+		armAsm->Bsl(dst.V16B(), b.V16B(), a.V16B());
+	}
+	armAsm->And(dst.V16B(), dst.V16B(), t1.V16B());
+}
+
+__fi static void armEmitVuMulPassThrough(const a64::VRegister& dst, const a64::VRegister& a,
+	const a64::VRegister& b, bool deficit, const a64::VRegister& t1, const a64::VRegister& t2)
+{
+	for (const a64::VRegister& r : {dst, t1, t2})
+		pxAssert(!r.Is(a) && !r.Is(b));
+	pxAssert(!dst.Is(t1) && !dst.Is(t2) && !t1.Is(t2));
+
+	armAsm->Shl(t1.V4S(), a.V4S(), 1);
+	armAsm->Shl(t2.V4S(), b.V4S(), 1);
+	armAsm->Umax(dst.V4S(), t1.V4S(), t2.V4S());
+	armAsm->Umin(t1.V4S(), t1.V4S(), t2.V4S());
+	armAsm->Movi(t2.V4S(), 0x7F, a64::LSL, 24);
+	armAsm->Cmeq(t1.V4S(), t1.V4S(), t2.V4S());   // the smaller is 1.0
+	armAsm->Movi(t2.V4S(), 0xFF, a64::LSL, 24);
+	armAsm->Cmhs(t2.V4S(), dst.V4S(), t2.V4S());  // the larger at exponent 255
+	armAsm->And(t1.V16B(), t1.V16B(), t2.V16B());
+	armAsm->Eor(t2.V16B(), a.V16B(), b.V16B());
+	armAsm->Sri(t2.V4S(), dst.V4S(), 1);          // the product's sign, the larger's magnitude
+	armAsm->And(dst.V16B(), t2.V16B(), t1.V16B());
+	if (!deficit)
+		return;
+
+	// ft = 1.0 never fires the predicate, so it needs no test of which side
+	// is the exponent-255 one. An all-ones lane added is the decrement.
+	armEmitVuMulDeficitPredicate(t1, b, t2);
+	armAsm->Cmtst(t1.V4S(), t1.V4S(), t1.V4S());
+	armAsm->Cmtst(t2.V4S(), dst.V4S(), dst.V4S());
+	armAsm->And(t1.V16B(), t1.V16B(), t2.V16B());
+	armAsm->Add(dst.V4S(), dst.V4S(), t1.V4S());
+}
+
+// MADD/MSUB and their A-forms: an exponent-255 ACC plus or minus a product at
+// exponent 230 or below is ACC. The product's exponent is taken from the
+// operand words, e_a + e_b - 127 + carry, which covers an exponent-255
+// multiplicand too; a zero or denormal one has exponent 0. The carry comes from
+// a host multiply of the two mantissas under exponent 140: s = e_a + e_b + 153
+// + carry, and the product is at 230 or below where s < 511.
+//
+// Same contract as the two above, with `acc` read alongside `a` and `b`.
+__fi static void armEmitVuMulAddPassThrough(const a64::VRegister& dst, const a64::VRegister& acc,
+	const a64::VRegister& a, const a64::VRegister& b, const a64::VRegister& t1, const a64::VRegister& t2)
+{
+	for (const a64::VRegister& r : {dst, t1, t2})
+		pxAssert(!r.Is(a) && !r.Is(b) && !r.Is(acc));
+	pxAssert(!dst.Is(t1) && !dst.Is(t2) && !t1.Is(t2));
+
+	armAsm->Movi(dst.V4S(), 0x46, a64::LSL, 24);
+	armAsm->Shl(t1.V4S(), a.V4S(), 9);
+	armAsm->Sri(dst.V4S(), t1.V4S(), 9);
+	armAsm->Movi(t2.V4S(), 0x46, a64::LSL, 24);
+	armAsm->Shl(t1.V4S(), b.V4S(), 9);
+	armAsm->Sri(t2.V4S(), t1.V4S(), 9);
+	armAsm->Fmul(dst.V4S(), dst.V4S(), t2.V4S());
+	armAsm->Ushr(dst.V4S(), dst.V4S(), 23);       // 153 + carry
+	armAsm->Shl(t1.V4S(), a.V4S(), 1);
+	armAsm->Usra(dst.V4S(), t1.V4S(), 24);
+	armAsm->Shl(t1.V4S(), b.V4S(), 1);
+	armAsm->Usra(dst.V4S(), t1.V4S(), 24);        // s = e_a + e_b + 153 + carry
+	armAsm->Movi(t1.V4S(), 0x01, a64::MSL, 8);    // 511
+	armAsm->Cmhi(dst.V4S(), t1.V4S(), dst.V4S()); // the product at 230 or below
+
+	armAsm->Shl(t1.V4S(), acc.V4S(), 1);
+	armAsm->Movi(t2.V4S(), 0xFF, a64::LSL, 24);
+	armAsm->Cmhs(t1.V4S(), t1.V4S(), t2.V4S());   // ACC at exponent 255
+	armAsm->And(dst.V16B(), dst.V16B(), t1.V16B());
+	armAsm->And(dst.V16B(), dst.V16B(), acc.V16B());
+}
+
+// `dst` takes the pass-through word in the lanes `pass` marks. `t` is scratch.
+__fi static void armEmitVuPassThroughSelect(const a64::VRegister& dst, const a64::VRegister& pass,
+	const a64::VRegister& t)
+{
+	pxAssert(!t.Is(dst) && !t.Is(pass));
+	armAsm->Cmeq(t.V4S(), pass.V4S(), 0);
+	armAsm->Bif(dst.V16B(), pass.V16B(), t.V16B());
 }

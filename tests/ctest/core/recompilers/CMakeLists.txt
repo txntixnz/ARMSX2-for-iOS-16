@@ -124,6 +124,7 @@ add_pcsx2_test(recompiler_tests
 	ee_vu0_cop2_sub_mul_clamp_tests.cpp
 	ee_vu0_cop2_madda_bc_tests.cpp
 	ee_vu0_cop2_extra_clamp_tests.cpp
+	ee_vu0_cop2_emit_listing_tests.cpp
 	vu0_harness_validation_tests.cpp
 	vu0_alu_upper_tests.cpp
 	vu0_alu_lower_tests.cpp
@@ -236,6 +237,8 @@ add_pcsx2_test(recompiler_tests
 	ee_lsu_console_conformance_tests.cpp
 	vu0_macro_console_conformance_tests.cpp
 	vu0_macro_fmac_range_console_tests.cpp
+	vu0_macro_range_level_console_tests.cpp
+	vu0_macro_range_level_consumer_tests.cpp
 	vu0_macro_fmac_underflow_console_tests.cpp
 	vu0_macro_guard_mask_console_tests.cpp
 	vu_madd_contract_console_tests.cpp
@@ -257,6 +260,9 @@ add_pcsx2_test(recompiler_tests
 	vu_micro_fmac_uo_tests.cpp
 	vu_micro_guard_mask_console_tests.cpp
 	vu_micro_fmac_console_tests.cpp
+	vu_op_wlane_console_tests.cpp
+	vu_passthrough_tests.cpp
+	vu_operand_magnitude_tests.cpp
 	vu_mul_deficit_tests.cpp
 	vm_reset_tests.cpp
 )
