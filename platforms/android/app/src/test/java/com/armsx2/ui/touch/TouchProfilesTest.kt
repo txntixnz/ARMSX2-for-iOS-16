@@ -41,12 +41,15 @@ class TouchProfilesTest {
 
     @Before fun twoProfiles() {
         MainActivityRuntime.prefs = FakeSharedPreferences(folderChecked = true)
+        dataFolder(root.root.path)
+        folder.deleteRecursively()
         MainActivityRuntime.eState.value = EmuState.STOPPED
         TouchControls.discardEdits()
         profiles(profile("Default", wide, tall), profile("Racing", raceWide, raceTall))
     }
 
     @After fun landscapeAndNoGame() {
+        dataFolder(null)
         TouchControls.portrait.value = false
         MainActivityRuntime.eState.value = EmuState.STOPPED
         MainActivityRuntime.currentGame.value = null
@@ -275,6 +278,17 @@ class TouchProfilesTest {
         assertEquals(listOf(edited, 0.6f), saved("New"))
     }
 
+    @Test fun aResetOutsideAGameIsOverOnceItIsSavedAsAProfile() {
+        // "Old" has no portrait layout: it shows the landscape one until portrait is saved.
+        profiles(profile("Default", wide, tall), profile("Old", raceWide))
+        hold(portrait = false)
+        TouchControls.resetActiveToDefault()
+        TouchControls.saveAsNewProfile("New")
+        TouchControls.saveAsNewProfile("Old")
+        TouchControls.saveLiveLayoutToActive()
+        assertEquals(listOf(defaultWide, null), saved("Old"))
+    }
+
     @Test fun saveAfterResetAndSaveAsReplacesBothLayoutsOfTheGame() {
         for ((portrait, expected) in listOf(false to listOf(edited, defaultTall), true to listOf(defaultWide, edited))) {
             twoProfiles()
@@ -373,6 +387,122 @@ class TouchProfilesTest {
         assertEquals(listOf(edited, 0.7f), savedForGame("SLUS-20002"))
     }
 
+    /** The screen of the running game is turned. */
+    private fun turn(serial: String? = SERIAL) {
+        TouchControls.portrait.value = !TouchControls.portrait.value
+        TouchControls.applyForSerial(serial)
+    }
+
+    @Test fun aTurnAfterResetInAGameShowsTheDefaultAndSaveStoresBoth() {
+        for (portrait in listOf(false, true)) {
+            twoProfiles()
+            TouchControls.portrait.value = portrait
+            pausedGame(landscape = 0.6f, portrait = 0.7f)
+            TouchControls.resetActiveToDefault()
+            turn()
+            assertEquals(if (portrait) defaultWide else defaultTall, shown())
+            TouchControls.saveLiveLayoutToActive()
+            assertEquals(listOf(defaultWide, defaultTall), savedForGame())
+        }
+    }
+
+    @Test fun aTurnAfterResetOutsideAGameShowsTheDefaultAndSaveStoresBoth() {
+        for (portrait in listOf(false, true)) {
+            twoProfiles()
+            hold(portrait)
+            TouchControls.resetActiveToDefault()
+            hold(!portrait)
+            assertEquals(if (portrait) defaultWide else defaultTall, shown())
+            TouchControls.saveLiveLayoutToActive()
+            assertEquals(listOf(defaultWide, defaultTall), saved("Default"))
+        }
+    }
+
+    @Test fun aTurnAfterResetInAGameWithoutASerialShowsTheDefault() {
+        MainActivityRuntime.eState.value = EmuState.PAUSED
+        hold(portrait = false)
+        TouchControls.resetActiveToDefault()
+        turn(serial = null)
+        assertEquals(defaultTall, shown())
+    }
+
+    @Test fun aTurnAfterSaveAsOfAResetShowsTheProfileSaved() {
+        TouchControls.portrait.value = false
+        pausedGame(landscape = 0.6f, portrait = 0.7f)
+        TouchControls.resetActiveToDefault()
+        edit()
+        TouchControls.saveAsNewProfile("New")
+        turn()
+        assertEquals(defaultTall, shown())
+        turn()
+        assertEquals(edited, shown())
+        assertEquals("New", TouchControls.activeProfileName.value)
+    }
+
+    @Test fun aTapOnTheProfileAResetWasSavedAsDoesNotEndIt() {
+        for (turned in listOf(false, true)) {
+            twoProfiles()
+            TouchControls.portrait.value = false
+            pausedGame(landscape = 0.6f, portrait = 0.7f)
+            TouchControls.resetActiveToDefault()
+            edit()
+            TouchControls.saveAsNewProfile("New")
+            if (turned) turn()
+            TouchControls.switchProfile("New")
+            TouchControls.saveLiveLayoutToActive()
+            assertEquals(listOf(edited, defaultTall), savedForGame())
+        }
+    }
+
+    @Test fun aResetIsNotForTheNextGame() {
+        TouchControls.portrait.value = false
+        pausedGame(landscape = 0.6f, portrait = 0.7f)
+        TouchControls.resetActiveToDefault()
+        pausedGame(landscape = 0.6f, portrait = 0.7f, serial = "SLUS-20002")
+        assertEquals(0.6f, shown())
+        edit()
+        TouchControls.saveLiveLayoutToActive()
+        assertEquals(listOf(edited, 0.7f), savedForGame("SLUS-20002"))
+        assertEquals(listOf(0.6f, 0.7f), savedForGame())
+    }
+
+    @Test fun aResetInAGameIsNotForTheProfilesOnceItHasEnded() {
+        TouchControls.portrait.value = false
+        pausedGame(landscape = 0.6f, portrait = 0.7f)
+        TouchControls.resetActiveToDefault()
+        MainActivityRuntime.eState.value = EmuState.STOPPED
+        hold(portrait = false)
+        assertEquals(wide, shown())
+        edit()
+        TouchControls.saveLiveLayoutToActive()
+        assertEquals(listOf(edited, tall), saved("Default"))
+        // Nor for the same game when it is started again.
+        pausedGame(landscape = 0.6f, portrait = 0.7f)
+        assertEquals(0.6f, shown())
+    }
+
+    @Test fun aResetOfAProfileIsNotForAGameStartedMeanwhile() {
+        hold(portrait = false)
+        TouchControls.resetActiveToDefault()
+        pausedGame(landscape = 0.6f, portrait = 0.7f)
+        assertEquals(0.6f, shown())
+        edit()
+        TouchControls.saveLiveLayoutToActive()
+        assertEquals(listOf(edited, 0.7f), savedForGame())
+    }
+
+    @Test fun aResetThatIsSavedOrDiscardedIsOver() {
+        for (end in listOf(TouchControls::saveLiveLayoutToActive, TouchControls::discardEdits, TouchControls::exitEditMode)) {
+            twoProfiles()
+            hold(portrait = false)
+            TouchControls.resetActiveToDefault()
+            end()
+            profiles(profile("Default", wide, tall))
+            hold(portrait = true)
+            assertEquals(tall, shown())
+        }
+    }
+
     @Test fun aResetEndsWithThePickOfAProfileInAGame() {
         pausedGame(landscape = 0.6f, portrait = 0.7f)
         TouchControls.resetActiveToDefault()
@@ -406,48 +536,168 @@ class TouchProfilesTest {
 
     // ---- The copies in the data folder ----
 
-    private fun files() = root.root.list()!!.sorted()
-    private fun read() = mutableListOf<TouchProfile>().also { TouchControls.importFolderProfilesInto(root.root, it) }.sortedBy { it.name }
+    private val folder get() = File(root.root, "inputprofiles")
+
+    private fun dataFolder(path: String?) = MainActivityRuntime::class.java.getDeclaredField("lastInitDataRoot")
+        .apply { isAccessible = true }.set(null, path)
+
+    /** A change of any touch setting, which writes the copies too. */
+    private fun changeASetting() = TouchControls.setGridSnap(true)
+
+    /** The app started again: with what it had stored, or [moved] to another phone with nothing but the data folder. */
+    private fun startAgain(moved: Boolean = false) {
+        if (moved) MainActivityRuntime.prefs = FakeSharedPreferences(folderChecked = true)
+        TouchControls::class.java.getDeclaredField("loaded").apply { isAccessible = true }.setBoolean(null, false)
+        TouchControls.ensureLoaded()
+    }
+
+    private fun files() = folder.list()!!.sorted()
+    private fun names() = TouchControls.profiles.map { it.name }.sorted()
+    private fun put(file: String, text: String) = File(folder.apply { mkdirs() }, file).writeText(text)
+    private fun put(file: String, profile: TouchProfile) = put(file, profile.toJson().toString())
+    private fun fileOf(name: String) = files().single { JSONObject(File(folder, it).readText()).getString("name") == name }
 
     @Test fun profilesWhoseNamesDifferOnlyInOtherLettersHaveACopyEach() {
         val list = listOf(profile("سباق", wide, tall), profile("قتال", raceWide), profile("レース", edited))
         profiles(*list.toTypedArray())
-        TouchControls.syncFolder(root.root)
-        assertEquals(list.map { it.name }.sorted(), read().map { it.name })
-        assertEquals(list.sortedBy { it.name }, read())
+        changeASetting()
+        startAgain(moved = true)
+        assertEquals(list.sortedBy { it.name }, TouchControls.profiles.sortedBy { it.name })
     }
 
     @Test fun profilesWhoseNamesDifferOnlyInCaseHaveACopyEach() {
         // A phone's shared storage and an SD card take the two names for one file.
         profiles(profile("GT", wide), profile("gt", raceWide))
-        TouchControls.syncFolder(root.root)
+        changeASetting()
         assertEquals(2, files().map { it.lowercase() }.distinct().size)
     }
 
     @Test fun aCopyUnderItsNameAloneIsReadAndReplaced() {
         val old = profile("Racing", raceWide, raceTall)
-        File(root.root, "Racing.touch.json").writeText(old.toJson().toString())
-        assertEquals(listOf(old), read())
-        profiles(old)
-        TouchControls.syncFolder(root.root)
+        put("Racing.touch.json", old)
+        startAgain(moved = true)
+        assertEquals(listOf(old), TouchControls.profiles.toList())
+        changeASetting()
         assertEquals(1, files().size)
-        assertEquals(listOf(old), read())
+        startAgain(moved = true)
+        assertEquals(listOf(old), TouchControls.profiles.toList())
     }
 
     @Test fun aDeletedProfilesCopyGoes() {
-        TouchControls.syncFolder(root.root)
+        changeASetting()
+        assertEquals(2, files().size)
         TouchControls.deleteProfile("Racing")
-        TouchControls.syncFolder(root.root)
-        assertEquals(listOf("Default"), read().map { it.name })
         assertEquals(1, files().size)
+        startAgain(moved = true)
+        assertEquals(listOf("Default"), names())
     }
 
     @Test fun aFileThatIsNotAProfileIsLeftAlone() {
-        File(root.root, "mine.touch.json").writeText("{\"name\": \"Mine\", \"layout\": {")
-        File(root.root, "pad.pad.json").writeText("{}")
-        TouchControls.syncFolder(root.root)
-        assertTrue(files().toString(), files().containsAll(listOf("mine.touch.json", "pad.pad.json")))
-        assertEquals(listOf("Default", "Racing"), read().map { it.name })
+        val others = mapOf(
+            "slip.touch.json" to "{\"name\": \"Mine\", \"layout\": {",
+            "other.touch.json" to "{\"speed\": 3}",
+            "pad.pad.json" to "{}",
+        )
+        others.forEach { (name, text) -> put(name, text) }
+        changeASetting()
+        assertEquals(others, others.mapValues { (name, _) -> File(folder, name).takeIf { it.isFile }?.readText() })
+        startAgain()
+        assertEquals(listOf("Default", "Racing"), names())
+    }
+
+    @Test fun aFilePutInWhileTheAppRunsBecomesAProfile() {
+        changeASetting()
+        put("friend.touch.json", profile("Friend", 0.6f, 0.7f))
+        changeASetting()
+        for (moved in listOf(false, true)) {
+            assertEquals(listOf("Default", "Friend", "Racing"), names())
+            assertEquals(listOf(0.6f, 0.7f), saved("Friend"))
+            startAgain(moved)
+        }
+    }
+
+    @Test fun aFileWithANameInUseAndOtherLayoutsBecomesAnotherProfile() {
+        for (ownFile in listOf(false, true)) for (whileItRuns in listOf(true, false)) {
+            twoProfiles()
+            changeASetting()
+            put(if (ownFile) fileOf("Racing") else "friend.touch.json", profile("Racing", 0.6f, 0.7f))
+            if (!whileItRuns) startAgain()
+            changeASetting()
+            for (moved in listOf(false, true, false)) {
+                assertEquals(listOf("Default", "Racing", "Racing (2)"), names())
+                assertEquals(listOf(raceWide, raceTall), saved("Racing"))
+                assertEquals(listOf(0.6f, 0.7f), saved("Racing (2)"))
+                startAgain(moved)
+                changeASetting()
+            }
+        }
+    }
+
+    @Test fun aProfileThatCameFromAFileCanBeEditedAndDeleted() {
+        changeASetting()
+        put("friend.touch.json", profile("Friend", 0.6f, 0.7f))
+        put("racing.touch.json", profile("Racing", 0.6f, 0.7f))
+        startAgain()
+        assertEquals(listOf("Default", "Friend", "Racing", "Racing (2)"), names())
+        for (name in listOf("Friend", "Racing (2)")) {
+            TouchControls.switchProfile(name)
+            edit()
+            TouchControls.saveLiveLayoutToActive()
+            assertEquals(listOf(edited, 0.7f), saved(name))
+        }
+        startAgain()
+        assertEquals(listOf("Default", "Friend", "Racing", "Racing (2)"), names())
+        TouchControls.deleteProfile("Friend")
+        TouchControls.deleteProfile("Racing (2)")
+        startAgain()
+        assertEquals(listOf("Default", "Racing"), names())
+        assertEquals(2, files().size)
+    }
+
+    @Test fun theProfilesOfAnOlderVersionStayOneEachWhenTheirButtonsAreChanged() {
+        // The pause button in the middle and the pressure button shown: both are changed once, at the start.
+        fun of(layout: TouchLayout, id: TouchButtonId) = layout.buttons.single { it.id == id }
+        profiles(TouchProfile("Default", TouchLayout(TouchLayout.default().buttons.map {
+            when (it.id) {
+                TouchButtonId.PAUSE -> it.copy(xFrac = 0.48f, yFrac = 0.5f)
+                TouchButtonId.PRESSURE -> it.copy(enabled = true)
+                else -> it
+            }
+        })))
+        changeASetting()
+        startAgain()
+        assertEquals(listOf("Default"), names())
+        val layout = TouchControls.profiles.single().layout
+        assertEquals(TouchControls.PAUSE_DEFAULT_X, of(layout, TouchButtonId.PAUSE).xFrac)
+        assertEquals(false, of(layout, TouchButtonId.PRESSURE).enabled)
+        assertEquals(1, files().size)
+    }
+
+    @Test fun theNameOfAFilePutInWhileTheAppRunsIsTaken() {
+        put("friend.touch.json", profile("Friend", 0.6f, 0.7f))
+        assertTrue(TouchControls.isProfileNameTaken("Friend"))
+        edit()
+        TouchControls.saveAsNewProfile("Friend")
+        assertEquals(listOf("Default", "Friend", "Racing"), names())
+        assertEquals(listOf(edited, 0.7f), saved("Friend"))
+    }
+
+    @Test fun aCopyThatCanNoLongerBeReadStaysAndTheProfileGetsAnotherOne() {
+        changeASetting()
+        val slip = "{\"name\": \"Racing\", \"layout\": {"
+        val file = fileOf("Racing")
+        put(file, slip)
+        TouchControls.switchProfile("Racing")
+        edit()
+        TouchControls.saveLiveLayoutToActive()
+        assertEquals(slip, File(folder, file).readText())
+        startAgain(moved = true)
+        assertEquals(listOf(edited, raceTall), saved("Racing"))
+        // Once the slip is gone, the file counts again.
+        put(file, profile("Racing", 0.6f, 0.7f))
+        changeASetting()
+        assertEquals(listOf("Default", "Racing", "Racing (2)"), names())
+        assertEquals(3, files().size)
     }
 
     private companion object {

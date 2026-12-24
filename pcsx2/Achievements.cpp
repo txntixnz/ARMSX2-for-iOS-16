@@ -44,10 +44,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <optional>
@@ -152,6 +155,10 @@ namespace Achievements
 
 	static bool CreateClient(rc_client_t** client, std::unique_ptr<HTTPDownloader>* http, const std::string& custom_host);
 	static void DestroyClient(rc_client_t** client, std::unique_ptr<HTTPDownloader>* http);
+	static bool IsSubmission(const HTTPDownloader::Request& request);
+	static void FinishSubmissions(rc_client_t* client, std::unique_ptr<HTTPDownloader> http);
+	static bool HasEnded(const std::future<void>& thread);
+	static void RestoreProgress(std::span<const u8> data);
 	static void ClientMessageCallback(const char* message, const rc_client_t* client);
 	static uint32_t ClientReadMemory(uint32_t address, uint8_t* buffer, uint32_t num_bytes, rc_client_t* client);
 	static void ClientServerCall(
@@ -242,8 +249,14 @@ namespace Achievements
 	// The name and token of a login that starts when s_login_request has its answer. Empty for none.
 	static std::pair<std::string, std::string> s_next_login;
 	static rc_client_async_handle_t* s_load_game_request;
+	// The progress in a state that was loaded while the game's set was on its way. ClientLoadGameCallback() restores it.
+	static std::vector<u8> s_waiting_progress;
 	// An unlock or score waits for a retry (rcheevos raises DISCONNECTED exactly then).
 	static bool s_server_disconnected = false;
+
+	// The threads of FinishSubmissions(). The list is never destroyed, because that would wait for them.
+	static std::vector<std::future<void>>& s_submission_threads = *new std::vector<std::future<void>>;
+	static std::atomic_bool s_stop_submissions{false};
 
 	static rc_client_achievement_list_t* s_achievement_list;
 	static rc_client_subset_list_t* s_subset_list;
@@ -720,8 +733,9 @@ std::string Achievements::GetAchievementsAsJSON()
 	out.reserve(4096);
 	out += '{';
 
-	// A menu calls this on its UI thread, and a load of a state or a shutdown can hold the lock until the server answers.
-	// Then this gives up and reports no game. A frame holds the lock for a moment only.
+	// A menu calls this on its UI thread, and the CPU thread can hold the lock for longer than the menu may stop, for
+	// example while it reads the program of a game that starts. Then this gives up and reports no game. A frame holds the
+	// lock for a moment only.
 	std::unique_lock lock(s_achievements_mutex, std::defer_lock);
 	Common::Timer timer;
 	while (!lock.try_lock() && timer.GetTimeMilliseconds() < SNAPSHOT_LOCK_TIMEOUT_MS)
@@ -1102,12 +1116,57 @@ bool Achievements::CreateClient(rc_client_t** client, std::unique_ptr<HTTPDownlo
 
 void Achievements::DestroyClient(rc_client_t** client, std::unique_ptr<HTTPDownloader>* http)
 {
-	(*http)->WaitForAllRequests();
+	(*http)->CancelRequests();
 
 	rc_client_destroy(*client);
 	*client = nullptr;
 
 	http->reset();
+}
+
+// An unlock or a score on its way to the server. The other requests are of no use once their client is shut down.
+bool Achievements::IsSubmission(const HTTPDownloader::Request& request)
+{
+	return request.post_data.starts_with("r=awardachievement&") || request.post_data.starts_with("r=submitlbentry&");
+}
+
+// The thread of a client that was shut down with submissions on their way. It uses nothing of the current client.
+void Achievements::FinishSubmissions(rc_client_t* client, std::unique_ptr<HTTPDownloader> http)
+{
+	Threading::SetNameOfCurrentThread("Achievement Submissions");
+	rc_client_set_event_handler(client, [](const rc_client_event_t* event, rc_client_t*) {
+		if (event->type == RC_CLIENT_EVENT_SERVER_ERROR)
+			HandleServerErrorEvent(event);
+	});
+
+	while (http->HasAnyRequests() && !s_stop_submissions.load(std::memory_order_relaxed))
+	{
+		Threading::Sleep(10);
+		http->PollRequests();
+	}
+	DestroyClient(&client, &http);
+}
+
+bool Achievements::HasEnded(const std::future<void>& thread)
+{
+	return thread.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+void Achievements::WaitForSubmissions(float timeout_seconds)
+{
+	std::vector<std::future<void>> threads;
+	{
+		const auto lock = GetLock();
+		threads.swap(s_submission_threads);
+	}
+
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(timeout_seconds * 1000.0f));
+	for (const std::future<void>& thread : threads)
+		thread.wait_until(end);
+	s_stop_submissions = true;
+	for (const std::future<void>& thread : threads)
+		thread.wait();
+	s_stop_submissions = false;
 }
 
 void Achievements::UpdateNotificationPosition()
@@ -1268,7 +1327,18 @@ bool Achievements::Shutdown(bool allow_cancel)
 	s_next_login = {};
 
 	s_hardcore_mode = false;
-	DestroyClient(&s_client, &s_http_downloader);
+
+	// The caller does not wait for the server: that can take a minute, and a game may be running.
+	s_http_downloader->CancelRequests([](const HTTPDownloader::Request& request) { return !IsSubmission(request); });
+	if (!s_http_downloader->HasAnyRequests())
+	{
+		DestroyClient(&s_client, &s_http_downloader);
+		return true;
+	}
+
+	std::erase_if(s_submission_threads, &HasEnded);
+	s_submission_threads.push_back(std::async(
+		std::launch::async, &FinishSubmissions, std::exchange(s_client, nullptr), std::move(s_http_downloader)));
 	return true;
 }
 
@@ -1637,6 +1707,7 @@ void Achievements::BeginLoadGame()
 void Achievements::ClientLoadGameCallback(int result, const char* error_message, rc_client_t* client, void* userdata)
 {
 	s_load_game_request = nullptr;
+	const std::vector<u8> progress = std::exchange(s_waiting_progress, {});
 
 	if (result == RC_NO_GAME_LOADED)
 	{
@@ -1702,6 +1773,9 @@ void Achievements::ClientLoadGameCallback(int result, const char* error_message,
 			DownloadImage(s_game_icon_url, s_game_icon);
 	}
 
+	if (!progress.empty())
+		RestoreProgress(progress);
+
 	UpdateGameSummary();
 	DisplayAchievementSummary();
 
@@ -1742,6 +1816,7 @@ void Achievements::ClearGameHash()
 {
 	s_game_crc = 0;
 	std::string().swap(s_game_hash);
+	s_waiting_progress = {};
 }
 
 // Send an achievement notification to the native UI when
@@ -2123,10 +2198,12 @@ void Achievements::ResetClient()
 	}
 #endif
 
+	const auto lock = GetLock();
 	if (!IsActive())
 		return;
 
 	Console.WriteLn("Achievements: Reset client");
+	s_waiting_progress = {};
 	rc_client_reset(s_client);
 }
 
@@ -2263,15 +2340,19 @@ void Achievements::LoadState(std::span<const u8> data)
 	}
 #endif
 
-	// if we're active, make sure we've downloaded and activated all the achievements
-	// before deserializing, otherwise that state's going to get lost.
-	if (s_http_downloader->HasAnyRequests())
-	{
-		bool was_running_idle;
-		BeginLoadingScreen("Downloading achievements data...", &was_running_idle);
-		s_http_downloader->WaitForAllRequests();
-		EndLoadingScreen(was_running_idle);
-	}
+	// The game's set may still be on its way, and a login loads it again. The progress is kept until then. The game does
+	// not wait: the server can take a minute to answer.
+	if (s_load_game_request || s_login_request)
+		s_waiting_progress.assign(data.begin(), data.end());
+
+	RestoreProgress(data);
+}
+
+// Gives the loaded set, if any, the progress in a state.
+void Achievements::RestoreProgress(std::span<const u8> data)
+{
+	if (!rc_client_is_game_loaded(s_client))
+		return;
 
 	if (data.empty())
 	{
@@ -2329,6 +2410,11 @@ void Achievements::SaveState(SaveStateBase& writer)
 				Console.Warning("Failed to serialize cheevos state (%d)", result);
 			else
 				writer.CommitBlock(static_cast<int>(data_size));
+		}
+		else if (!s_waiting_progress.empty())
+		{
+			// The set has not arrived yet, so the progress is still as it came from the last state.
+			writer.FreezeMem(s_waiting_progress.data(), static_cast<int>(s_waiting_progress.size()));
 		}
 	}
 }
@@ -2510,6 +2596,10 @@ void Achievements::ClientLoginWithTokenCallback(int result, const char* error_me
 		return;
 	}
 
+	// Without a login no set arrives.
+	if (result != RC_OK)
+		s_waiting_progress = {};
+
 	// The player has logged out since this one was sent.
 	if (result == RC_ABORTED)
 		return;
@@ -2597,6 +2687,10 @@ void Achievements::Logout()
 		s_next_login = {};
 		Console.WriteLn("Achievements: Logging out...");
 		rc_client_logout(s_client);
+
+		// This has also ended a load of the game's set that was on its way.
+		s_load_game_request = nullptr;
+		s_waiting_progress = {};
 	}
 
 	Console.WriteLn("Achievements: Clearing credentials...");
@@ -2604,9 +2698,13 @@ void Achievements::Logout()
 	Host::RemoveBaseSettingValue("Achievements", "LoginTimestamp");
 	Host::CommitBaseSettingChanges();
 
-	auto secretsLock = Host::GetSecretsSettingsLock();
+	// Other threads read the secrets as one of the settings layers, under the settings lock.
+	const auto secrets_lock = Host::GetSecretsSettingsLock();
+	const auto settings_lock = Host::GetSettingsLock();
 	SettingsInterface* secretsInterface = Host::Internal::GetSecretsSettingsLayer();
 	secretsInterface->DeleteValue("Achievements", "Token");
+	// Android keeps the name here as well, and copies it to the base settings at every start.
+	secretsInterface->DeleteValue("Achievements", "Username");
 	secretsInterface->Save();
 }
 
@@ -4884,15 +4982,19 @@ bool Achievements::FlushPendingRequests(float timeout_seconds)
 	{
 		{
 			auto lock = GetLock();
-			if (!s_client || !s_http_downloader)
-				return true;
-			// Completing a game load here would run its callback off the CPU thread.
-			if (!s_load_game_request)
+			// What an earlier client has left is sent on threads of its own.
+			bool done = std::all_of(s_submission_threads.begin(), s_submission_threads.end(), &HasEnded);
+			if (s_client && s_http_downloader)
 			{
-				s_http_downloader->PollRequests();
-				rc_client_idle(s_client);
+				// Completing a game load here would run its callback off the CPU thread.
+				if (!s_load_game_request)
+				{
+					s_http_downloader->PollRequests();
+					rc_client_idle(s_client);
+				}
+				done = done && !s_http_downloader->HasAnyRequests() && !s_server_disconnected && !has_unsynced();
 			}
-			if (!s_http_downloader->HasAnyRequests() && !s_server_disconnected && !has_unsynced())
+			if (done)
 				return true;
 		}
 		if (timer.GetTimeSeconds() >= timeout_seconds)

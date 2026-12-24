@@ -50,7 +50,7 @@ public:
 	virtual void ApplySettings() = 0;
 
 	/// Loads the game's settings file, lets `edit` change it, and saves it. False when the game has no
-	/// settings file name (no CRC) or the file could not be saved; `edit` may then not have run.
+	/// settings file name (no CRC) or the file could not be read or saved; `edit` may then not have run.
 	virtual bool EditGameFile(const std::function<void(SettingsInterface&)>& edit) = 0;
 
 	/// Re-reads the game's file into the game layer and applies the settings.
@@ -234,7 +234,7 @@ namespace AutoTune
 	u32 RunningGameFileCRC();
 
 	/// Loads the running game's settings file, lets `edit` change it and saves it; false when the game has no file
-	/// name (no CRC) or it could not be saved. CPU thread.
+	/// name (no CRC), or the file could not be read, which leaves it alone, or not be saved. CPU thread.
 	bool EditRunningGameFile(const std::function<void(SettingsInterface&)>& edit);
 
 	// The per-game record: any thread, no VM needed.

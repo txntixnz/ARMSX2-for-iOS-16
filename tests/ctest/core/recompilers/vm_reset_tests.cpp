@@ -19,6 +19,7 @@
 #include "StubHostTasks.h"
 
 #include "Achievements.h"
+#include "AutoTune/AutoTuneApplier.h"
 #include "Autosave.h"
 #include "CDVD/CDVDcommon.h"
 #include "COP0.h"
@@ -70,6 +71,7 @@
 
 #include "common/Error.h"
 #include "common/FileSystem.h"
+#include "common/HostVFS.h"
 #include "common/MemorySettingsInterface.h"
 #include "common/Path.h"
 
@@ -81,6 +83,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +92,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -232,6 +236,18 @@ namespace
 	std::string SlotPath(s32 slot)
 	{
 		return VMManager::GetSaveStateFileName(VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC(), slot);
+	}
+
+	// The names of the files in the folder of the save slots.
+	std::vector<std::string> StateFiles()
+	{
+		FileSystem::FindResultsArray files;
+		FileSystem::FindFiles(EmuFolders::Savestates.c_str(), "*", FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_HIDDEN_FILES, &files);
+		std::vector<std::string> names;
+		for (const FILESYSTEM_FIND_DATA& file : files)
+			names.emplace_back(Path::GetFileName(file.FileName));
+		std::sort(names.begin(), names.end());
+		return names;
 	}
 
 	// Writes the machine to `path`. Returns why it could not, or an empty string.
@@ -755,6 +771,44 @@ TEST_F(VMReset, NothingIsSavedBetweenABrokenStateAndTheReset)
 		::testing::ExitedWithCode(0), "");
 }
 
+// Asked for again, an autosave is written only if the game is at another place by then: it has run, or a state was loaded.
+TEST_F(VMReset, AnAutosaveIsNotWrittenAgainBeforeTheGameHasMoved)
+{
+	EXPECT_EXIT(
+		{
+			PauseSavableGame();
+			const auto autosaves = []() { return Autosave::ListForRunningGame().size(); };
+			const std::string manual = SlotPath(1);
+			CHECK_IN_CHILD(SaveTo(manual).empty());
+
+			g_FrameCount += 100;
+			CHECK_IN_CHILD(Autosave::SaveNow(5) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(Autosave::SaveNow(5) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 1);
+			g_FrameCount++;
+			CHECK_IN_CHILD(Autosave::SaveNow(5) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 2);
+			RunFrame(VMState::Running, [&]() { CHECK_IN_CHILD(VMManager::LoadState(manual.c_str())); });
+			CHECK_IN_CHILD(Autosave::SaveNow(5) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 3);
+
+			// One from an app that goes out of sight, and one after the player came back and played on.
+			g_FrameCount++;
+			CHECK_IN_CHILD(Autosave::SaveNow(5, nullptr, true) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 4);
+			g_FrameCount++;
+			CHECK_IN_CHILD(Autosave::SaveNow(5, nullptr, true) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 4);
+
+			// The game is closed. The next run of it leaves the last one alone.
+			Autosave::OnShutdown(true);
+			CHECK_IN_CHILD(Autosave::SaveNow(5, nullptr, true) == Autosave::SaveResult::Saved);
+			CHECK_IN_CHILD(autosaves() == 5);
+			PassAndDeleteStates();
+		},
+		::testing::ExitedWithCode(0), "");
+}
+
 // A stop asked for in the same frame wins over the reset, and closing the game saves too.
 TEST_F(VMReset, NothingIsSavedOnAStopAfterABrokenState)
 {
@@ -1214,6 +1268,134 @@ TEST_F(VMReset, EveryWaitForASaveLastsUntilItIsWritten)
 			PassAndDeleteStates();
 		},
 		::testing::ExitedWithCode(0), "");
+}
+
+// Each save keeps the one before it as the backup of the slot, also when both were asked for before either was written.
+TEST_F(VMReset, TheBackupOfASlotIsTheSaveBeforeTheLast)
+{
+	EXPECT_EXIT(
+		{
+			constexpr u32 first_pc = kGamePc + 0x100;
+			constexpr u32 second_pc = kGamePc + 0x200;
+			constexpr u32 third_pc = kGamePc + 0x300;
+			const auto failed = [](const std::string&) { CHECK_IN_CHILD(!"saved"); };
+			PauseSavableGame();
+			EmuConfig.BackupSavestate = true;
+			cpuRegs.pc = first_pc;
+			VMManager::SaveStateToSlot(1, false, failed);
+
+			VMManager::Internal::HoldSavesForTests(true);
+			cpuRegs.pc = second_pc;
+			VMManager::SaveStateToSlot(1, true, failed);
+			cpuRegs.pc = third_pc;
+			VMManager::SaveStateToSlot(1, true, failed);
+			// If the program ended here, the slot would still have its state.
+			CHECK_IN_CHILD(FileSystem::FileExists(SlotPath(1).c_str()));
+			VMManager::Internal::HoldSavesForTests(false);
+
+			CHECK_IN_CHILD(VMManager::LoadStateFromSlot(1));
+			CHECK_IN_CHILD(cpuRegs.pc == third_pc);
+			CHECK_IN_CHILD(VMManager::LoadStateFromSlot(1, true));
+			CHECK_IN_CHILD(cpuRegs.pc == second_pc);
+			CHECK_IN_CHILD(StateFiles().size() == 2);
+			PassAndDeleteStates();
+		},
+		::testing::ExitedWithCode(0), "");
+}
+
+// A save that fails leaves the slot and its backup as they were, and nothing beside them.
+TEST_F(VMReset, ASaveThatFailsChangesNoState)
+{
+	enum class Failure
+	{
+		StorageFull,
+		BackupInTheWay, // a folder has the name of the backup
+		SlotInTheWay,   // a folder has the name of the slot
+		NewStateStays,  // the new state cannot be moved into the slot after the older one was moved out
+	};
+	for (const Failure failure : {Failure::StorageFull, Failure::BackupInTheWay, Failure::SlotInTheWay, Failure::NewStateStays})
+	{
+		SCOPED_TRACE(static_cast<int>(failure));
+		EXPECT_EXIT(
+			{
+				constexpr u32 older_pc = kGamePc + 0x100;
+				constexpr u32 newer_pc = kGamePc + 0x200;
+				PauseSavableGame();
+				EmuConfig.BackupSavestate = true;
+				const std::string slot = SlotPath(1);
+				const std::string backup = slot + ".backup";
+				const bool has_newer = failure != Failure::SlotInTheWay;
+				const bool has_older = failure == Failure::StorageFull || failure == Failure::SlotInTheWay;
+				cpuRegs.pc = older_pc;
+				CHECK_IN_CHILD(!has_older || SaveTo(backup).empty());
+				cpuRegs.pc = newer_pc;
+				CHECK_IN_CHILD(!has_newer || SaveTo(slot).empty());
+				CHECK_IN_CHILD(failure != Failure::BackupInTheWay || FileSystem::CreateDirectoryPath((backup + "/folder").c_str(), true));
+				CHECK_IN_CHILD(has_newer || FileSystem::CreateDirectoryPath((slot + "/folder").c_str(), true));
+				const std::vector<std::string> before = StateFiles();
+				CHECK_IN_CHILD(before.size() == static_cast<size_t>(has_older) + static_cast<size_t>(has_newer));
+
+				if (failure == Failure::StorageFull)
+				{
+					// No file can grow past a part of a state.
+					std::signal(SIGXFSZ, SIG_IGN);
+					rlimit limit;
+					CHECK_IN_CHILD(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+					limit.rlim_cur = 64 * 1024;
+					CHECK_IN_CHILD(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+				}
+				if (failure == Failure::NewStateStays)
+				{
+					HostVFS::Ops ops = {};
+					ops.open = [](const char* path, unsigned, unsigned) -> void* { return std::fopen(path, "rb"); };
+					ops.close = [](void* file) { return std::fclose(static_cast<std::FILE*>(file)); };
+					ops.read = [](void* file, void* buffer, u64 size) -> s64 { return std::fread(buffer, 1, size, static_cast<std::FILE*>(file)); };
+					ops.rename = [](const char* from, const char* to) {
+						return std::string_view(from).ends_with(".new") ? -1 : std::rename(from, to);
+					};
+					HostVFS::Install(ops);
+				}
+				cpuRegs.pc = kGamePc;
+				std::string why;
+				VMManager::SaveStateToSlot(1, true, [&why](const std::string& error) { why = error; });
+				VMManager::WaitForSaveStateFlush();
+				HostVFS::Install({});
+				CHECK_IN_CHILD(!why.empty());
+				// The player knows the file of the slot, and not the one that was to take its place.
+				CHECK_IN_CHILD(why.find(".new") == std::string::npos);
+				CHECK_IN_CHILD(failure != Failure::StorageFull || why.find(slot) != std::string::npos);
+				CHECK_IN_CHILD(StateFiles() == before);
+				CHECK_IN_CHILD(!has_newer || (VMManager::LoadStateFromSlot(1) && cpuRegs.pc == newer_pc));
+				CHECK_IN_CHILD(!has_older || (VMManager::LoadStateFromSlot(1, true) && cpuRegs.pc == older_pc));
+				PassAndDeleteStates();
+			},
+			::testing::ExitedWithCode(0), "");
+	}
+}
+
+// If the program ends while a save takes its place in the slot, the new state stays beside it under a name of its own.
+TEST_F(VMReset, DeletingTheStatesOfAGameLeavesNothingOfThem)
+{
+	for (const bool also_backups : {false, true})
+	{
+		EXPECT_EXIT(
+			{
+				PauseSavableGame();
+				const std::string slot = SlotPath(1);
+				const std::string backup = slot + ".backup";
+				const std::string other_game = EmuFolders::Savestates + "/SLUS-00000 (00000000).01.p2s.new";
+				for (const std::string& path : {slot, slot + ".new", backup, SlotPath(-1) + ".new", other_game})
+					CHECK_IN_CHILD(FileSystem::WriteStringToFile(path.c_str(), "a state"));
+
+				CHECK_IN_CHILD(VMManager::DeleteSaveStates(VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC(), also_backups) ==
+							   (also_backups ? 4u : 3u));
+				CHECK_IN_CHILD(FileSystem::FileExists(other_game.c_str()));
+				CHECK_IN_CHILD(FileSystem::FileExists(backup.c_str()) != also_backups);
+				CHECK_IN_CHILD(StateFiles().size() == (also_backups ? 1u : 2u));
+				PassAndDeleteStates();
+			},
+			::testing::ExitedWithCode(0), "");
+	}
 }
 
 // A menu that asks while the state is still being written offers the slot. Loading it waits for the file.
@@ -2414,6 +2596,44 @@ TEST_F(VMSettings, CardsOfAGameWhoseSettingsCannotBeReadAreNotSwapped)
 			CHECK_IN_CHILD(file.Load());
 			CHECK_IN_CHILD(file.GetStringValue("MemoryCards", kCardKeys[0]) == "game.ps2");
 			CHECK_IN_CHILD(!file.ContainsValue("MemoryCards", kCardKeys[1]));
+			PassAndDeleteData();
+		},
+		::testing::ExitedWithCode(0), "");
+}
+
+// Auto-tune stores what it has learned beside what the player chose for the game.
+TEST_F(VMSettings, AutoTuneDoesNotReplaceAGamesSettingsThatCannotBeRead)
+{
+	EXPECT_EXIT(
+		{
+			PauseGameWithSettings();
+			const std::string disc = EmuFolders::DataRoot + "/Game.iso";
+			const std::vector<u8> image = DiscImageTest::MakeImage("SLUS_999.12", 0xc00000);
+			CHECK_IN_CHILD(FileSystem::WriteBinaryFile(disc.c_str(), image.data(), image.size()));
+			CHECK_IN_CHILD(VMManager::ChangeDisc(CDVD_SourceType::Iso, disc));
+			INISettingsInterface file(VMManager::GetGameSettingsPath("SLUS-99912", VMManager::GetDiscCRC()));
+			const auto auto_tune_stores = [](float resolution) {
+				return AutoTune::EditRunningGameFile(
+					[resolution](SettingsInterface& ini) { ini.SetFloatValue("EmuCore/GS", "upscale_multiplier", resolution); });
+			};
+
+			// A game that has no file yet gets one.
+			CHECK_IN_CHILD(auto_tune_stores(4.0f));
+			CHECK_IN_CHILD(file.Load() && file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f) == 4.0f);
+			file.SetBoolValue("EmuCore", "EnableCheats", true);
+			CHECK_IN_CHILD(file.Save());
+
+			CHECK_IN_CHILD(chmod(file.GetFileName().c_str(), 0) == 0);
+			if (FileSystem::ReadFileToString(file.GetFileName().c_str()).has_value())
+				PassAndDeleteData(); // this user may read every file
+			CHECK_IN_CHILD(!auto_tune_stores(3.0f));
+			CHECK_IN_CHILD(chmod(file.GetFileName().c_str(), 0600) == 0);
+			CHECK_IN_CHILD(file.Reload() && file.GetBoolValue("EmuCore", "EnableCheats", false));
+			CHECK_IN_CHILD(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f) == 4.0f);
+
+			CHECK_IN_CHILD(auto_tune_stores(2.0f));
+			CHECK_IN_CHILD(file.Reload() && file.GetBoolValue("EmuCore", "EnableCheats", false));
+			CHECK_IN_CHILD(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f) == 2.0f);
 			PassAndDeleteData();
 		},
 		::testing::ExitedWithCode(0), "");

@@ -589,7 +589,8 @@ open class MainActivityRuntime : ComponentActivity() {
         val focusRequester = FocusRequester()
 
         private var m_szGamefile = ""
-        private val pendingExternalLaunch = mutableStateOf<String?>(null)
+        // The game another app asked for, with the extras of its intent, until the start is tried.
+        private val pendingExternalLaunch = mutableStateOf<Pair<String, com.armsx2.LaunchExtras.Extras>?>(null)
         // A library game tapped before native init finished — deferred and fired once
         // nativeReady. Fixes the first-cold-launch / DeX crash: applyRendererPrefs
         // pushed GS settings before the base settings layer existed → native SIGSEGV.
@@ -648,8 +649,33 @@ open class MainActivityRuntime : ComponentActivity() {
         private fun finishToLauncherIfRequested() {
             if (quitAfterStop) {
                 quitAfterStop = false
-                instance?.runOnUiThread { instance?.finishAndRemoveTask() }
+                finishApp()
             }
+        }
+
+        /** Ends the app and with it the process (onDestroy). An achievement that is still on its way to the
+         *  server gets [FINISH_ACHIEVEMENTS_WAIT_S] to arrive first. The app can be used in that time: with a game that is
+         *  started then, or a backup, a restore or the like that is still under way, it stays open ([canFinish]). For the
+         *  latter it says why: the player is back in the library. */
+        private fun finishApp() {
+            auxScope.launch(Dispatchers.IO) {
+                // A server that answers soon is not worth a message.
+                if (!NativeApp.flushAchievements(0.5f)) {
+                    instance?.runOnUiThread { com.armsx2.ui.WelcomeBanner.show(com.armsx2.i18n.I18n.get("exit.achievements.waiting")) }
+                    NativeApp.flushAchievements(FINISH_ACHIEVEMENTS_WAIT_S)
+                }
+                instance?.runOnUiThread {
+                    if (canFinish()) instance?.finishAndRemoveTask()
+                    else if (eState.value == EmuState.STOPPED && !vmRunLoopActive)
+                        com.armsx2.ui.WelcomeBanner.show(com.armsx2.i18n.I18n.get("exit.filesBusy"))
+                }
+            }
+        }
+
+        /** Whether the end of the app would cut nothing off: no game runs, and nothing works on the data folder, also not
+         *  the import of a memory card that began during a game and so did not reserve the folder. */
+        internal fun canFinish(): Boolean = synchronized(vmLifecycleLock) {
+            eState.value == EmuState.STOPPED && !vmRunLoopActive && !changingDataRoot && !com.armsx2.ui.memorycards.importRuns()
         }
 
         /** Close the running game the way the user asked for. When the game came from an
@@ -707,13 +733,13 @@ open class MainActivityRuntime : ComponentActivity() {
         /** Fully exit the app (the library Exit button and hold-back gesture route
          *  here). VM-safe: if a game is running, flush it first (quitAfterStop +
          *  async stop(), which finishes once the VM unwinds via the STOPPED branch);
-         *  if already stopped, finish immediately. Never finish inline on a running
+         *  if already stopped, finish without a stop. Never finish inline on a running
          *  VM — stop() is async and inline finish would skip the memcard/savestate
          *  flush (the same reason QUIT_APP uses the latch). */
         @JvmStatic
         fun exitApp() {
             if (eState.value == EmuState.STOPPED && !vmStopInProgress && !vmRunLoopActive) {
-                instance?.runOnUiThread { instance?.finishAndRemoveTask() }
+                finishApp()
             } else {
                 quitAfterStop = true
                 stop()
@@ -1166,7 +1192,8 @@ open class MainActivityRuntime : ComponentActivity() {
             // The core's malisx2 notice needs to know whether the pack is installed, not only which
             // driver this boot selected. A pack a launch extra just imported counts as installed.
             com.armsx2.CustomDriver.pushInstalledMaliSX2(
-                if (picked != null && installedDrivers.none { it.id == picked.id }) installedDrivers + picked else installedDrivers
+                if (picked != null && installedDrivers.none { it.id == picked.id }) installedDrivers + picked else installedDrivers,
+                com.armsx2.GpuInfo.rendererName(),
             )
             // Turnip options (#719) go into the environment before the device is created.
             com.armsx2.CustomDriver.applyDriverEnv()
@@ -1282,16 +1309,19 @@ open class MainActivityRuntime : ComponentActivity() {
          * cover art / extension badge / pre-resolved compat stars
          * without re-querying gamedb. Pass null when launching from a
          * path that doesn't have a GameInfo (Swap/Boot Disc file picker).
+         *
+         * [extras] are those of another app's intent, null for a launch from the app itself,
+         * which runs on the settings alone.
+         *
+         * A launch can be refused, and a running game then goes on: nothing the app knows about
+         * that one changes before the launch is accepted. Returns whether it is, which it also is
+         * when it has to wait for the core.
          */
-        fun launchGame(uri: String, info: GameInfo? = null, external: Boolean = false) {
-            // A launch from the app itself runs on the settings alone.
-            if (!external) com.armsx2.LaunchExtras.clear()
+        fun launchGame(uri: String, info: GameInfo? = null, extras: com.armsx2.LaunchExtras.Extras? = null): Boolean {
             if (uri.isBlank()) {
                 println("@@ANDROID_LAUNCH_REJECT@@ reason=blank_uri title=${info?.title ?: ""}")
-                return
+                return false
             }
-            // Remember the game for a post-exit re-launch from the Save Manager (#374).
-            if (info != null) contextGame.value = info
             println(
                 "@@ANDROID_LAUNCH_GAME@@ title=${info?.title ?: "<direct>"} " +
                     "uri=${uri.take(240)} state=${eState.value} runLoop=$vmRunLoopActive " +
@@ -1305,24 +1335,23 @@ open class MainActivityRuntime : ComponentActivity() {
             if (!nativeReady.value) {
                 println("@@ANDROID_LAUNCH_DEFER@@ nativeReady=false — queuing '${info?.title ?: uri.take(80)}'")
                 pendingLaunch.value = uri to info
-                return
+                return true
             }
-            // A playlist boots its first disc, and stays the current game for Swap Disc.
-            val (bootPath, game) = playlistLaunch(uri, info) ?: run {
-                // Its discs cannot be reached: say how to reach them, rather than boot the playlist itself.
-                println("@@ANDROID_LAUNCH_REJECT@@ reason=playlist_unreachable uri=${uri.take(200)}")
-                instance?.let { act ->
-                    act.runOnUiThread {
-                        com.armsx2.ui.ps2.ps2Toast(act, com.armsx2.i18n.I18n.get("games.toast.playlistUnreachable"), long = true)
-                    }
-                }
-                return
-            }
+            // No game starts while the app works on the data folder, as for a backup or the import of a memory card.
+            if (synchronized(vmLifecycleLock) { changingDataRoot })
+                return refuseLaunch(uri, "data_folder_busy", "games.toast.filesBusy")
+            // A playlist boots its first disc, and stays the current game for Swap Disc. When its discs cannot be
+            // reached, say how to reach them, rather than boot the playlist itself.
+            val (bootPath, game) = playlistLaunch(uri, info)
+                ?: return refuseLaunch(uri, "playlist_unreachable", "games.toast.playlistUnreachable")
             // A question still up was asked before this launch. Its answer, such as closing the game with its state
             // not saved, must not reach the game that starts.
             com.armsx2.ui.common.GlobalConfirm.dismiss()
+            com.armsx2.LaunchExtras.use(extras ?: com.armsx2.LaunchExtras.Extras())
+            // Remember the game for a post-exit re-launch from the Save Manager (#374).
+            if (info != null) contextGame.value = info
             currentGame.value = game
-            launchedExternally = external
+            launchedExternally = extras != null
             // Counted in the console's play history, as the console counts each disc it boots
             // (PS2 Mode's startup builds its towers from it).
             runCatching { com.armsx2.ui.ps2.Ps2History.record(game?.serial) }
@@ -1341,6 +1370,16 @@ open class MainActivityRuntime : ComponentActivity() {
                 start()
             else
                 stop(restartAfterStop = true)
+            return true
+        }
+
+        /** Says on the screen, with the text [message], why [launchGame] or [startBios] does not start [uri]. */
+        private fun refuseLaunch(uri: String, reason: String, message: String): Boolean {
+            println("@@ANDROID_LAUNCH_REJECT@@ reason=$reason uri=${uri.take(200)}")
+            instance?.let { act ->
+                act.runOnUiThread { com.armsx2.ui.ps2.ps2Toast(act, com.armsx2.i18n.I18n.get(message), long = true) }
+            }
+            return false
         }
 
         /**
@@ -1387,6 +1426,17 @@ open class MainActivityRuntime : ComponentActivity() {
             return bootPath to game
         }
 
+        /** An intent has come in with [extras], for the game at [uri], or for none. The extras count once the
+         *  game's start is accepted; without a game they count at once, unless one runs. */
+        internal fun launchFromIntent(uri: String?, extras: com.armsx2.LaunchExtras.Extras) {
+            if (uri == null) {
+                if (eState.value == EmuState.STOPPED) com.armsx2.LaunchExtras.use(extras)
+                return
+            }
+            pendingExternalLaunch.value = uri to extras
+            launchPendingExternalGameIfReady()
+        }
+
         private fun launchPendingExternalGameIfReady() {
             if (!setupComplete.value || !nativeReady.value) return
             // A deferred library launch (nativeReady-gated) fires first, keeping its
@@ -1396,8 +1446,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 launchGame(u, i)
                 return
             }
-            val queued = pendingExternalLaunch.value
-            if (queued.isNullOrEmpty()) return
+            val (queued, extras) = pendingExternalLaunch.value ?: return
             pendingExternalLaunch.value = null
             // Launching from a frontend (Cocoon/Daijisho/ES-DE) used to pass a null GameInfo,
             // so settingsKey was null and launchGame resolved GLOBAL settings — per-game
@@ -1405,7 +1454,7 @@ open class MainActivityRuntime : ComponentActivity() {
             // while the same title launched from our own library applied them correctly.
             // Build a GameInfo for the incoming URI so the external path keys off the same
             // settingsKey the library path does (serial for discs, filename stem otherwise).
-            launchGame(queued, externalGameInfo(queued), external = true)
+            launchGame(queued, externalGameInfo(queued), extras)
         }
 
         /**
@@ -1451,8 +1500,12 @@ open class MainActivityRuntime : ComponentActivity() {
          * once BIOS finishes booting.
          */
         fun startBios() {
+            if (synchronized(vmLifecycleLock) { changingDataRoot }) {
+                refuseLaunch("<bios>", "data_folder_busy", "games.toast.filesBusy")
+                return
+            }
             // Like a game from the library, on the settings alone.
-            com.armsx2.LaunchExtras.clear()
+            com.armsx2.LaunchExtras.use(com.armsx2.LaunchExtras.Extras())
             currentGame.value = null
             m_szGamefile = ""
             val shouldStart = synchronized(vmLifecycleLock) {
@@ -1658,8 +1711,9 @@ open class MainActivityRuntime : ComponentActivity() {
             // Auto-save-on-exit: any normal close (not a reset/restart) writes the
             // autosave state when the user has the toggle on, so the next boot can
             // auto-load it. An explicit Save-and-Exit still forces it via saveAutosave.
+            // Not while that load is still to come.
             // A stop tried again never saves: its first try did, from the game as it was.
-            val doAutosave = !repeat && !closeUnsaved && (saveAutosave || (!restartAfterStop && autoSaveOnExit()))
+            val doAutosave = !repeat && !closeUnsaved && (saveAutosave || (!restartAfterStop && autoSaveOnExit() && !isStateToBeLoaded()))
             // The game can run on for its autosave, and stay open if there is none.
             if (doAutosave && speedChanged) applySpeed()
             vmStopControl.execute {
@@ -1733,18 +1787,45 @@ open class MainActivityRuntime : ComponentActivity() {
 
         private fun autoSaveOnExit() = runCatching { prefs.getBoolean("autoSaveOnExit", false) }.getOrDefault(false)
 
+        /** The state asked for with the launch is still to be loaded. The game is in its opening then, and an autosave of
+         *  that would be the one the next start loads, in place of the player's. */
+        private fun isStateToBeLoaded() =
+            loadsOnBoot || pendingAutoLoadOnBoot || pendingSlotLoadOnBoot != null || pendingFileLoadOnBoot != null
+
+        /** The app is out of sight, from onStop to onStart. */
+        @Volatile private var outOfSight = false
+
         /**
-         * Auto-save on exit for a game that is still open when the app itself ends, for example because it was
-         * swiped away. It runs behind whatever the stop thread is doing, a stop or an autosave, and this waits
+         * Auto-save on exit for a game that is open when the app goes out of sight. Android ends an app that is swiped
+         * out of the recent apps, or whose memory it needs, without another call into it, so this is the last chance
+         * that is sure to come. It runs on the stop thread, after a stop or an interval autosave that is under way, and
+         * writes nothing if the game has not run since the last autosave.
+         *
+         * The game is held already. If the player is back and resumes it while this still writes, it goes on when the
+         * file is complete, a second or two later. One try only, for the reason autosaveBeforeFinish gives.
+         */
+        private fun autosaveOutOfSight() {
+            if (!autoSaveOnExit() || !coreState().hasGame) return
+            val toBeLoaded = isStateToBeLoaded()
+            vmStopControl.execute {
+                if (ExitAutosave.saveOutOfSight(!outOfSight, coreState(), NativeApp.isHardcoreMode(), toBeLoaded) && canAutosave())
+                    println("@@ANDROID_STOP_JAVA@@ out of sight autosave=${NativeApp.saveAutosaveState(autosaveKeep(), true)}")
+            }
+        }
+
+        /**
+         * Auto-save on exit for a game that is still open when Android ends the app through onDestroy. Being swiped out
+         * of the recent apps mostly ends it before that: that is what autosaveOutOfSight is for. This writes nothing if
+         * that one is there. It runs behind whatever the stop thread is doing, a stop or an autosave, and this waits
          * for it up to [FINISH_AUTOSAVE_WAIT_MS]. One try only: the game is held by now, so a memory card that is
          * busy would stay busy. The game wrote it within the last seconds, so little is lost.
          */
         private fun autosaveBeforeFinish() {
-            if (!autoSaveOnExit() || !coreState().hasGame) return
+            if (!autoSaveOnExit() || isStateToBeLoaded() || !coreState().hasGame) return
             val save = vmStopControl.submit {
                 // A stop that was under way can have closed the game.
                 if (coreState().hasGame && canAutosave())
-                    println("@@ANDROID_STOP_JAVA@@ finish autosave=${NativeApp.saveAutosaveState(autosaveKeep())}")
+                    println("@@ANDROID_STOP_JAVA@@ finish autosave=${NativeApp.saveAutosaveState(autosaveKeep(), false)}")
             }
             runCatching { save.get(FINISH_AUTOSAVE_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
                 .onFailure { println("@@ANDROID_STOP_JAVA@@ finish autosave not done: $it") }
@@ -1762,7 +1843,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 waitsForCard = NativeApp.isMemcardBusy()
                 if (waitsForCard) showExitWait()
                 val outcome = ExitAutosave.run(
-                    save = { NativeApp.saveAutosaveState(autosaveKeep()) },
+                    save = { NativeApp.saveAutosaveState(autosaveKeep(), false) },
                     memcardBusy = { NativeApp.isMemcardBusy() },
                     control = StopControl,
                     restarting = { vmRestartAfterStop },
@@ -1968,6 +2049,10 @@ open class MainActivityRuntime : ComponentActivity() {
         @Volatile
         var pendingAutoLoadOnBoot = false
 
+        /** The load asked for with the launch waits until the game shows a picture (onVmRunning). Changed on the main thread
+         *  only. Set to false, it ends the wait. */
+        @Volatile private var loadsOnBoot = false
+
         @Volatile
         private var pendingSlotLoadOnBoot: Int? = null
 
@@ -2022,8 +2107,10 @@ open class MainActivityRuntime : ComponentActivity() {
             pendingFileLoadOnBoot = pending
             pendingSlotLoadOnBoot = null
             pendingAutoLoadOnBoot = false
-            launchGame(launchPath, game)
-            return true
+            if (launchGame(launchPath, game)) return true
+            // The game that runs goes on, and must not take this load for its own.
+            pendingFileLoadOnBoot = null
+            return false
         }
 
         /**
@@ -2051,7 +2138,7 @@ open class MainActivityRuntime : ComponentActivity() {
          * Give an externally-launched game the same identity a library-launched one has.
          *
          * A front-end (Daijisho / Lisi / Cocoon) hands us a bare content:// with no
-         * GameInfo, so [handleExternalLaunchIntent] leaves [currentGame] null. That split
+         * GameInfo, so [launchGame] can leave [currentGame] null. That split
          * the game's identity in two: the settings hub keys its Global/Game switch off
          * currentGame, so the switch VANISHED — while the save path resolves the serial
          * from the running core and happily wrote per-game. Hence the report of settings
@@ -2089,6 +2176,9 @@ open class MainActivityRuntime : ComponentActivity() {
 
         /** How long the end of the app waits for its autosave. The shutdown after it waits up to five seconds more. */
         private const val FINISH_AUTOSAVE_WAIT_MS = 5_000L
+
+        /** The longest wait of [finishApp], as long as on the desktop. */
+        private const val FINISH_ACHIEVEMENTS_WAIT_S = 10f
 
         private var autosaveIntervalJob: kotlinx.coroutines.Job? = null
 
@@ -2133,7 +2223,7 @@ open class MainActivityRuntime : ComponentActivity() {
                         withContext(vmStopDispatcher) {
                             if (vmStopInProgress) null
                             else com.armsx2.bugreport.SavestateAttempt.once(
-                                save = { runCatching { NativeApp.saveAutosaveState(autosaveKeep()) }.getOrDefault(false) },
+                                save = { runCatching { NativeApp.saveAutosaveState(autosaveKeep(), false) }.getOrDefault(false) },
                                 memcardBusy = { NativeApp.isMemcardBusy() },
                             )
                         }
@@ -2189,11 +2279,18 @@ open class MainActivityRuntime : ComponentActivity() {
             })
         }
 
+        /** The core has loaded a state, whoever asked for it. None is to be loaded at the start of the game any more. */
+        @JvmStatic
+        fun onStateLoaded() {
+            android.os.Handler(android.os.Looper.getMainLooper()).post { loadsOnBoot = false }
+        }
+
         /** Fired when the VM reaches RUNNING (from NativeApp.vmSetPaused). If the
          *  user enabled auto-load-on-boot, restore the autosave state once — but only
          *  after the renderer is actually presenting frames (polls getPresentedFrameCount),
          *  because restoring before the present loop is flowing leaves a black screen.
-         *  Polls every 250ms, giving up after ~15s if the game never starts presenting. */
+         *  Polls every 250ms, giving up after ~15s if the game never starts presenting. The time
+         *  the app is out of sight or the game is paused does not count. */
         @JvmStatic
         fun onVmRunning() {
             // The GS device is open by the time the VM runs: record which driver it really got.
@@ -2206,14 +2303,31 @@ open class MainActivityRuntime : ComponentActivity() {
             pendingSlotLoadOnBoot = null
             pendingFileLoadOnBoot = null
             pendingAutoLoadOnBoot = false
+            val session = quickStateSession
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             val tryLoad = object : Runnable {
                 var attempts = 0
                 var lastFrame = -1
                 var advancingPolls = 0
+                fun again() {
+                    loadsOnBoot = true
+                    handler.postDelayed(this, 250)
+                }
                 override fun run() {
-                    if (vmStopInProgress || eState.value == EmuState.STOPPED) {
+                    // The player has loaded a state himself (onStateLoaded), which this one would replace.
+                    if (!loadsOnBoot) {
+                        requestedFile?.onResult?.invoke(true)
+                        return
+                    }
+                    loadsOnBoot = false
+                    if (vmStopInProgress || eState.value == EmuState.STOPPED || session !== quickStateSession) {
                         requestedFile?.onResult?.invoke(false)
+                        return
+                    }
+                    // Not while the player is away or the game is paused: it shows no frames then, and that is no try.
+                    if (outOfSight || eState.value == EmuState.PAUSED) {
+                        lastFrame = -1
+                        again()
                         return
                     }
                     // Wait until the renderer is actually PRESENTING frames before restoring the
@@ -2229,7 +2343,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     advancingPolls = if (lastFrame in 0 until frame) advancingPolls + 1 else 0
                     lastFrame = frame
                     if (advancingPolls < 3) {
-                        if (++attempts < 60) handler.postDelayed(this, 250)
+                        if (++attempts < 60) again()
                         else requestedFile?.onResult?.invoke(false)
                         return
                     }
@@ -2241,12 +2355,12 @@ open class MainActivityRuntime : ComponentActivity() {
                             val ok = runCatching {
                                 if (autosave > 1) NativeApp.loadAutosaveStateAt(autosave) else NativeApp.loadAutosaveState()
                             }.getOrDefault(false)
-                            if (!ok && ++attempts < 60) handler.postDelayed(this, 250)
+                            if (!ok && ++attempts < 60) again()
                             else requestedFile.onResult(ok)
                             return
                         }
                         val status = runCatching { NativeApp.loadStateFromFile(requestedFile.path) }.getOrDefault(-1)
-                        if (status == 0 && ++attempts < 60) handler.postDelayed(this, 250)
+                        if (status == 0 && ++attempts < 60) again()
                         else requestedFile.onResult(status == 1)
                         return
                     }
@@ -2255,10 +2369,10 @@ open class MainActivityRuntime : ComponentActivity() {
                         else NativeApp.loadAutosaveState()
                     }.getOrDefault(false)
                     if (!loaded && ++attempts < 60)
-                        handler.postDelayed(this, 250)
+                        again()
                 }
             }
-            handler.postDelayed(tryLoad, 250)
+            tryLoad.again()
         }
 
         /**
@@ -2494,6 +2608,7 @@ open class MainActivityRuntime : ComponentActivity() {
             val root = assetCopyRoot(applicationContext)
 
             copyAssetAll(applicationContext, "resources")
+            runCatching { com.armsx2.ui.memorycards.removeUnfinishedImport(File(root, "memcards")) }
 
             // The pictures in resources/ (the fullscreen UI's icons and backgrounds) are the core's,
             // not the player's: a .nomedia keeps them out of the phone's gallery. Only that folder:
@@ -2714,23 +2829,21 @@ open class MainActivityRuntime : ComponentActivity() {
         runCatching { com.armsx2.config.ConfigStore.migrateAchievementsToSettings() }
         // Steer the renderer's Auto resolution. Vulkan HW on Adreno (tile-memory framebuffer-fetch
         // fast path), on any device whose GL driver cannot read the render target in-tile (OpenGL then
-        // flushes the tile on every self-referential draw), and on Mali Valhall v9 (G57/G68/G77/G78),
-        // v10 (G310/G510/G610/G710), v11 (G615/G715) and Bifrost arch 7 (G31/G51/G52/G76); other
-        // Mali stays on OpenGL, its fast path. The
-        // verdict is computed natively, from the driver-bug database and the Mali model table; here we only hand over the
-        // probed GL strings. Sets a native
+        // flushes the tile on every self-referential draw), and on every Mali that malisx2 drives;
+        // other Mali stays on OpenGL, its fast path. The verdict is computed natively, from the
+        // driver-bug database and the Mali model table; here we only hand over the probed GL strings. Sets a native
         // flag GSUtil::GetPreferredRenderer reads before the GS starts, so an explicit GL/SW pick
         // still wins. Re-asserted each launch.
         runCatching {
             val gl = com.armsx2.GpuInfo.glStrings()
             kr.co.iefriends.pcsx2.NativeApp.setAutoRendererGpuStrings(gl.vendor, gl.renderer, gl.version)
         }
-        // Whether the driver list offers malisx2 for this GPU. The core pairs it with the driver the
+        // Whether there is a malisx2 to get for this GPU. The core pairs it with the driver the
         // open Vulkan device is on and posts the "get malisx2" OSD notice at game start. Same GL
         // probe as above, and re-asserted each launch like it.
         runCatching {
             kr.co.iefriends.pcsx2.NativeApp.setMaliSX2Offered(
-                com.armsx2.CustomDriver.offersMaliSX2(com.armsx2.GpuInfo.rendererName()),
+                com.armsx2.CustomDriver.hasMaliSX2Release(com.armsx2.GpuInfo.rendererName()),
             )
         }
 
@@ -6575,6 +6688,7 @@ open class MainActivityRuntime : ComponentActivity() {
         AynClocks.onForeground(this, true)
         // A game that is running is in view again: its crash marker says foreground (BugReport).
         runCatching { com.armsx2.bugreport.BugReport.onActivityStarted() }
+        outOfSight = false
         runCatching { NativeApp.setAppBackgrounded(false) }
         com.armsx2.DiscordPresence.setForeground(true)
         // Keeps the core's microphone list current while microphones are plugged in and out (MicDevices).
@@ -6595,6 +6709,8 @@ open class MainActivityRuntime : ComponentActivity() {
         // process is not one the user was there to see.
         runCatching { com.armsx2.bugreport.BugReport.onActivityStopped() }
         runCatching { NativeApp.setAppBackgrounded(true) }
+        outOfSight = true
+        runCatching { autosaveOutOfSight() }
         com.armsx2.DiscordPresence.setForeground(false)
         super.onStop()
     }
@@ -6682,8 +6798,8 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleExternalLaunchIntent(intent: Intent?) {
-        com.armsx2.LaunchExtras.take(applicationContext, intent)
-        val raw = extractLaunchUri(intent) ?: return
+        val extras = com.armsx2.LaunchExtras.of(applicationContext, intent)
+        val raw = extractLaunchUri(intent) ?: return launchFromIntent(null, extras)
         persistReadGrant(intent, raw)
         // Frontends (Cocoon/Daijisho/ES-DE) list the .cue, since that's the canonical disc
         // descriptor for a cue+bin rip — but the core has no cue parser and .cue isn't in its
@@ -6692,9 +6808,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Falls back to the original URI whenever anything fails, so a launch that already
         // worked (.iso/.bin/.chd) can never be made worse by this.
         val uri = resolveCueToTrack(raw) ?: raw
-        currentGame.value = null
-        pendingExternalLaunch.value = uri.toString()
-        launchPendingExternalGameIfReady()
+        launchFromIntent(uri.toString(), extras)
     }
 
     /** Maps a `.cue` sheet to the track file it points at. Returns null for anything that

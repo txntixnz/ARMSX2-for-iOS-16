@@ -31,7 +31,8 @@ import kr.co.iefriends.pcsx2.NativeApp
 /** One importable BIOS the user can pick from the setup list. */
 data class BiosCandidate(val name: String, val path: String, val info: BiosInfo)
 
-/** The pages of the setup, in order. [Driver] is only there when one of our GPU drivers is built for this device. */
+/** The pages of the setup, in order. [Driver] is only there when one of our GPU drivers is built for this device, and goes
+ *  when its release list has none for it yet. */
 enum class SetupStep(val titleKey: String) {
     Welcome("setup.page.welcome.title"),
     Storage("setup.step.appData.title"),
@@ -111,6 +112,20 @@ data class OnboardingUiState(
             selectedBiosPath = chosen.path,
         )
     }
+
+    /**
+     * This state once the release list of the offered driver was read, with the [packs] in it that are for this GPU, or null
+     * when it could not be read. Without any there is nothing to offer, and no driver page: a player who is on it goes on to
+     * the last page.
+     */
+    fun withDriverPacks(packs: List<CustomDriver.RemoteDriver>?): OnboardingUiState {
+        if (packs == null) return copy(driverStage = DriverStage.Unreachable)
+        if (packs.isEmpty()) {
+            val others = steps - SetupStep.Driver
+            return copy(steps = others, page = page.coerceAtMost(others.lastIndex), driverSource = "")
+        }
+        return copy(driverPack = packs.first(), driverStage = DriverStage.Ready)
+    }
 }
 
 enum class StorageLocation { Internal, SdCard, Custom }
@@ -174,11 +189,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private fun lookUpDriverOffer(renderer: String?) {
         state.value = state.value.copy(driverStage = DriverStage.Loading)
         driverOfferJob = viewModelScope.launch {
-            val pack = withContext(Dispatchers.IO) { CustomDriver.fetchSetupOffer(renderer) }
-            state.value = state.value.copy(
-                driverPack = pack,
-                driverStage = if (pack != null) DriverStage.Ready else DriverStage.Unreachable,
-            )
+            val packs = withContext(Dispatchers.IO) { CustomDriver.fetchSetupPacks(renderer) }
+            state.value = state.value.withDriverPacks(packs)
             driverOfferJob = null
         }
     }
@@ -384,7 +396,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             ConfigStore.saveSetupChoices(autoTune = state.value.autoTune)
         }
         // The driver page was this version's driver offer, so the library does not make it again.
-        com.armsx2.DriverUpdateOffer.settle()
+        if (com.armsx2.DriverUpdateOffer.setupSettles(GpuInfo.rendererName())) com.armsx2.DriverUpdateOffer.settle()
         val previousRoot = MainActivityRuntime.currentInitDataRoot()
         MainActivityRuntime.finishSetup()
         // No folder chosen means app-private storage, which is what the pin holds in that case;

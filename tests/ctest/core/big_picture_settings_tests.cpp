@@ -9,6 +9,7 @@
 #include "Achievements.h"
 #include "CDVD/CDVDcommon.h"
 #include "Catalog/CoverAutoDownload.h"
+#include "Catalog/DriverPacks.h"
 #include "Catalog/Fetch.h"
 #include "Config.h"
 #include "GS/GS.h"
@@ -38,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -433,7 +435,8 @@ TEST_F(BigPictureSettings, TheHostResetsTheSettings)
 	}
 }
 
-// The default hotkeys are keys of a keyboard. The SDL frontend has none and keeps the player's hotkeys.
+// The default bindings are keys of a keyboard. The SDL frontend has none: it keeps the player's hotkeys, and maps the first
+// controller it knows or keeps the buttons.
 TEST_F(BigPictureSettings, TheQuestionBeforeAControllerResetSaysWhatIsLost)
 {
 	const ScopedGuard restore = [] { StubHost::has_keyboard = false; };
@@ -445,6 +448,8 @@ TEST_F(BigPictureSettings, TheQuestionBeforeAControllerResetSaysWhatIsLost)
 		const std::string text = DialogText();
 		EXPECT_NE(text.find("All shared bindings and configuration will be lost"), std::string::npos) << text;
 		EXPECT_EQ(text.find("your hotkeys and input profiles will remain") != std::string::npos, !keyboard) << text;
+		EXPECT_EQ(text.find("controller with a known layout is mapped to port 1") != std::string::npos, !keyboard) << text;
+		EXPECT_EQ(text.find("If there is none, every controller port keeps its type and buttons") != std::string::npos, !keyboard) << text;
 		EXPECT_EQ(text.find("your input profiles will remain") != std::string::npos, keyboard) << text;
 		Pick(ICON_FA_XMARK " No");
 		EXPECT_TRUE(StubHost::TakeCpuThreadTasks().empty());
@@ -505,6 +510,14 @@ TEST_F(BigPictureSettings, TheOutputLatencyIsOfferedOnlyWhereItIsUsed)
 	Base().SetBoolValue("SPU2/Output", "OutputLatencyMinimal", false);
 	Press(page, ICON_FA_STOPWATCH_20 " Output Latency");
 	EXPECT_NE(DialogWindow(), nullptr);
+}
+
+TEST_F(BigPictureSettings, ANumberBoxStartsFromADefaultThatIsNotWhole)
+{
+	const Page page = [] { DrawFloatSpinBoxSetting(&Base(), "Row", "", "Test", "Scale", 1.33f, 0.01f, 2.0f, 0.01f, 100.0f, "%.0f%%"); };
+	Press(page, "Row");
+	PressId(page, DialogWindow()->GetID(ICON_FA_CHEVRON_UP));
+	EXPECT_FLOAT_EQ(Base().GetFloatValue("Test", "Scale", 0.0f), 1.34f);
 }
 
 TEST_F(BigPictureSettings, TheTextureStatusRowStartsFromTheEmulatorsDefault)
@@ -800,6 +813,319 @@ TEST_F(BigPictureOpenGameSettings, AFileThatCannotBeReadIsNotReplaced)
 	EXPECT_FALSE(file.GetBoolValue("EmuCore", "EnableCheats", true));
 }
 
+// ------------------------------------------------------------------ rows that hold a number
+
+// Every kind of row that holds a number. Each goes from 0 to 10 in steps of 1, and its built-in default is 5.
+class BigPictureNumbers : public BigPictureOpenGameSettings
+{
+protected:
+	struct Row
+	{
+		const char* key;
+		void (*draw)(SettingsInterface* bsi);
+		const char* typed_seven; // none for a slider
+		int scope; // which number it is in a window that holds several, or -1
+
+		bool IsSlider() const { return !typed_seven; }
+	};
+
+	static constexpr Row ROWS[] = {
+		{"IntSlider", [](SettingsInterface* bsi) { DrawIntRangeSetting(bsi, "Row", "", "Test", "IntSlider", 5, 0, 10); }, nullptr, -1},
+		{"FloatSlider",
+			[](SettingsInterface* bsi) {
+				DrawFloatRangeSetting(bsi, "Row", "", "Test", "FloatSlider", 5.0f, 0.0f, 10.0f, "%.0f", 10.0f);
+			},
+			nullptr, -1},
+		{"IntBox", [](SettingsInterface* bsi) { DrawIntSpinBoxSetting(bsi, "Row", "", "Test", "IntBox", 5, 0, 10, 1); }, "7", -1},
+		{"FloatBox",
+			[](SettingsInterface* bsi) {
+				DrawFloatSpinBoxSetting(bsi, "Row", "", "Test", "FloatBox", 5.0f, 0.0f, 10.0f, 1.0f, 10.0f, "%.0f%%");
+			},
+			"70", -1},
+		{"Top",
+			[](SettingsInterface* bsi) {
+				DrawIntRectSetting(bsi, "Row", "", "Test", "Left", 5, "Top", 5, "Right", 5, "Bottom", 5, 0, 10, 1);
+			},
+			"7", 1},
+	};
+
+	static SettingsInterface& Game() { return *s_game_settings_interface; }
+
+	static float Stored(const SettingsInterface& settings, const Row& row)
+	{
+		return settings.GetFloatValue("Test", row.key, -1.0f);
+	}
+
+	static Page PageOf(SettingsInterface& settings, const Row& row)
+	{
+		return [&settings, &row] { row.draw(&settings); };
+	}
+
+	// Presses something in the window that the row has opened.
+	static void PressInWindow(const Page& page, const Row& row, const char* id)
+	{
+		ASSERT_NE(DialogWindow(), nullptr);
+		const ImGuiID seed = (row.scope < 0) ? DialogWindow()->ID : DialogWindow()->GetID(row.scope);
+		PressId(page, ImHashStr(id, 0, seed));
+	}
+
+	static void PressOk(const Page& page)
+	{
+		ASSERT_NE(DialogWindow(), nullptr);
+		EXPECT_EQ(DialogWindow()->ScrollMax.y, 0.0f) << "the window is too small for its lines";
+		PressId(page, DialogWindow()->GetID("OK"));
+		EXPECT_EQ(DialogWindow(), nullptr);
+	}
+
+	// Clicks the slider in the middle, which is where 5 is.
+	static void ClickTheMiddle(const Page& page)
+	{
+		Frame(page);
+		ASSERT_NE(DialogWindow(), nullptr);
+		ImGuiIO& io = ImGui::GetIO();
+		const ImRect area = DialogWindow()->WorkRect;
+		io.AddMousePosEvent(area.GetCenter().x, area.Min.y + 8.0f);
+		Frame(page);
+		for (const bool down : {true, false})
+		{
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+			Frame(page);
+			Frame(page);
+		}
+		io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+		Frame(page);
+	}
+
+	static void Type(const Page& page, const Row& row, const char* text)
+	{
+		PressInWindow(page, row, ICON_FA_KEYBOARD);
+		PressInWindow(page, row, "##value");
+		ImGui::GetIO().AddInputCharactersUTF8(text);
+		Frame(page);
+		Frame(page);
+	}
+};
+
+TEST_F(BigPictureNumbers, ARowOfTheGlobalSettingsStoresEveryNumberThatIsPicked)
+{
+	for (const Row& row : ROWS)
+	{
+		SCOPED_TRACE(row.key);
+		const Page page = PageOf(Base(), row);
+		Base().SetIntValue("Test", row.key, 3);
+		Press(page, "Row");
+		if (row.IsSlider())
+		{
+			ClickTheMiddle(page);
+			EXPECT_EQ(Stored(Base(), row), 5.0f);
+		}
+		else
+		{
+			PressInWindow(page, row, ICON_FA_CHEVRON_UP);
+			EXPECT_EQ(Stored(Base(), row), 4.0f);
+			for (const float value : {3.0f, 2.0f, 1.0f, 0.0f, 0.0f})
+			{
+				PressInWindow(page, row, ICON_FA_CHEVRON_DOWN);
+				EXPECT_EQ(Stored(Base(), row), value);
+			}
+			PressInWindow(page, row, ICON_FA_TRASH);
+			EXPECT_EQ(Stored(Base(), row), 5.0f) << "the built-in default";
+			Type(page, row, row.typed_seven);
+			EXPECT_EQ(Stored(Base(), row), 7.0f);
+			PressOk(page);
+			Press(page, "Row"); // opens with the arrows again
+			PressInWindow(page, row, ICON_FA_CHEVRON_UP);
+			EXPECT_EQ(Stored(Base(), row), 8.0f);
+		}
+		EXPECT_TRUE(SettingsWereChanged());
+		PressOk(page);
+	}
+}
+
+TEST_F(BigPictureNumbers, AMacroGetsTheFrequencyThatIsPicked)
+{
+	SwitchToSettings();
+	const Page page = &DrawControllerSettingsPage;
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 1");
+	const std::vector<ImGuiID> rows = Rows(page);
+	const auto heading = std::find(rows.begin(), rows.end(), IdIn(0, ICON_PF_EMPTY_KEYCAP " Macro Button 1"));
+	ASSERT_LT(heading + 4, rows.end());
+	PressId(page, heading[4]); // under the heading: Trigger, Buttons, Press To Toggle, then Frequency
+	ClickTheMiddle(page);
+	EXPECT_EQ(Base().GetIntValue("Pad1", "Macro1Frequency", 0), 30);
+	PressOk(page);
+
+	Press(page, 0, ICON_PF_EMPTY_KEYCAP " Macro Button 1"); // the page remembers which are unfolded
+}
+
+TEST_F(BigPictureNumbers, AGameKeepsTheNumberThatIsPickedAlsoWhenItIsTheBuiltInDefault)
+{
+	for (const Row& row : ROWS)
+	{
+		SCOPED_TRACE(row.key);
+		const Page page = PageOf(Game(), row);
+		Base().SetIntValue("Test", row.key, 3);
+		Game().SetIntValue("Test", row.key, 4);
+		Press(page, "Row");
+		if (row.IsSlider())
+			ClickTheMiddle(page);
+		else
+			PressInWindow(page, row, ICON_FA_CHEVRON_UP);
+		EXPECT_EQ(Stored(Game(), row), 5.0f);
+		EXPECT_EQ(Stored(Base(), row), 3.0f);
+		PressOk(page);
+		EndOfFrame();
+
+		INISettingsInterface file(m_file);
+		ASSERT_TRUE(file.Load());
+		EXPECT_EQ(Stored(file, row), 5.0f);
+	}
+}
+
+TEST_F(BigPictureNumbers, AGameWithoutANumberOfItsOwnStartsFromTheGlobalOne)
+{
+	for (const Row& row : ROWS)
+	{
+		SCOPED_TRACE(row.key);
+		const Page page = PageOf(Game(), row);
+		Base().SetIntValue("Test", row.key, 3);
+		Press(page, "Row");
+		if (row.IsSlider())
+		{
+			// The slider was not at the built-in default before, so a click there is a change.
+			ClickTheMiddle(page);
+			EXPECT_EQ(Stored(Game(), row), 5.0f);
+		}
+		else
+		{
+			PressInWindow(page, row, ICON_FA_CHEVRON_UP);
+			EXPECT_EQ(Stored(Game(), row), 4.0f);
+		}
+		PressOk(page);
+	}
+}
+
+// Or the number would change with the global one.
+TEST_F(BigPictureNumbers, AGameKeepsTheNumberThatIsPickedAlsoWhenItIsTheGlobalOne)
+{
+	for (const Row& row : ROWS)
+	{
+		SCOPED_TRACE(row.key);
+		const Page page = PageOf(Game(), row);
+		const int global = row.IsSlider() ? 5 : 7;
+		Base().SetIntValue("Test", row.key, global);
+		Press(page, "Row");
+		if (row.IsSlider())
+		{
+			ClickTheMiddle(page);
+		}
+		else
+		{
+			PressInWindow(page, row, ICON_FA_KEYBOARD);
+			PressInWindow(page, row, "##value");
+			for (const bool down : {true, false})
+			{
+				ImGui::GetIO().AddKeyEvent(ImGuiKey_Backspace, down);
+				Frame(page);
+			}
+			EXPECT_FALSE(Game().ContainsValue("Test", row.key)) << "an empty box holds no number";
+			ImGui::GetIO().AddInputCharactersUTF8(row.typed_seven);
+			Frame(page);
+			Frame(page);
+		}
+		EXPECT_EQ(Stored(Game(), row), static_cast<float>(global));
+		EXPECT_FALSE(SettingsWereChanged()) << "the global one";
+		PressOk(page);
+		EndOfFrame();
+	}
+}
+
+// Confirm takes hold of a slider and lets go of it again. Cancel lets go of it too.
+TEST_F(BigPictureNumbers, AControllerPicksTheNumberOfASliderWithConfirm)
+{
+	ImGuiContext& g = *ImGui::GetCurrentContext(); // ImGuiKey_NavGamepadCancel looks there
+	g.IO.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+	for (const Row& row : ROWS)
+	{
+		if (!row.IsSlider())
+			continue;
+		for (const bool confirm : {false, true})
+		{
+			SCOPED_TRACE(fmt::format("{} {}", row.key, confirm));
+			const Page page = PageOf(Game(), row);
+			Base().SetIntValue("Test", row.key, 3);
+			Press(page, "Row");
+			PressInWindow(page, row, "##value");
+			ASSERT_NE(ImGui::GetActiveID(), 0u);
+			EXPECT_FALSE(Game().ContainsValue("Test", row.key));
+			if (confirm)
+			{
+				PressInWindow(page, row, "##value");
+			}
+			else
+			{
+				for (const bool down : {true, false})
+				{
+					g.IO.AddKeyEvent(ImGuiKey_NavGamepadCancel, down);
+					Frame(page);
+				}
+			}
+			ASSERT_EQ(ImGui::GetActiveID(), 0u);
+			EXPECT_EQ(Stored(Game(), row), confirm ? 3.0f : -1.0f);
+			PressOk(page);
+		}
+	}
+}
+
+TEST_F(BigPictureNumbers, AGameCanGoBackToTheGlobalNumber)
+{
+	for (const Row& row : ROWS)
+	{
+		SCOPED_TRACE(row.key);
+		const Page page = PageOf(Game(), row);
+		Base().SetIntValue("Test", row.key, 3);
+		for (const int own : {5, 7})
+		{
+			Game().SetIntValue("Test", row.key, own);
+			Press(page, "Row");
+			PressInWindow(page, row, row.IsSlider() ? "Use Global Setting" : ICON_FA_TRASH);
+			EXPECT_FALSE(Game().ContainsValue("Test", row.key)) << own;
+			EXPECT_TRUE(s_game_settings_changed.exchange(false)) << own;
+			if (row.IsSlider())
+			{
+				EXPECT_EQ(DialogWindow(), nullptr);
+				continue;
+			}
+			PressInWindow(page, row, ICON_FA_CHEVRON_UP);
+			EXPECT_EQ(Stored(Game(), row), 4.0f) << own;
+			PressOk(page);
+		}
+		EXPECT_EQ(Stored(Base(), row), 3.0f);
+	}
+}
+
+TEST_F(BigPictureNumbers, LookingAtANumberOfAGameStoresNothing)
+{
+	for (const Row& row : ROWS)
+	for (const int own : {-1, 5, 7})
+	{
+		SCOPED_TRACE(fmt::format("{} {}", row.key, own));
+		const Page page = PageOf(Game(), row);
+		Base().SetIntValue("Test", row.key, 3);
+		if (own >= 0)
+			Game().SetIntValue("Test", row.key, own);
+		Press(page, "Row");
+		if (!row.IsSlider())
+			PressInWindow(page, row, ICON_FA_KEYBOARD);
+		else if (own < 0)
+			PressInWindow(page, row, "Use Global Setting"); // it does already
+		Frame(page);
+		PressOk(page);
+		EXPECT_EQ(Stored(Game(), row), static_cast<float>(own));
+		EXPECT_FALSE(s_game_settings_changed);
+	}
+}
+
 // ------------------------------------------------------------------ the disc of an ELF
 
 class BigPictureDiscPath : public BigPictureSettings
@@ -869,6 +1195,52 @@ TEST_F(BigPictureDiscPath, NoMessageForAFileInAnExcludedFolder)
 	PickADisc();
 	EXPECT_FALSE(AMessageIsShown());
 }
+
+// ------------------------------------------------------------------ the driver pack in use
+
+#ifdef __linux__
+// A Mali-G720 needs malisx2 0.8.0. The page names the release, and offers a restart for one that would be used.
+TEST_F(BigPictureSettings, ADriverPackThatIsTooOldForTheGpuSaysWhichReleaseIsNeeded)
+{
+	if (std::getenv("VK_DRIVER_FILES") || std::getenv("VK_ICD_FILENAMES"))
+		GTEST_SKIP() << "a launcher has set the driver";
+
+	const auto write = [this](const std::string& name, const std::string& text) {
+		const std::string path = Path::Combine(m_dir, name);
+		ASSERT_TRUE(FileSystem::CreateDirectoryPath(std::string(Path::GetDirectory(path)).c_str(), true));
+		ASSERT_TRUE(FileSystem::WriteStringToFile(path.c_str(), text));
+	};
+	write("dev/mali0", "");
+	write("sys/class/misc/mali0/device/gpuinfo", "Mali-G720 7 cores r0p0 0xC870\n");
+	for (const std::string version : {"0.7.3", "0.8.0"})
+	{
+		write("drivers/malisx2-" + version + "/icd.json", "{}");
+		write("drivers/malisx2-" + version + "/lib.so", "");
+		write("drivers/malisx2-" + version + "/meta.json",
+			fmt::format(R"({{"name":"malisx2 {0}","buildTag":"{0}","manifest":"icd.json","library":"lib.so","gpu":"mali-kbase"}})", version));
+	}
+
+	const Page page = [] { DrawDriversSettingsPage(&Base()); };
+	const auto offers_a_restart = [&page](const char* selected) {
+		Base().SetStringValue(DriverPacks::SETTING_SECTION, DriverPacks::SETTING_KEY, selected);
+		Frame(page);
+		const std::vector<ImGuiID> rows = Rows(page);
+		return std::find(rows.begin(), rows.end(), PageWindow()->GetID(ICON_FA_ARROWS_ROTATE " Restart Now")) != rows.end();
+	};
+	Base().SetStringValue(DriverPacks::SETTING_SECTION, DriverPacks::SETTING_KEY, "malisx2-0.7.3");
+	DriverPacks::ApplyEnvironment(DriverPacks::DriversDirectory(), "malisx2-0.7.3", Path::Combine(m_dir, "sys"), Path::Combine(m_dir, "dev"));
+	EXPECT_FALSE(offers_a_restart("malisx2-0.7.3"));
+	EXPECT_TRUE(offers_a_restart("malisx2-0.8.0"));
+	EXPECT_FALSE(offers_a_restart("")) << "the system driver is in use already";
+
+	Base().SetStringValue(DriverPacks::SETTING_SECTION, DriverPacks::SETTING_KEY, "malisx2-0.7.3");
+	Press(page, ICON_FA_MICROCHIP " Driver In Use");
+	EXPECT_NE(DialogText().find("malisx2 0.8.0 or later"), std::string::npos) << DialogText();
+
+	DriverPacks::ApplyEnvironment(DriverPacks::DriversDirectory(), "");
+	ShutdownDriversPage();
+}
+#endif
 
 // ------------------------------------------------------------------ the file selector
 

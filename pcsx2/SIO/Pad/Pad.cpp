@@ -380,7 +380,10 @@ void Pad::CopyConfiguration(SettingsInterface* dest_si, const SettingsInterface&
 		if (copy_pad_bindings)
 		{
 			for (const InputBindingInfo& bi : info->bindings)
-				dest_si->CopyStringListValue(src_si, section.c_str(), bi.name);
+			{
+				if (bi.name) // a NeGcon and a Jogcon have places without one
+					dest_si->CopyStringListValue(src_si, section.c_str(), bi.name);
+			}
 
 			for (u32 i = 0; i < NUM_MACRO_BUTTONS_PER_CONTROLLER; i++)
 			{
@@ -497,6 +500,49 @@ bool Pad::MapController(SettingsInterface& si, u32 controller,
 	}
 
 	return (num_mappings > 0);
+}
+
+bool Pad::MapControllerWithPauseMenu(SettingsInterface& si, u32 controller, InputManager::GenericInputBindingMapping mapping)
+{
+	const auto button = [&mapping](GenericInputBinding name) {
+		const auto it = std::find_if(mapping.begin(), mapping.end(), [name](const auto& binding) { return binding.first == name; });
+		return (it != mapping.end()) ? it->second : std::string();
+	};
+
+	// On a DualShock 3 this is the axis that says how hard Triangle is pressed, and a finger leaves it in steps. The menu
+	// opens when the combination is let go, which only the button says.
+	std::string triangle = button(GenericInputBinding::Triangle);
+	if (const size_t axis = triangle.find("/FullJoyAxis"); axis != std::string::npos)
+		triangle.replace(axis, std::string::npos, "/FaceNorth");
+
+	const std::vector<std::pair<std::string, std::string>> hotkeys = si.GetKeyValueList("Hotkeys");
+	const auto another_hotkey_has = [&hotkeys, &triangle](const std::string& held) {
+		const std::string_view buttons[] = {held, triangle};
+		return std::any_of(hotkeys.begin(), hotkeys.end(), [&buttons](const auto& hotkey) {
+			const std::vector<std::string_view> bound = InputManager::SplitChord(hotkey.second);
+			return hotkey.first != "OpenPauseMenu" && std::is_permutation(bound.begin(), bound.end(), std::begin(buttons), std::end(buttons));
+		});
+	};
+
+	std::vector<std::string> pause_menu;
+	for (const std::string& held : {button(GenericInputBinding::System), button(GenericInputBinding::Select)})
+	{
+		if (!held.empty() && !triangle.empty() && !another_hotkey_has(held))
+			pause_menu.push_back(fmt::format("{} & {}", held, triangle));
+	}
+
+	std::erase_if(mapping, [](const auto& binding) { return binding.first == GenericInputBinding::System; });
+	if (!MapController(si, controller, mapping))
+		return false;
+
+	// The first one is shown as the button that opens the menu.
+	for (std::string& bound : si.GetStringList("Hotkeys", "OpenPauseMenu"))
+	{
+		if (std::find(pause_menu.begin(), pause_menu.end(), bound) == pause_menu.end())
+			pause_menu.push_back(std::move(bound));
+	}
+	si.SetStringList("Hotkeys", "OpenPauseMenu", pause_menu);
+	return true;
 }
 
 std::vector<std::string> Pad::GetInputProfileNames()

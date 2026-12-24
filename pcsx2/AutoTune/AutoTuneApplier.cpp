@@ -269,7 +269,7 @@ void AutoTuneApplier::Keep(const AutoTuneAction& action)
 	}
 	else
 	{
-		// No settings file to write (no disc CRC, or it could not be saved). The value stays in the trial layer
+		// No settings file to write (no disc CRC, or it could not be read or saved). The value stays in the trial layer
 		// and holds for this session only.
 		m_trial_active = false;
 		m_trial_previous.reset();
@@ -883,7 +883,11 @@ bool AutoTune::EditRunningGameFile(const std::function<void(SettingsInterface&)>
 
 	std::lock_guard lock(s_file_mutex);
 	INISettingsInterface ini(path);
-	ini.Load(); // a game with no file yet starts from an empty one
+	if (!ini.Reload()) // true for a game with no file yet, which gets one
+	{
+		Console.Warning("AutoTune: cannot read '%s'; it stays as it is.", path.c_str());
+		return false;
+	}
 	edit(ini);
 	return ini.Save();
 }

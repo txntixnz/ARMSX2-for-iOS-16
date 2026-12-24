@@ -10,6 +10,7 @@
 #include "GS/Renderers/HW/GSTextureCache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 using namespace GSHWDrawHarness;
@@ -23,10 +24,11 @@ namespace
 	constexpr u32 kCleared = 0; // the farthest depth
 	constexpr u32 kDrawn = 0xffffffff;
 
-	/// The pixels a sprite covers at a scale: those whose centre lies inside it.
+	/// The pixels a sprite covers at a scale. The renderer moves the vertices half a pixel right and down, so the first pixel
+	/// is the one at or after the edge (GSTextureCache::ScaleNativeToDevice).
 	GSVector4i Covered(const GSVector4& sprite, float scale)
 	{
-		return GSVector4i((sprite * GSVector4(scale) - GSVector4(0.5f)).ceil());
+		return GSVector4i((sprite * GSVector4(scale)).ceil());
 	}
 
 	/// Keeps the copies between two textures, in the pixels of each. A depth texture has pixels: the copies move them, and a
@@ -167,6 +169,11 @@ namespace
 		{
 			Environment(p, d.fbp, PSMCT32);
 			GIFReg r = {};
+			r.SCISSOR.SCAX1 = 639;
+			r.SCISSOR.SCAY1 = std::max(d.height, 448) - 1;
+			p.Reg(GIF_A_D_REG_SCISSOR_1, r);
+
+			r.U64 = 0;
 			r.FRAME.FBP = d.fbp;
 			r.FRAME.FBW = d.fbw;
 			r.FRAME.PSM = PSMCT32;
@@ -278,6 +285,25 @@ namespace
 		Send(d);
 		EXPECT_EQ(g_texture_cache->GetTemporaryZ(), nullptr);
 		ExpectCopiedBack(temporary, GSVector2i(0, 0), kDepthAt);
+	}
+
+	// 1.1 puts the buffer's start inside a pixel of the depth target.
+	TEST(GSTemporaryDepthLayout, PixelsCoveredInPartAreIncluded)
+	{
+		const GSTextureCache::TempZLayout layout = {kDepthAt, GSVector2i(0, 64)};
+		const GSVector4i r(kDepthAt.x + 3, kDepthAt.y + 5, kDepthAt.x + 18, kDepthAt.y + 32);
+		for (const float scale : {0.5f, 0.75f, 1.0f, 1.1f, 1.25f, 1.5f, 1.75f, 2.0f})
+		{
+			const auto [target, temporary] = layout.ToPixels(r, scale);
+			EXPECT_EQ(target.x, static_cast<int>(std::floor(r.x * scale))) << scale;
+			EXPECT_EQ(target.y, static_cast<int>(std::floor(r.y * scale))) << scale;
+			EXPECT_EQ(target.z, static_cast<int>(std::ceil(r.z * scale))) << scale;
+			EXPECT_EQ(target.w, static_cast<int>(std::ceil(r.w * scale))) << scale;
+			EXPECT_EQ(target.x - temporary.x, static_cast<int>(64 * scale)) << scale;
+			EXPECT_EQ(target.y - temporary.y, static_cast<int>(32 * scale)) << scale;
+			EXPECT_EQ(temporary.width(), target.width()) << scale;
+			EXPECT_EQ(temporary.height(), target.height()) << scale;
+		}
 	}
 
 	/// The colour target is a column one page wide and the depth target ten: a page number is not at the same place in both.
@@ -416,5 +442,64 @@ namespace
 		Queue(m_draw);
 		Queue({});
 		ExpectOnlyDrawn(DrawnBy(m_draw));
+	}
+
+	// A draw without depth gives the colour target more rows. The next draw gives as many to the depth target and to the
+	// temporary buffer, which holds the depth of the draws before.
+	TEST_P(GSTemporaryDepthKeepsTheRest, TheTargetsGrowBetweenTheDraws)
+	{
+		NumberTheDepths();
+		Send(m_draw);
+		Draw taller = m_draw;
+		taller.fbp = kNarrowFBP;
+		taller.write_z = false;
+		for (const int height : {512, 576})
+		{
+			taller.height = height;
+			Send(taller);
+			ASSERT_NE(g_texture_cache->GetTemporaryZ(), nullptr);
+			Send(m_draw);
+			ASSERT_EQ(DepthTarget()->GetUnscaledHeight(), height);
+		}
+		Queue(m_draw);
+		Queue({});
+		ExpectOnlyDrawn(DrawnBy(m_draw));
+	}
+
+	// The renderer gives the depth target the colour target's scale after the buffer was filled.
+	TEST_P(GSTemporaryDepthKeepsTheRest, TheDepthTargetChangesItsScale)
+	{
+		Send(m_draw);
+		ASSERT_NE(g_texture_cache->GetTemporaryZ(), nullptr);
+		GSTextureCache::Target* const ds = DepthTarget();
+		ASSERT_EQ(ds->GetUnscaledSize(), GSVector2i(640, 448));
+		ds->m_scale = 1.0f;
+		ds->ResizeTexture(640 * 3, 448 * 3);
+		ds->m_scale = 3.0f;
+		ds->m_unscaled_size = GSVector2i(640, 448);
+
+		g_texture_cache->ResizeTemporaryZ(ds);
+		EXPECT_EQ(g_texture_cache->GetTemporaryZ()->GetSize(), GSVector2i(640 * 3, 448 * 3));
+		EXPECT_EQ(Device().copies.back().to, g_texture_cache->GetTemporaryZ());
+		EXPECT_TRUE(Device().copies.back().to_rect.eq(GSVector4i(0, 0, 640 * 3, 448 * 3)));
+	}
+
+	// 481 rows and 641 columns are no whole number of pixels at a fractional scale. The last row is drawn to.
+	TEST_P(GSTemporaryDepthKeepsTheRest, TargetsThatEndInsideAPixel)
+	{
+		g_texture_cache->GetTargetSize(kFBP << 5, 10, PSMCT32, 641, 481); // the size the next draws give their targets
+		Draw d;
+		Send(d);
+		ASSERT_GE(DepthTarget()->GetUnscaledWidth(), 641);
+		ASSERT_GE(DepthTarget()->GetUnscaledHeight(), 481);
+		NumberTheDepths();
+		Device().copies.clear();
+
+		d.zbp = kOffsetZBP;
+		d.width = 640 - kDepthAt.x;
+		d.height = 481 - kDepthAt.y;
+		Queue(d);
+		Queue({});
+		ExpectOnlyDrawn(DrawnBy(d));
 	}
 } // namespace

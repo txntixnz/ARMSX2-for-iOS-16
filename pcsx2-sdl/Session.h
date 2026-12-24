@@ -21,26 +21,26 @@ namespace SDLFrontend
 	void ApplyFrontendSettings(SettingsInterface& si);
 
 	/// Puts the chosen groups of settings back to this frontend's defaults. The defaults of the controllers and hotkeys are
-	/// keys of a keyboard, which nothing here reads. So the first pad gets the buttons of `controller` (GetGenericBindingMapping)
-	/// or keeps the ones it has when that is empty, and the hotkeys stay.
+	/// keys of a keyboard, which nothing here reads. So the hotkeys stay, and the first pad gets the buttons of `controller`
+	/// (GetGenericBindingMapping), which opens the pause menu then (Pad::MapControllerWithPauseMenu). When `controller` is
+	/// empty, every pad keeps its type and buttons.
 	void ResetSettings(SettingsInterface& si, bool folders, bool core, bool controllers, bool hotkeys, bool ui,
 		const InputManager::GenericInputBindingMapping& controller = {});
 
-	/// The buttons of the first pad on a start that made the settings, because there was no usable file. The default ones are
-	/// keys of a keyboard, which nothing here reads, so the first controller gives it its own.
+	/// The buttons of the first pad on settings that this frontend has made, because there was no usable file. The default ones
+	/// are keys of a keyboard, which nothing here reads, so the first controller gives it its own and opens the pause menu.
+	/// The settings are marked until then, so a later start that finds the file does it too.
 	class FirstPad
 	{
 	public:
-		/// Before the CPU thread runs. Without it no controller changes the settings.
-		void SettingsMade() { m_waits_for_controller = true; }
+		/// Marks `si`, which holds the defaults. A file without the mark is the player's or a firmware's, and no controller
+		/// changes it.
+		static void SettingsMade(SettingsInterface& si);
 
 		/// CPU thread, holding the settings lock: a controller was connected, and `buttons` is its GetGenericBindingMapping, empty
-		/// when SDL does not know its layout. The first one with a known layout is mapped, unless the pad has buttons of a
-		/// controller by then. Returns whether `si` was changed.
-		bool ControllerConnected(SettingsInterface& si, const InputManager::GenericInputBindingMapping& buttons);
-
-	private:
-		bool m_waits_for_controller = false;
+		/// when SDL does not know its layout. The first one with a known layout ends the wait: it is mapped, unless the buttons of
+		/// the pad are no longer the default ones. Returns whether it was mapped, which has to be saved.
+		static bool ControllerConnected(SettingsInterface& si, const InputManager::GenericInputBindingMapping& buttons);
 	};
 
 	enum class StartMode
@@ -105,8 +105,8 @@ namespace SDLFrontend
 
 		/// Asked at every frame once the game is to stop. `writing` is MemcardBusy::IsWriting(), not IsBusy(): a firmware gives
 		/// the program a few seconds to end, and the resume state is written after the wait. `running`: the game runs, not
-		/// paused. `waits_for_resume`: a pause during the wait holds the stop until the player resumes the game. Without it,
-		/// and for a game that was paused before, nothing waits for a paused game: it does not get on with its save.
+		/// paused. `waits_for_resume`: a pause holds the stop until the player resumes the game, whether he paused it before or
+		/// during the wait. Without it nothing waits for a paused game: it does not get on with its save.
 		State Update(bool writing, bool running, bool waits_for_resume, Clock::time_point now);
 
 		State GetState() const { return m_state; }

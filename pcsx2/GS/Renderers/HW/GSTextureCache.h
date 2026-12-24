@@ -354,10 +354,18 @@ public:
 		{
 			return r + GSVector4i(z_pos.x - rt_pos.x, z_pos.y - rt_pos.y).xyxy();
 		}
-		/// A rectangle of the depth target, in the temporary buffer.
-		GSVector4i FromDepthTarget(const GSVector4i& r) const
+		/// The device pixels of a rectangle of the depth target, in both textures. Pixels it covers only in part are included.
+		/// The two rectangles have the same size, so a copy between them does not stretch.
+		struct Pixels
 		{
-			return r - GSVector4i(z_pos.x - rt_pos.x, z_pos.y - rt_pos.y).xyxy();
+			GSVector4i depth_target;
+			GSVector4i temporary;
+		};
+		Pixels ToPixels(const GSVector4i& r, float scale) const
+		{
+			const GSVector4 scaled = GSVector4(r) * scale;
+			const GSVector4i pixels(scaled.blend32<0xc>(scaled.ceil()));
+			return {pixels, pixels - GSVector4i(GSVector4(ToDepthTarget(GSVector4i::zero())) * scale)};
 		}
 	};
 
@@ -366,6 +374,7 @@ public:
 		u32 ZBP;
 		int offset; ///< pages from the depth target's start to ZBUF
 		int rt_offset; ///< pages from the colour target's start to FRAME
+		GSVector2i size; ///< unscaled, as Target::m_unscaled_size
 		TempZLayout layout; ///< of the draw it was made for
 		/// The part of the depth target the buffer stands in for: what was copied in, and what lay past the target's edge
 		/// then. The rest of the buffer never held the target's depth.
@@ -1378,10 +1387,12 @@ public:
 	void SetTemporaryZ(GSTexture* temp_z);
 	GSTexture* GetTemporaryZ();
 	TempZAddress GetTemporaryZInfo();
-	void SetTemporaryZInfo(u32 address, int offset, int rt_offset, const TempZLayout& layout, const GSVector4i& area);
+	void SetTemporaryZInfo(u32 address, int offset, int rt_offset, const GSVector2i& size, const TempZLayout& layout, const GSVector4i& area);
 	void SetTemporaryZInfo(TempZAddress address_info);
 	/// Invalidates a temporary Z, a partial copy only created from the current DS for the current draw when Z is not offset but RT is.
 	void InvalidateTemporaryZ();
+	/// Gives the temporary depth buffer the size of the depth target. What it holds stays in its place.
+	void ResizeTemporaryZ(const Target* ds);
 	/// Copies `rect` of the depth target back from the temporary depth buffer, as far as the buffer stands in for it.
 	void CopyBackTemporaryZ(Target* ds, const TempZLayout& layout, const GSVector4i& rect);
 

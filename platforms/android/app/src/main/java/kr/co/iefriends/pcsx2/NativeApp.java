@@ -493,8 +493,14 @@ public class NativeApp {
 	 *  loggedIn=true; no separate callback wiring needed. */
 	public static native String loginAchievements(String username, String password);
 
-	/** RetroAchievements logout. Idempotent. */
+	/** RetroAchievements logout. Idempotent. Waits for the CPU thread, which can be busy for
+	 *  seconds: callers MUST dispatch off the Main thread. */
 	public static native void logoutAchievements();
+
+	/** Gives the unlocks and scores that are on their way to RetroAchievements up to that many
+	 *  seconds to arrive, those of a game that has ended too. Returns at once when there are none, and
+	 *  false when some are still on their way. Callers MUST dispatch off the Main thread. */
+	public static native boolean flushAchievements(float seconds);
 
 	/** True iff the rcheevos hardcore flag is currently set. The Kotlin
 	 *  achievements panel polls this for the badge / button colour. */
@@ -1161,7 +1167,7 @@ public class NativeApp {
 	 *  ("the dot product instructions", ...), or null if it has them all. Callable before the core
 	 *  is initialized; the app must not start the core when it is non-null. */
 	public static native String missingCpuFeature();
-	/** Whether the driver list offers malisx2 for this device's GPU (CustomDriver.offersMaliSX2).
+	/** Whether there is a malisx2 release for this device's GPU (CustomDriver.hasMaliSX2Release).
 	 *  Pushed once at startup. The core pairs it with the driver the open Vulkan device is on and
 	 *  posts the "get malisx2" OSD notice at game start when that driver is not malisx2. */
 	public static native void setMaliSX2Offered(boolean offered);
@@ -1337,8 +1343,12 @@ public class NativeApp {
 	// the load picker's autosave tile. That file is the newest autosave: saving shifts the older
 	// ones back a place, keeping `keep` (1-5) in all. The *At(n) calls reach the n-th newest
 	// (1 = the newest) for the picker's tiles, null / false when there is none.
-	/** False when nothing was saved: the memory card was busy (isMemcardBusy), or the save failed. */
-	public static native boolean saveAutosaveState(int keep);
+	/**
+	 * False when nothing was saved: the memory card was busy (isMemcardBusy), or the save failed. When the game has not
+	 * run since its last autosave, that one is left as it is. An `interim` one is for an app that goes out of sight: the
+	 * next autosave takes its place if the player comes back, so the older ones stay (Autosave::Session).
+	 */
+	public static native boolean saveAutosaveState(int keep, boolean interim);
 	/** Whether what is running is a GS dump and not a game. */
 	public static native boolean isReplayingDump();
 	public static native boolean loadAutosaveState();
@@ -1365,6 +1375,11 @@ public class NativeApp {
 	 *  or some time after Swap Disc. */
 	public static void onDiscProgramStarted(String serial) {
 		MainActivityRuntime.onDiscProgramStarted(serial);
+	}
+
+	/** Called from native (the CPU thread) when a state has been loaded. */
+	public static void onStateLoaded() {
+		MainActivityRuntime.onStateLoaded();
 	}
 
 	public static void vmSetPaused(boolean paused) {

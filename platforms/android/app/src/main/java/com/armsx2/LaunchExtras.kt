@@ -12,8 +12,8 @@ import java.io.File
 
 /**
  * Settings a launch intent can carry for that launch, for driving the app from a workstation with no hands on the
- * device. They are not in the UI and are never saved: each launch intent replaces them (an intent without them clears
- * them), and a launch from the app's own library clears them.
+ * device. They are not in the UI and are never saved: each launch replaces those of the one before, once its start is
+ * accepted. One without extras clears them, and so does a launch from the app's own library.
  *
  *   adb shell touch /sdcard/Android/data/<package>/files/allow-pine
  *   adb shell am start -n <package>/com.armsx2.Main -a android.intent.action.VIEW --es path <disc> \
@@ -29,8 +29,8 @@ import java.io.File
  *
  * `armsx2.driver_import` installs the pack (the install is kept, as an import from the driver manager is) and runs the
  * launch on it; `armsx2.driver` is then not needed. A driver is code that runs as this app, so the pack has to be in the
- * same folder, on Android 11 or later too. The log line "launch extras:" says what was taken, and
- * "launch driver:" which driver the launch resolved to.
+ * same folder, on Android 11 or later too. The log line "launch extras:" says what a launch brought once its start is
+ * accepted, and "launch driver:" which driver it resolved to.
  */
 object LaunchExtras {
     private const val TAG = "LaunchExtras"
@@ -42,34 +42,40 @@ object LaunchExtras {
     const val SYSTEM_DRIVER = "system"
     private const val ALLOW_PINE = "allow-pine"
 
-    @Volatile var pine: Boolean? = null
-        private set
-    @Volatile var pineSlot: Int? = null
-        private set
-    @Volatile private var driver: String? = null
-    @Volatile private var driverImport: String? = null
+    /** The extras of one launch intent, null where it has none. */
+    data class Extras(
+        val pine: Boolean? = null,
+        val pineSlot: Int? = null,
+        val driver: String? = null,
+        val driverImport: String? = null,
+    )
 
-    /** Takes the extras of a launch intent, replacing those of the launch before. */
-    fun take(context: Context, intent: Intent?) {
+    @Volatile private var current = Extras()
+
+    val pine: Boolean? get() = current.pine
+    val pineSlot: Int? get() = current.pineSlot
+
+    /** From now on [extras] count, instead of those of the launch before. */
+    fun use(extras: Extras) {
+        current = extras
+        if (extras != Extras())
+            Log.i(TAG, "launch extras: pine=${extras.pine} pine_slot=${extras.pineSlot} driver=${extras.driver} driver_import=${extras.driverImport}")
+    }
+
+    /** The extras of a launch [intent]. */
+    fun of(context: Context, intent: Intent?): Extras {
         val extras = intent?.extras
         val appFiles = context.getExternalFilesDir(null)
         val asksPine = extras?.containsKey(PINE) == true || extras?.containsKey(PINE_SLOT) == true
         val takesPine = asksPine && pineAllowed(appFiles, Build.VERSION.SDK_INT)
         if (asksPine && !takesPine)
             Log.w(TAG, "launch extras: refused PINE: it takes the file $appFiles/$ALLOW_PINE, on Android 11 or later")
-        pine = if (takesPine) readBoolean(intent, PINE) else null
-        pineSlot = if (takesPine) readInt(intent, PINE_SLOT) else null
-        driver = intent?.getStringExtra(DRIVER)?.trim()?.takeIf { it.isNotEmpty() }
-        driverImport = intent?.getStringExtra(DRIVER_IMPORT)?.trim()?.takeIf { it.isNotEmpty() }
-        if (pine != null || pineSlot != null || driver != null || driverImport != null)
-            Log.i(TAG, "launch extras: pine=$pine pine_slot=$pineSlot driver=$driver driver_import=$driverImport")
-    }
-
-    fun clear() {
-        pine = null
-        pineSlot = null
-        driver = null
-        driverImport = null
+        return Extras(
+            pine = if (takesPine) readBoolean(intent, PINE) else null,
+            pineSlot = if (takesPine) readInt(intent, PINE_SLOT) else null,
+            driver = intent?.getStringExtra(DRIVER)?.trim()?.takeIf { it.isNotEmpty() },
+            driverImport = intent?.getStringExtra(DRIVER_IMPORT)?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }
 
     /**
@@ -79,13 +85,13 @@ object LaunchExtras {
      * Runs on the VM launch thread: an import reads and unpacks the zip.
      */
     fun resolveDriver(context: Context, installed: List<CustomDriver.InstalledDriver>): Pair<Boolean, CustomDriver.InstalledDriver?> {
-        driverImport?.let { path ->
-            driverImport = null
+        current.driverImport?.let { path ->
+            current = current.copy(driverImport = null)
             val appFiles = context.getExternalFilesDir(null)
             val pack = importablePack(path, appFiles, Build.VERSION.SDK_INT)
             val imported = pack?.let { CustomDriver.installFromUri(context, Uri.fromFile(it)) }
             if (imported != null) {
-                driver = imported.id
+                current = current.copy(driver = imported.id)
                 Log.i(TAG, "launch driver: imported '$path' as ${imported.id}")
                 return true to imported
             }
@@ -94,7 +100,7 @@ object LaunchExtras {
             else
                 Log.w(TAG, "launch driver: could not import '$path'; the settings decide")
         }
-        val wanted = driver ?: return false to null
+        val wanted = current.driver ?: return false to null
         if (wanted.equals(SYSTEM_DRIVER, ignoreCase = true)) {
             Log.i(TAG, "launch driver: system")
             return true to null

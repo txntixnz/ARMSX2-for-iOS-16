@@ -15,7 +15,10 @@
 
 #include "IconsPromptFont.h"
 
+#include <algorithm>
+#include <string>
 #include <utility>
+#include <vector>
 
 void SDLFrontend::ApplyFrontendSettings(SettingsInterface& si)
 {
@@ -27,41 +30,55 @@ void SDLFrontend::ResetSettings(SettingsInterface& si, bool folders, bool core, 
 	const InputManager::GenericInputBindingMapping& controller)
 {
 	MemorySettingsInterface old;
-	Pad::CopyConfiguration(&old, si, false, true, true);
+	Pad::CopyConfiguration(&old, si, true, true, true);
 
 	VMManager::SetDefaultSettings(si, folders, core, controllers, hotkeys, ui);
 
-	if (controllers && !Pad::MapController(si, 0, controller))
-		Pad::CopyConfiguration(&si, old, false, true, false);
 	Pad::CopyConfiguration(&si, old, false, false, true);
+	if (controllers && !Pad::MapControllerWithPauseMenu(si, 0, controller))
+	{
+		// The type of a port says which buttons and settings it has. By default only the first port has any.
+		for (u32 port = 0; port < Pad::NUM_CONTROLLER_PORTS; port++)
+		{
+			const std::string section = Pad::GetConfigSection(port);
+			si.CopyStringValue(old, section.c_str(), "Type");
+			if (const Pad::ControllerInfo* const info = Pad::GetConfigControllerType(si, section.c_str(), port))
+			{
+				for (const SettingInfo& setting : info->settings)
+					setting.SetDefaultValue(&si, section.c_str(), setting.name);
+			}
+		}
+		Pad::CopyConfiguration(&si, old, false, true, false);
+	}
 }
 
-// Whether a button of the first pad is on a controller. The default ones are keys.
-static bool FirstPadHasControllerButtons(const SettingsInterface& si)
-{
-	const std::string section = Pad::GetConfigSection(0);
-	const Pad::ControllerInfo* const info = Pad::GetConfigControllerType(si, section.c_str(), 0);
-	if (!info)
-		return false;
+// In [UI]. A reset of the controllers clears the sections of the pads.
+static constexpr const char* FIRST_PAD_WAITS = "FirstPadWaitsForController";
 
-	for (const InputBindingInfo& bi : info->bindings)
-	{
-		for (const std::string& binding : si.GetStringList(section.c_str(), bi.name))
-		{
-			if (binding.find("SDL-") != std::string::npos)
-				return true;
-		}
-	}
-	return false;
+// The buttons and macros of the first pad.
+static std::vector<std::pair<std::string, std::string>> GetFirstPadBindings(const SettingsInterface& si)
+{
+	MemorySettingsInterface bindings;
+	Pad::CopyConfiguration(&bindings, si, false, true, false);
+	std::vector<std::pair<std::string, std::string>> list = bindings.GetKeyValueList(Pad::GetConfigSection(0).c_str());
+	std::sort(list.begin(), list.end());
+	return list;
+}
+
+void SDLFrontend::FirstPad::SettingsMade(SettingsInterface& si)
+{
+	si.SetBoolValue("UI", FIRST_PAD_WAITS, true);
 }
 
 bool SDLFrontend::FirstPad::ControllerConnected(SettingsInterface& si, const InputManager::GenericInputBindingMapping& buttons)
 {
-	if (!m_waits_for_controller || buttons.empty())
+	if (buttons.empty() || !si.GetBoolValue("UI", FIRST_PAD_WAITS, false))
 		return false;
 
-	m_waits_for_controller = false;
-	return !FirstPadHasControllerButtons(si) && Pad::MapController(si, 0, buttons);
+	si.DeleteValue("UI", FIRST_PAD_WAITS);
+	MemorySettingsInterface defaults;
+	Pad::SetDefaultControllerConfig(defaults);
+	return GetFirstPadBindings(si) == GetFirstPadBindings(defaults) && Pad::MapControllerWithPauseMenu(si, 0, buttons);
 }
 
 SDLFrontend::StartMode SDLFrontend::ChooseStart(const VMBootParameters& params, bool big_picture)
@@ -98,7 +115,7 @@ SDLFrontend::CardWait::State SDLFrontend::CardWait::Update(bool writing, bool ru
 
 	if (writing && running && now - m_since < LIMIT)
 		m_state = State::Saving;
-	else if (writing && !running && waits_for_resume && m_state != State::None)
+	else if (writing && !running && waits_for_resume)
 		m_state = State::Paused;
 	else
 		m_state = State::None;
@@ -120,15 +137,18 @@ void SDLFrontend::ShowCardWait(CardWait::State state)
 		return;
 	}
 
-	const char* const message = (state == CardWait::State::Saving) ?
+	const bool saving = (state == CardWait::State::Saving);
+	const char* const message = saving ?
 		"The game is saving to the memory card. It closes when that is done." :
-		"The game is paused while it saves to the memory card. It closes when you resume it and that is done.";
-	Host::AddIconOSDMessage(KEY, ICON_PF_MEMORY_CARD, message, Host::OSD_WARNING_DURATION);
+		"The game is paused while it saves to the memory card. Resume it, and it closes when that is done.";
+	// A paused game waits for the player, however long he takes. The next state takes the message back.
+	const float duration = saving ? Host::OSD_WARNING_DURATION : 24.0f * 3600.0f;
+	Host::AddIconOSDMessage(KEY, ICON_PF_MEMORY_CARD, message, duration);
 
 	// Big Picture draws toasts over its open windows, but no messages.
 	if (FullscreenUI::HasActiveWindow())
 	{
-		ImGuiFullscreen::ShowToast(ICON_PF_MEMORY_CARD, message, Host::OSD_WARNING_DURATION);
+		ImGuiFullscreen::ShowToast(ICON_PF_MEMORY_CARD, message, duration);
 		s_card_wait_toast = true;
 	}
 

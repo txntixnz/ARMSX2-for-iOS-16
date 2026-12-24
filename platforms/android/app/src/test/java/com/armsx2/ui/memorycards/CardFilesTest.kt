@@ -3,7 +3,11 @@
 
 package com.armsx2.ui.memorycards
 
+import com.armsx2.EmuState
+import com.armsx2.MemoryCardBackup
 import com.armsx2.memcard.MemcardCovers
+import com.armsx2.memcard.newerSaves
+import com.armsx2.runtime.MainActivityRuntime
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -32,7 +36,10 @@ class CardFilesTest {
         file("big.mc2", 64L shl 20)
         for (name in listOf("one.mcr", "two.mcd")) file(name, PS1_CARD)
         cards.newFolder("folder card")
-        assertEquals(setOf("mcd001.ps2", "Old.PS2", "sd2psx.mc2", "raw.bin", "big.mc2", "one.mcr", "two.mcd", "folder card"), listed())
+        val spare = listOf(8, 16, 32, 64).flatMap { mb -> listOf("bin", "mc2").map { "$mb.$it" to withSpareBytes(mb) } }.toMap()
+        spare.forEach(::file)
+        val others = setOf("mcd001.ps2", "Old.PS2", "sd2psx.mc2", "raw.bin", "big.mc2", "one.mcr", "two.mcd", "folder card")
+        assertEquals(others + spare.keys, listed())
     }
 
     @Test
@@ -59,7 +66,6 @@ class CardFilesTest {
     fun aCardTheCoreWouldMisreadIsNotOffered() {
         file("CARD.MC2")
         file("CARD.BIN")
-        for (mb in listOf(8, 16, 32, 64)) for (ending in listOf("bin", "mc2")) file("$mb.$ending", withSpareBytes(mb))
         file("ps1.bin", PS1_CARD)
         file("ps2.mcd")
         assertEquals(emptySet<String>(), listed())
@@ -69,7 +75,7 @@ class CardFilesTest {
      *  what was saved. */
     @Test
     fun aCardWhoseSavesAreStillBesideItIsNotCopied() {
-        val used = listOf("sd2psx.mc2", "raw.bin")
+        val used = listOf("sd2psx.mc2", "raw.bin", "plain.ps2")
         for (name in used + listOf("other.mc2", "mcd001.ps2")) file(name)
         for (name in used) {
             assertNull(name, copyBlockReason(File(cards.root, name)))
@@ -81,13 +87,57 @@ class CardFilesTest {
         assertNull(copyBlockReason(File(cards.root, "raw.bin")))
     }
 
+    /** A restored backup is newer than the file the session that was cut short left, and the core then plays the card. */
+    @Test
+    fun aCardChangedSinceIsCopied() {
+        for (name in listOf("sd2psx.mc2", "raw.bin")) {
+            file(name)
+            file(name + "x", 8L * 1024 * 1056)
+            val card = File(cards.root, name)
+            fun at(cardTime: Long, playedTime: Long) = card.setLastModified(cardTime) && File(card.path + "x").setLastModified(playedTime)
+            assertTrue(at(1_700_000_060_000, 1_700_000_000_000))
+            assertNull(name, copyBlockReason(card))
+            assertTrue(at(1_700_000_000_000, 1_700_000_060_000))
+            assertTrue(name, name in copyBlockReason(card).orEmpty())
+            // The core takes the file beside the card when both are of the same second.
+            assertTrue(at(1_700_000_000_000, 1_700_000_000_000))
+            assertTrue(name, name in copyBlockReason(card).orEmpty())
+        }
+    }
+
+    /** A power cut can leave the file beside the card at its full size with nothing in it. The core then plays the card. */
+    @Test
+    fun aCardIsReadItselfWhenTheFileBesideItIsDamaged() {
+        val mc2 = File(cards.root, "sd2psx.mc2")
+        val played = File(mc2.path + "x")
+        mc2.writeBytes(card(8L shl 20))
+        for (damaged in listOf(ByteArray(withSpareBytes(8).toInt()), newCard(withSpareBytes(8)))) {
+            played.writeBytes(damaged)
+            assertNull(newerSaves(mc2))
+            assertNull(copyBlockReason(mc2))
+        }
+        played.writeBytes(card(withSpareBytes(8)))
+        assertEquals(played, newerSaves(mc2))
+        // A new card, that a game has formatted or not.
+        mc2.writeBytes(newCard(8L shl 20))
+        for (used in listOf(card(withSpareBytes(8)), newCard(withSpareBytes(8)))) {
+            played.writeBytes(used)
+            assertEquals(played, newerSaves(mc2))
+        }
+    }
+
     /** The size of the file of a PS2 card of [mb] MB that has the 16 spare bytes of each page. For 32 and 64 MB it is a
      *  whole number of megabytes too. */
     private fun withSpareBytes(mb: Int): Long = (mb.toLong() shl 11) * 528
 
-    /** A card file of [size] bytes that says it has [clusters] clusters. */
-    private fun card(size: Long, clusters: Int = 8192): ByteArray =
-        ByteArray(size.toInt()).also { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putInt(0x30, clusters) }
+    /** A formatted card file of [size] bytes that says it has [clusters] clusters. */
+    private fun card(size: Long, clusters: Int = 8192): ByteArray = ByteArray(size.toInt()).also {
+        val format = if (size == PS1_CARD) "MC" else "Sony PS2 Memory Card Format 1.2.0.0"
+        ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putInt(0x30, clusters).put(format.toByteArray())
+    }
+
+    /** A card file of [size] bytes that was never formatted. */
+    private fun newCard(size: Long): ByteArray = ByteArray(size.toInt()) { -1 }
 
     private fun import(picked: String, card: ByteArray, keepBoth: Boolean = false) = placeCard(cards.root, picked, card.inputStream(), keepBoth)
 
@@ -102,7 +152,7 @@ class CardFilesTest {
         return placed.file.name
     }
 
-    /** The core reads only a .mc2 or .bin as a card without spare bytes. */
+    /** The core reads one that is not formatted as a card without spare bytes only if it is a .mc2 or .bin. */
     @Test
     fun aCardWithoutSpareBytesGetsAnEndingThatSaysSo() {
         val names = mapOf(
@@ -111,8 +161,8 @@ class CardFilesTest {
         )
         assertEquals(names, names.mapValues { (picked, _) -> nameOf(picked, card(8L shl 20)) })
         assertEquals("big.mc2", nameOf("big.mc2", card(64L shl 20, clusters = 65536)))
-        // Not formatted yet, and one whose own count is wrong.
-        assertEquals("new.mc2", nameOf("new.mc2", card(8L shl 20, clusters = -1)))
+        assertEquals("new.mc2", nameOf("new.mc2", newCard(8L shl 20)))
+        // Its own count is wrong.
         assertEquals("small.bin", nameOf("small.bin", card(16L shl 20, clusters = 8192)))
     }
 
@@ -126,6 +176,8 @@ class CardFilesTest {
             val card = card(withSpareBytes(mb), clusters = mb * 1024)
             assertEquals("$mb MB", spare, spare.mapValues { (picked, _) -> nameOf(picked, card) })
         }
+        assertEquals("new.ps2", nameOf("new.ps2", newCard(withSpareBytes(8))))
+        assertEquals("new.mcr", nameOf("new.mcr", newCard(PS1_CARD)))
         val ps1 = mapOf("one.mcr" to "one.mcr", "TWO.MCD" to "TWO.mcd", "ps1.bin" to "ps1.bin.ps2", "one.mcr.ps2" to "one.mcr.ps2")
         assertEquals(ps1, ps1.mapValues { (picked, _) -> nameOf(picked, card(PS1_CARD)) })
     }
@@ -135,6 +187,30 @@ class CardFilesTest {
     @Test
     fun aCardThatAGameFormattedAsAPs2StaysOne() {
         for (name in listOf("sd2psx.mc2.ps2", "plain.ps2")) assertEquals(name, nameOf(name, card(8L shl 20, clusters = 7936)))
+    }
+
+    /** The arcade game Soul Calibur II plays from a card with a header of its own. Its import can also replace one, and that is
+     *  backed up first: both go by [MemoryCardBackup.verify]. */
+    @Test
+    fun aConquestCardIsImported() {
+        val conquest = newCard(withSpareBytes(8))
+        "Memory Card for SoulCaliburII (C)1995 1998 2002 NAMCO LTD.".toByteArray().copyInto(conquest)
+        val card = File(cards.root, "sc2.ps2").apply { writeBytes(conquest) }
+        assertEquals(MemoryCardBackup.Health.GOOD, MemoryCardBackup.verify(card))
+        assertEquals("sc2.ps2", nameOf("sc2.ps2", conquest))
+    }
+
+    /** A game would take it for a card that is not formatted, and offer to format it. */
+    @Test
+    fun aFileThatIsNoCardIsNotImported() {
+        file("mcd001.ps2")
+        val bios = ByteArray(4 shl 20) { (it * 7 + it / 512).toByte() }
+        val erasedAtFirst = ByteArray(8 shl 20) { if (it < 1024) -1 else 0 }
+        val files = mapOf("SCPH-30001.bin" to bios, "mcd002.ps2" to bios, "rom" to erasedAtFirst, "save.psu" to card(PS1_CARD).copyOf(4096), "empty.mc2" to ByteArray(0))
+        for ((name, file) in files) for (keepBoth in listOf(false, true)) {
+            assertTrue(name, runCatching { import(name, file, keepBoth) }.isFailure)
+            assertEquals(name, setOf("mcd001.ps2"), cards.root.list()!!.toSet())
+        }
     }
 
     @Test
@@ -170,8 +246,104 @@ class CardFilesTest {
             override fun read(): Int = if (left-- > 0) 0 else throw IOException("the card was pulled out")
         }
         assertTrue(runCatching { placeCard(cards.root, "sd2psx.mc2", broken, keepBoth = false) }.isFailure)
-        assertTrue(runCatching { import("empty.mc2", ByteArray(0)) }.isFailure)
         assertEquals(setOf("mcd001.ps2"), cards.root.list()!!.toSet())
+    }
+
+    private fun superblock(card: File) = File(card, "_pcsx2_superblock").writeBytes(ByteArray(8192))
+
+    /** Zipped folder cards and picked folders are put together where neither the lists nor a slot can take half a card. */
+    @Test
+    fun aFolderCardIsACardOnceAllOfItIsThere() {
+        fun place(): File = placeFolderCard(cards.root, "saves") { card ->
+            superblock(card)
+            assertTrue(File(card, "BASLUS-20776").mkdir())
+            assertFalse(card.name in listed())
+            assertFalse(card in MemcardCovers.cardFiles(cards.root))
+        }
+        assertEquals("saves", place().name)
+        assertEquals("saves-2", place().name)
+        assertEquals(setOf("saves", "saves-2"), cards.root.list()!!.toSet())
+        assertEquals(setOf("BASLUS-20776", "_pcsx2_superblock"), File(cards.root, "saves").list()!!.toSet())
+        assertEquals(listed(), MemcardCovers.cardFiles(cards.root).map { it.name }.toSet())
+    }
+
+    @Test
+    fun aFolderCardImportThatFailsLeavesNothing() {
+        val noCard = runCatching { placeFolderCard(cards.root, "photos") { File(it, "a.jpg").createNewFile() } }
+        assertTrue(noCard.exceptionOrNull() is NotACard)
+        val broken = runCatching { placeFolderCard(cards.root, "saves") { superblock(it); throw IOException("the storage is full") } }
+        assertEquals("the storage is full", broken.exceptionOrNull()?.message)
+        assertEquals(emptySet<String>(), cards.root.list()!!.toSet())
+    }
+
+    /** An app that was ended during an import left a part of the card, or of a folder card. */
+    @Test
+    fun theStartOfTheAppTakesAwayWhatAKilledImportLeft() {
+        file("mcd001.ps2")
+        file(".import.part")
+        assertEquals(setOf("mcd001.ps2"), listed())
+        removeUnfinishedImport(cards.root)
+        assertEquals(setOf("mcd001.ps2"), cards.root.list()!!.toSet())
+
+        superblock(cards.newFolder(".import.part"))
+        assertEquals(setOf("mcd001.ps2"), listed())
+        removeUnfinishedImport(cards.root)
+        assertEquals(setOf("mcd001.ps2"), cards.root.list()!!.toSet())
+
+        // The next import does not need the start of the app for it.
+        superblock(cards.newFolder(".import.part"))
+        assertEquals("sd2psx.mc2", import("sd2psx.mc2", card(8L shl 20)).file.name)
+    }
+
+    /** The app starts anew when the system had taken its screen away behind the file picker. */
+    @Test
+    fun theStartOfTheAppLeavesAnImportAloneThatIsUnderWay() {
+        placeFolderCard(cards.root, "saves") {
+            superblock(it)
+            Thread { removeUnfinishedImport(cards.root) }.apply { start() }.join()
+        }
+        assertEquals(setOf("saves"), cards.root.list()!!.toSet())
+    }
+
+    /** Whether the data folder can be changed now. */
+    private fun folderCanChange(): Boolean = MainActivityRuntime.beginDataRootChange().also { if (it) MainActivityRuntime.endDataRootChange() }
+
+    /** The card would land in the folder that was the data folder before. */
+    @Test
+    fun theDataFolderStaysUntilAnImportIsDone() {
+        assertTrue(folderCanChange())
+        placeFolderCard(cards.root, "saves") {
+            superblock(it)
+            assertFalse(folderCanChange())
+        }
+        assertTrue(folderCanChange())
+        assertTrue(runCatching { placeFolderCard(cards.root, "photos") {} }.isFailure)
+        assertTrue(folderCanChange())
+    }
+
+    @Test
+    fun aCardIsNotImportedWhileTheDataFolderChanges() {
+        assertTrue(MainActivityRuntime.beginDataRootChange())
+        try {
+            assertTrue(runCatching { import("sd2psx.mc2", card(8L shl 20)) }.isFailure)
+            assertEquals(emptySet<String>(), cards.root.list()!!.toSet())
+            // Whoever changes it goes on.
+            assertFalse(folderCanChange())
+        } finally {
+            MainActivityRuntime.endDataRootChange()
+        }
+    }
+
+    /** The data folder does not change while a game runs. */
+    @Test
+    fun aCardIsImportedWhileAGameRuns() {
+        MainActivityRuntime.eState.value = EmuState.PAUSED
+        try {
+            assertEquals("sd2psx.mc2", import("sd2psx.mc2", card(8L shl 20)).file.name)
+        } finally {
+            MainActivityRuntime.eState.value = EmuState.STOPPED
+        }
+        assertTrue(folderCanChange())
     }
 
     private companion object {
