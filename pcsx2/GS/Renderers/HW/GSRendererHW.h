@@ -37,6 +37,13 @@ class GSRendererHW : public GSRenderer
 public:
 	static constexpr int MAX_FRAMEBUFFER_HEIGHT = 1280;
 
+	enum ShuffleProcessing
+	{
+		SHUFFLE_READ = 1,
+		SHUFFLE_WRITE,
+		SHUFFLE_READWRITE,
+	};
+
 private:
 	// Frontend acceptance of the final color dispatch, not GPU completion.
 	bool m_draw_color_dispatch_accepted = false;
@@ -83,7 +90,9 @@ private:
 	bool OI_BlitFMV(GSTextureCache::Target* _rt, GSTextureCache::Source* t, const GSVector4i& r_draw);
 	bool TryGSMemClear(bool no_rt, bool preserve_rt, bool invalidate_rt, u32 rt_end_bp, bool no_ds,
 		bool preserve_z, bool invalidate_z, u32 ds_end_bp);
-	void ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, u32 vert_color);
+	/// Fills r of the frame with a colour, inside the frame's write mask, or of the depth buffer with a depth. The frame can
+	/// have a depth format, so off does not say which of the two it is.
+	void ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, u32 vert_color, bool is_depth);
 	bool DetectDoubleHalfClear(bool& no_rt, bool& no_ds);
 	bool DetectStripedDoubleClear(bool& no_rt, bool& no_ds);
 	bool DetectRedundantBufferClear(bool& no_rt, bool& no_ds, u32 fm_mask);
@@ -117,13 +126,6 @@ private:
 		NotCLUTDraw,
 		CLUTDrawOnCPU,
 		CLUTDrawOnGPU,
-	};
-
-	enum ShuffleProcessing
-	{
-		SHUFFLE_READ = 1,
-		SHUFFLE_WRITE,
-		SHUFFLE_READWRITE,
 	};
 
 	// Intermediate struct for determining DATE config.
@@ -495,6 +497,14 @@ private:
 	/// The case IsDepthAlwaysPassing() cannot reach: the depth buffer still holds the value it was
 	/// cleared to in every pixel, so a GREATER or GEQUAL test against it is answerable.
 	bool AllDepthTestsPassOnClearedTarget(const GSTextureCache::Target* ds);
+	/// Whether every pixel of the draw's primitives has its alpha written: no destination alpha test, alpha test, depth
+	/// test or scan mask holds one back. The caller says whether the depth test lets every pixel pass.
+	bool NoTestHoldsAlphaBack(const DATEOptions& date_options, bool depth_test_passes) const;
+	/// Whether the draw's primitives cover the valid area of the target.
+	bool PrimitivesCoverTarget(const GSTextureCache::Target* rt) const;
+	/// Whether the draw writes the alpha of every pixel in the valid area of the target, so that nothing is left of the
+	/// alpha it held. A draw that does can change the form the target holds its alpha in.
+	bool ReplacesTargetAlpha(const GSTextureCache::Target* rt, const DATEOptions& date_options);
 	bool IsUsingCsInBlend();
 	bool IsUsingAsInBlend();
 
@@ -508,6 +518,11 @@ private:
 
 	bool m_process_texture = false;
 	bool m_downscale_source = false;
+
+	/// Where this draw's frame and depth buffer lie in their targets, for a draw that uses the temporary depth buffer
+	/// (m_using_temp_z). Worked out once: after finding the draw's targets, which can move and resize them, and before the
+	/// draw can change a target's buffer width.
+	GSTextureCache::TempZLayout m_temp_z_layout = {};
 
 	/// This draw samples the guest's own texels in place of a generated upscale
 	/// (GSTextureCache::GetNativeTexture). Set by EmulateTextureSampler. The source is still a

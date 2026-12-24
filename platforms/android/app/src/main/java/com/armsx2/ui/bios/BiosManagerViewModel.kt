@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import com.armsx2.BiosInfo
 import com.armsx2.config.ConfigStore
 import com.armsx2.config.SettingsScope
+import com.armsx2.i18n.I18n
 import com.armsx2.runtime.MainActivityRuntime
 import java.io.File
 import kr.co.iefriends.pcsx2.NativeApp
@@ -41,7 +42,16 @@ data class BiosManagerUiState(
     val clash: BiosClash? = null,
 )
 
-data class BiosClash(val uri: Uri, val name: String)
+/** [canReplace]: not while the running game would write its own file back (BiosImporter.canPlace). */
+data class BiosClash(val uri: Uri, val name: String, val canReplace: Boolean)
+
+/** Stores [fileName] as the BIOS of the game [key]; a blank one is the global selection. False when it was not stored. */
+internal fun saveGameBios(key: String, fileName: String): Boolean {
+    val resolved = ConfigStore.resolveForGame(key)
+    return runCatching {
+        ConfigStore.save(SettingsScope.Game, key, resolved.copy(system = resolved.system.copy(biosFilename = fileName)))
+    }.getOrDefault(false)
+}
 
 class BiosManagerViewModel(application: Application) : AndroidViewModel(application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -95,22 +105,14 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
     /** Pin [item] as THIS game's BIOS (per-game override in the ConfigStore Game tier),
      *  mirroring the per-game memory card. applyRendererPrefs applies it at the next boot,
      *  so restart the game to take effect. No-op when no game is loaded. */
-    fun assignToGame(item: InstalledBios) {
-        val key = state.value.gameKey ?: return
-        val resolved = ConfigStore.resolveForGame(key)
-        val ok = runCatching {
-            ConfigStore.save(SettingsScope.Game, key, resolved.copy(system = resolved.system.copy(biosFilename = item.file.name)))
-        }.isSuccess
-        if (!ok) state.value = state.value.copy(error = "Unable to set a per-game BIOS.")
-        refresh()
-    }
+    fun assignToGame(item: InstalledBios) = setGameBios(item.file.name)
 
     /** Clear this game's per-game BIOS so it falls back to the global selection. */
-    fun clearGameBios() {
+    fun clearGameBios() = setGameBios("")
+
+    private fun setGameBios(fileName: String) {
         val key = state.value.gameKey ?: return
-        val resolved = ConfigStore.resolveForGame(key)
-        runCatching { ConfigStore.save(SettingsScope.Game, key, resolved.copy(system = resolved.system.copy(biosFilename = ""))) }
-        refresh()
+        refresh(message = if (saveGameBios(key, fileName)) null else "Unable to change this game's BIOS.")
     }
 
     /** Import one file. A console BIOS becomes the BIOS in use; a companion file goes beside the BIOS it
@@ -121,11 +123,22 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
             val context = getApplication<Application>()
             withContext(Dispatchers.IO) {
                 runCatching {
-                    BiosImporter.importFile(MainActivityRuntime.internalBiosDir(context), BiosDocument.single(context, uri), replace)
+                    val source = BiosDocument.single(context, uri)
+                    // Held until the file is in place, so no game starts on one that is about to be replaced, or without
+                    // an .nvm that is about to come.
+                    val hold = replace || !BiosImporter.canPlace(source.name, gameRuns = true)
+                    val stopped = hold && MainActivityRuntime.beginDataRootChange()
+                    try {
+                        BiosImporter.importFile(MainActivityRuntime.internalBiosDir(context), source, replace, gameRuns = hold && !stopped)
+                    } finally {
+                        if (stopped) MainActivityRuntime.endDataRootChange()
+                    }
                 }
             }.onSuccess {
-                if (it.taken) state.value = state.value.copy(clash = BiosClash(uri, it.file.name))
-                if (it.selectable) select(it.file) else refresh()
+                if (it.taken) state.value = state.value.copy(
+                    clash = BiosClash(uri, it.file.name, BiosImporter.canPlace(it.file.name, NativeApp.hasActiveVM())),
+                )
+                if (it.selectable) select(it.file) else refresh(companionMessage(listOf(it)))
             }.onFailure {
                 state.value = state.value.copy(busy = false, error = it.message ?: "BIOS import failed.")
             }
@@ -149,7 +162,9 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
             state.value = state.value.copy(busy = true, error = null)
             val context = getApplication<Application>()
             val found = withContext(Dispatchers.IO) {
-                BiosImporter.importFolder(MainActivityRuntime.internalBiosDir(context), BiosDocument.inFolder(context, source))
+                BiosImporter.importFolder(
+                    MainActivityRuntime.internalBiosDir(context), BiosDocument.inFolder(context, source), gameRuns = NativeApp.hasActiveVM(),
+                )
             }
             refresh(folderMessage(found))
         }
@@ -161,17 +176,20 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
         refresh()
     }
 
-    fun delete(item: InstalledBios) {
-        if (item.selected) {
+    /** What deleting [item] takes with it, for the question that is asked first. */
+    fun deletion(item: InstalledBios): BiosDeletion = BiosImporter.deletion(item.file, state.value.items.map { it.file })
+
+    fun delete(deletion: BiosDeletion) {
+        if (deletion.bios.absolutePath == MainActivityRuntime.bios.value) {
             state.value = state.value.copy(error = "Select another BIOS before deleting the active one.")
             return
         }
-        val deleted = runCatching { item.file.delete() }.getOrDefault(false)
-        if (!deleted) {
-            state.value = state.value.copy(error = "Unable to delete ${item.file.name}.")
+        // It can be the BIOS of the game that runs, which writes its .nvm once more when it closes.
+        if (NativeApp.hasActiveVM()) {
+            state.value = state.value.copy(error = I18n.get("bios.delete.inGame"))
             return
         }
-        refresh()
+        refresh(message = deletion.run()?.let { "Unable to delete ${it.name}." })
     }
 
     fun dismissError() {

@@ -553,9 +553,9 @@ object BugReport {
 
     /**
      * Tries a report again from "My reports" or the progress screen, or sends one that was held for
-     * Wi-Fi ("Send now"). What it does depends on the report ([UploadState.prepareRetry]): files
-     * that were missing get another chance, and a report whose upload link ended is turned into a
-     * new report for what is left, keeping the old code in the history line.
+     * Wi-Fi ("Send now"). What it does depends on the report ([UploadState.prepareRetry]): it
+     * goes on where it stopped, or, if its upload link ended, is turned into a new report for what is
+     * left, keeping the old code in the history line.
      */
     fun retry(localId: String): RetryResult {
         val dir = File(ReportCollector.bundleRoot(app), localId)
@@ -664,6 +664,8 @@ object BugReport {
                     transfers.acquireUninterruptibly()
                 }
             },
+            // Nobody agreed to a big file going out twice on a metered connection.
+            maySendAgain = { bytes -> MeteredRule.allowed(isMetered(app), bytes, userAsked = false) },
         )
         val outcome = try {
             uploader.run(dir, listener, isCancelled = { synchronized(lock) { localId in stopRequested } })

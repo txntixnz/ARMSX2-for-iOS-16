@@ -591,6 +591,7 @@ void FullscreenUI::Shutdown(bool clear_state)
 		ShutdownArcade();
 		ShutdownOnlinePatches();
 		ShutdownTexturePacks();
+		ShutdownAchievementsLogin();
 		s_cover_image_map.clear();
 		s_game_list_sorted_entries = {};
 		s_last_unsorted_entries = {};
@@ -601,6 +602,7 @@ void FullscreenUI::Shutdown(bool clear_state)
 		s_enabled_game_patch_cache = {};
 		s_game_patch_list = {};
 		s_graphics_adapter_list_cache = {};
+		s_graphics_adapter_list_renderer.reset();
 		s_current_game_title = {};
 		s_current_game_subtitle = {};
 		s_current_disc_serial = {};
@@ -742,34 +744,7 @@ void FullscreenUI::Render()
 	}
 	if (s_game_settings_changed.load(std::memory_order_relaxed))
 	{
-		if (s_game_settings_interface)
-		{
-			Error error;
-			s_game_settings_interface->RemoveEmptySections();
-
-			if (s_game_settings_interface->IsEmpty())
-			{
-				if (FileSystem::FileExists(s_game_settings_interface->GetFileName().c_str()) &&
-					!FileSystem::DeleteFilePath(s_game_settings_interface->GetFileName().c_str(), &error))
-				{
-					ImGuiFullscreen::OpenInfoMessageDialog(
-						FSUI_STR("Error"), fmt::format(FSUI_FSTR("An error occurred while deleting empty game settings:\n{}"),
-											   error.GetDescription()));
-				}
-			}
-			else
-			{
-				if (!s_game_settings_interface->Save(&error))
-				{
-					ImGuiFullscreen::OpenInfoMessageDialog(
-						FSUI_STR("Error"),
-						fmt::format(FSUI_FSTR("An error occurred while saving game settings:\n{}"), error.GetDescription()));
-				}
-			}
-
-			if (VMManager::HasValidVM())
-				Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
-		}
+		SaveGameSettings();
 		s_game_settings_changed.store(false, std::memory_order_release);
 	}
 
@@ -2030,12 +2005,15 @@ u32 FullscreenUI::PopulateSaveStateListEntries(const std::string& title, const s
 
 bool FullscreenUI::OpenLoadStateSelectorForGame(const std::string& game_path)
 {
+	// The game that was closed last may still be being saved.
+	VMManager::WaitForSaveStateFlush();
+
 	auto lock = GameList::GetLock();
 	const GameList::Entry* entry = GameList::GetEntryForPath(game_path.c_str());
 	if (entry)
 	{
 		s_save_state_selector_loading = true;
-		if (PopulateSaveStateListEntries(entry->title.c_str(), entry->serial.c_str(), entry->crc) > 0)
+		if (PopulateSaveStateListEntries(entry->title, entry->GetSaveStateSerial(), entry->crc) > 0)
 		{
 			s_save_state_selector_open = true;
 			s_save_state_selector_resuming = false;
@@ -2404,8 +2382,11 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
 
 bool FullscreenUI::OpenLoadStateSelectorForGameResume(const GameList::Entry* entry)
 {
+	// The game that was closed last may still be being saved.
+	VMManager::WaitForSaveStateFlush();
+
 	SaveStateListEntry slentry;
-	if (!InitializeSaveStateListEntry(&slentry, entry->title, entry->serial, entry->crc, -1))
+	if (!InitializeSaveStateListEntry(&slentry, entry->title, entry->GetSaveStateSerial(), entry->crc, -1))
 		return false;
 
 	CloseSaveStateSelector();
@@ -3137,7 +3118,7 @@ void FullscreenUI::HandleGameListOptions(const GameList::Entry* entry)
 		options.emplace_back(FSUI_ICONSTR(ICON_FA_STOPWATCH, "Reset Play Time"), false);
 	options.emplace_back(FSUI_ICONSTR(ICON_FA_SQUARE_XMARK, "Close Menu"), false);
 
-	const bool has_resume_state = VMManager::HasSaveStateInSlot(entry->serial.c_str(), entry->crc, -1);
+	const bool has_resume_state = VMManager::HasSaveStateInSlot(entry->GetSaveStateSerial().c_str(), entry->crc, -1);
 	OpenChoiceDialog(entry->GetTitle(s_prefer_english_titles).c_str(), false, std::move(options),
 		[has_resume_state, entry_path = entry->path, entry_serial = entry->serial, entry_title = entry->title, entry_played_time]
 		(s32 index, const std::string& title, bool checked) {
@@ -4386,7 +4367,6 @@ void FullscreenUI::ReportStateSaveError(const std::string& message, std::optiona
 
 #if 0
 // TRANSLATION-STRING-AREA-BEGIN
-TRANSLATE_NOOP("FullscreenUI", "Error");
 TRANSLATE_NOOP("FullscreenUI", "Could not find any CD/DVD-ROM devices. Please ensure you have a drive connected and sufficient permissions to access it.");
 TRANSLATE_NOOP("FullscreenUI", "Your memory card is still saving data.\n\nWARNING: Shutting down now can IRREVERSIBLY CORRUPT YOUR MEMORY CARD.\n\nYou are strongly advised to select 'No' and let the save finish.\n\nDo you want to shutdown anyway and IRREVERSIBLY CORRUPT YOUR MEMORY CARD?");
 TRANSLATE_NOOP("FullscreenUI", "No save present in this slot.");
@@ -4460,8 +4440,6 @@ TRANSLATE_NOOP("FullscreenUI", "Enter one or more cover image URL templates belo
 TRANSLATE_NOOP("FullscreenUI", "URLs:");
 TRANSLATE_NOOP("FullscreenUI", "Saves covers using the game's title instead of serial number.");
 TRANSLATE_NOOP("FullscreenUI", "Downloading covers...");
-TRANSLATE_NOOP("FullscreenUI", "An error occurred while deleting empty game settings:\n{}");
-TRANSLATE_NOOP("FullscreenUI", "An error occurred while saving game settings:\n{}");
 TRANSLATE_NOOP("FullscreenUI", "{} is not a valid disc image.");
 TRANSLATE_NOOP("FullscreenUI", "This Session: {}");
 TRANSLATE_NOOP("FullscreenUI", "All Time: {}");

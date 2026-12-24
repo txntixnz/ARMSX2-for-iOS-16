@@ -290,7 +290,8 @@ namespace
 	std::atomic_bool s_cover_run_is_requested{false};
 
 	// AutoCovers is process-wide: under Qt the Qt controller may have started the run that is going, and
-	// leaving Big Picture must not cancel that. This is set while a run Big Picture started is going.
+	// leaving Big Picture must not cancel that. This is set while a run Big Picture started is going: from
+	// before it starts, because it can end at once, until the last thing its own thread does.
 	std::atomic_bool s_cover_run_started_here{false};
 
 	// Games without a cover are to be looked for as soon as no game runs and no other cover run is going.
@@ -319,9 +320,6 @@ namespace
 			progress.swap(s_cover_handoff.progress);
 			finished.swap(s_cover_handoff.finished);
 		}
-
-		if (finished.has_value())
-			s_cover_run_started_here.store(false);
 
 		if (!IsInitialized())
 			return;
@@ -376,6 +374,13 @@ namespace
 						DismissCoverNotice();
 					break;
 
+				case Catalog::CoverJobEnd::DiskError:
+					if (requested)
+						ShowCoverNotice(FSUI_STR("Covers"), FSUI_STR("Could not save to the covers folder."), 8.0f);
+					else
+						DismissCoverNotice();
+					break;
+
 				case Catalog::CoverJobEnd::Cancelled:
 					DismissCoverNotice();
 					break;
@@ -423,6 +428,7 @@ namespace
 				s_cover_handoff.finished = summary;
 			}
 			QueueCoverDrain();
+			s_cover_run_started_here.store(false);
 		};
 		return callbacks;
 	}
@@ -465,10 +471,11 @@ namespace
 			}
 
 			s_cover_run_is_requested.store(!missing_only);
+			s_cover_run_started_here.store(true);
 			const bool started = missing_only ? AutoCovers::StartAfterRefresh(MakeCoverCallbacks()) :
 												AutoCovers::StartRedownload(paths, MakeCoverCallbacks());
-			if (started)
-				s_cover_run_started_here.store(true);
+			if (!started)
+				s_cover_run_started_here.store(false);
 			if (!started && !missing_only)
 			{
 				MTGS::RunOnGSThread([]() {
@@ -701,6 +708,7 @@ TRANSLATE_NOOP("FullscreenUI", "Covers Paused");
 TRANSLATE_NOOP("FullscreenUI", "The cover server asked us to slow down. Downloads resume later.");
 TRANSLATE_NOOP("FullscreenUI", "The cover server is limiting requests. Try again later.");
 TRANSLATE_NOOP("FullscreenUI", "Could not reach the cover server.");
+TRANSLATE_NOOP("FullscreenUI", "Could not save to the covers folder.");
 TRANSLATE_NOOP("FullscreenUI", "Downloading Covers");
 TRANSLATE_NOOP("FullscreenUI", "A cover download is already running.");
 TRANSLATE_NOOP("FullscreenUI", "There are no games to download covers for.");

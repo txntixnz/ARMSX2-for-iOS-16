@@ -13,9 +13,9 @@ import java.io.File
  * A folder card's saves are folders, changed as such. A file card (8 MB, as the console's) is
  * turned into a folder card by the core's own conversion, the save's folder is copied or removed
  * there, and the folder card is turned back into a file card; the new card is read back to check
- * the change is in it before it takes the old one's place, and the old one is kept first as a
- * snapshot in the card's backups (Memory Cards, Backups). The card's file system is only ever
- * written by the core.
+ * that the change is in it, and all else as it was, before it takes the old one's place, and the old
+ * one is kept first as a snapshot in the card's backups (Memory Cards, Backups). The card's file
+ * system is only ever written by the core.
  */
 internal object Ps2Saves {
     enum class Result { OK, NO_SPACE, EXISTS, UNFORMATTED, UNSUPPORTED, PROTECTED, FAILED }
@@ -51,8 +51,8 @@ internal object Ps2Saves {
         // A save its game marked protected is not copied, as the console refuses it.
         if (Ps2MemoryCard.saveInfo(from, folder)?.protected == true) return@work Result.PROTECTED
         if (!formatted(to)) return@work Result.UNFORMATTED
-        val src = open(from, File(tmp, "from")) ?: return@work Result.UNSUPPORTED
-        val dst = open(to, File(tmp, "to")) ?: return@work Result.UNSUPPORTED
+        val src = open(from, File(tmp, "from")) ?: return@work unopened(from)
+        val dst = open(to, File(tmp, "to")) ?: return@work unopened(to)
         val save = File(src, folder).takeIf { it.isDirectory } ?: return@work Result.FAILED
         val old = File(dst, folder)
         if (old.exists() && !overwrite) return@work Result.EXISTS
@@ -69,7 +69,7 @@ internal object Ps2Saves {
             copied.deleteRecursively()
             return@work Result.FAILED
         }
-        commit(context, to, dst, File(tmp, "out.ps2"), Result.NO_SPACE) { names -> folder in names }
+        commit(context, to, dst, File(tmp, "out.ps2"), folder, from)
     }
 
     /**
@@ -119,11 +119,11 @@ internal object Ps2Saves {
 
     /** Deletes save [folder] from card [card]. Runs on a background thread. */
     fun delete(context: Context, card: File, folder: String): Result = work(context) { tmp ->
-        val dir = open(card, File(tmp, "card")) ?: return@work Result.UNSUPPORTED
+        val dir = open(card, File(tmp, "card")) ?: return@work unopened(card)
         val save = File(dir, folder).takeIf { it.isDirectory } ?: return@work Result.FAILED
         if (card.isDirectory && MemoryCardBackup.snapshot(context, card, MemoryCardBackup.Reason.MANUAL, null) == null) return@work Result.FAILED
         if (!save.deleteRecursively()) return@work Result.FAILED
-        commit(context, card, dir, File(tmp, "out.ps2"), Result.FAILED) { names -> folder !in names }
+        commit(context, card, dir, File(tmp, "out.ps2"), folder, null)
     }
 
     private inline fun work(context: Context, body: (File) -> Result): Result {
@@ -142,7 +142,7 @@ internal object Ps2Saves {
 
     /**
      * The card's saves as folders: a folder card as it is, a file card turned into one at [into];
-     * null for a file card that is not an 8 MB one.
+     * null for a file card that is not an 8 MB one, or that the core could not convert.
      */
     private fun open(card: File, into: File): File? = when {
         card.isDirectory -> card
@@ -151,17 +151,38 @@ internal object Ps2Saves {
         else -> null
     }
 
+    /** What to say of a [card] that [open] gave nothing for. */
+    private fun unopened(card: File) = if (card.length() != CARD_BYTES) Result.UNSUPPORTED else Result.FAILED
+
     /**
      * Puts the change into [card]: a folder card was changed in place; for a file card, [dir] is
-     * turned back into one at [out], read back to check [check] holds for its saves ([unlike] when
-     * it does not), the card is snapshotted, and the new card takes its place.
+     * turned back into one at [out], read back to [check] the change to save [folder], the card is
+     * snapshotted, and the new card takes its place.
      */
-    private fun commit(context: Context, card: File, dir: File, out: File, unlike: Result, check: (Set<String>) -> Boolean): Result {
+    private fun commit(context: Context, card: File, dir: File, out: File, folder: String, from: File?): Result {
         if (card.isDirectory) return Result.OK
         if (!NativeApp.memcardFolderToFile(dir.absolutePath, out.absolutePath) || out.length() != CARD_BYTES) return Result.FAILED
-        val names = Ps2MemoryCard.saveNames(out).toSet()
-        if (!check(names)) return unlike
-        return replace(context, card, out)
+        val result = check(card, out, folder, from)
+        return if (result == Result.OK) replace(context, card, out) else result
+    }
+
+    /**
+     * Whether file card [new] can take the place of [old]: save [folder] was copied to it from card [from], or
+     * deleted from it when [from] is null, and everything else on [old] is there byte for byte. The conversions
+     * leave out what they have no room for, on the card or in the storage, without a word. What cannot be
+     * read on [old] is already lost, so it does not keep the card from being changed.
+     */
+    internal fun check(old: File, new: File, folder: String, from: File?): Result {
+        val now = Ps2MemoryCard.contents(new) ?: return Result.FAILED
+        val save = "$folder/"
+        if (from == null && save in now) return Result.FAILED
+        if (from != null && save !in now) return Result.NO_SPACE
+        fun kept(card: File, wanted: (String) -> Boolean): Boolean =
+            Ps2MemoryCard.contents(card)?.all { (path, bytes) -> !wanted(path) || bytes == null || bytes.contentEquals(now[path]) } == true
+        if (!kept(old) { !it.startsWith(save) }) return Result.FAILED
+        // A folder card's save was copied as files, which fails by itself when one is not whole.
+        if (from != null && !from.isDirectory && !kept(from) { it.startsWith(save) }) return Result.FAILED
+        return Result.OK
     }
 
     /** [out] takes [card]'s place, the card kept first as a snapshot in its backups. */

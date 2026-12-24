@@ -41,7 +41,7 @@ class BiosImporterTest {
         }
     }
 
-    private fun import(vararg sources: Source) = BiosImporter.importFolder(bios, sources.toList())
+    private fun import(vararg sources: Source, gameRuns: Boolean = false) = BiosImporter.importFolder(bios, sources.toList(), gameRuns)
 
     /** The BIOS folder: every file, with what is in it. */
     private fun folder(): Map<String, String> =
@@ -115,8 +115,20 @@ class BiosImporterTest {
         val files = arrayOf(Source("cn.bin", "console cn"), Source("cn.nvm", "clock"), Source("cn.rom2", "fonts"))
         assertNull(folderMessage(import(*files)))
         assertNull(folderMessage(import(*files)))
-        assertNull(folderMessage(import(Source("cn.nvm", "clock"), Source("cn.rom2", "fonts"))))
         assertEquals("No valid PS2 BIOS files found in that folder.", folderMessage(import(Source("readme.txt", "hello"))))
+    }
+
+    /** Companions have no row on the BIOS screen, so a message is the only sign of them. */
+    @Test fun companionsWithoutABiosAreNamed() {
+        import(Source("cn.bin", "console cn"))
+        val picked = folderMessage(BiosImporter.Folder(listOf(BiosImporter.importFile(bios, Source("cn.rom2", "fonts"))), ps1 = false)).orEmpty()
+        assertTrue(picked, "cn.rom2" in picked)
+        assertEquals(picked, folderMessage(import(Source("cn.rom2", "fonts"))))
+        File(bios, "cn.nvm").writeText("clock the player set")
+        val message = folderMessage(import(Source("cn.rom1", "dvd"), Source("cn.erom", "dvd 2"), Source("cn.nvm", "clock as dumped"))).orEmpty()
+        assertTrue(message, "cn.rom1, cn.erom" in message)
+        assertFalse(message, "cn.nvm" in message.substringBefore("\n\n"))
+        assertTrue(message, "cn.nvm. Yours were left as they are" in message)
     }
 
     @Test fun aNameInAnotherCaseIsTheSameName() {
@@ -140,6 +152,86 @@ class BiosImporterTest {
 
         assertFalse(BiosImporter.importFile(bios, Source("cn.nvm", "a backup"), replace = true).taken)
         assertEquals("a backup", File(bios, "cn.nvm").readText())
+    }
+
+    /** The console writes the clock and settings it holds to the .nvm when the game closes. */
+    @Test fun theSettingsFileOfARunningConsoleIsNotReplaced() {
+        import(Source("cn.bin", "console cn"), Source("cn.nvm", "clock"), Source("cn.rom2", "fonts"))
+        val nvm = BiosImporter.importFile(bios, Source("cn.NVM", "a backup"), replace = true, gameRuns = true)
+        assertTrue(nvm.taken)
+        assertEquals("clock", File(bios, "cn.nvm").readText())
+        assertFalse(BiosImporter.importFile(bios, Source("cn.rom2", "other fonts"), replace = true, gameRuns = true).taken)
+        assertEquals("other fonts", File(bios, "cn.rom2").readText())
+    }
+
+    /** In the first session of a BIOS its .nvm is not on the storage yet. The console makes it when the game closes, over
+     *  one that was imported meanwhile. */
+    @Test fun aSettingsFileIsNotAddedWhileAGameRuns() {
+        import(Source("cn.bin", "console cn"))
+        val refused = runCatching { BiosImporter.importFile(bios, Source("cn.NVM", "a backup"), gameRuns = true) }
+        assertEquals(setOf("cn.bin"), folder().keys)
+        assertTrue(refused.exceptionOrNull()?.message.orEmpty(), "cn.nvm" in refused.exceptionOrNull()?.message.orEmpty())
+        // The console reads the others at its start only.
+        BiosImporter.importFile(bios, Source("cn.rom2", "fonts"), gameRuns = true)
+
+        val message = folderMessage(import(Source("cn.bin", "console cn"), Source("cn.nvm", "a backup"), Source("cn.rom1", "dvd"), gameRuns = true)).orEmpty()
+        assertEquals(setOf("cn.bin", "cn.rom1", "cn.rom2"), folder().keys)
+        assertTrue(message, "cn.nvm" in message)
+        assertFalse(message, "cn.rom1" in message)
+
+        val alone = folderMessage(import(Source("cn.nvm", "a backup"), Source("cn.erom", "dvd 2"), gameRuns = true)).orEmpty()
+        assertEquals(setOf("cn.bin", "cn.erom", "cn.rom1", "cn.rom2"), folder().keys)
+        assertTrue(alone, "cn.erom" in alone.substringBefore("\n\n") && "cn.nvm" in alone.substringAfter("\n\n"))
+
+        assertFalse(BiosImporter.importFile(bios, Source("cn.nvm", "a backup")).taken)
+        assertEquals("a backup", File(bios, "cn.nvm").readText())
+    }
+
+    /** The BIOS that runs was in the BIOS folder before. */
+    @Test fun aBiosThatIsNewBringsItsSettingsFileWhileAGameRuns() {
+        import(Source("cn.bin", "console cn"))
+        assertNull(folderMessage(import(Source("jp.bin", "console jp"), Source("jp.nvm", "clock jp"), gameRuns = true)))
+        assertEquals("clock jp", folder()["jp.nvm"])
+    }
+
+    private fun installed() = bios.listFiles().orEmpty().filter { it.extension.lowercase() == "bin" }
+
+    @Test fun aDeletedBiosTakesItsCompanionsAlongAndTheQuestionNamesThem() {
+        import(Source("cn.bin", "console cn"), Source("jp.bin", "console jp"), Source("jp.nvm", "clock jp"))
+        val companions = listOf("cn.nvm", "cn.mec", "cn.ROM1", "cn.rom2", "cn.erom", "CN.bin.rom1")
+        companions.forEach { File(bios, it).writeText("of cn") }
+        File(bios, "cn.txt").writeText("a note of the player's")
+        File(bios, "cn 2.nvm").writeText("of another")
+
+        val deletion = BiosImporter.deletion(File(bios, "cn.bin"), installed())
+        for (name in companions + "cn.bin") assertTrue(deletion.question, name in deletion.question)
+        assertFalse(deletion.question, "jp" in deletion.question || "cn.txt" in deletion.question || "cn 2" in deletion.question)
+        // Nothing is gone before the answer, and a file that came after the question stays.
+        assertEquals(11, folder().size)
+        File(bios, "cn.bin.rom2").writeText("came later")
+        assertNull(deletion.run())
+        assertEquals(setOf("jp.bin", "jp.nvm", "cn.txt", "cn 2.nvm", "cn.bin.rom2"), folder().keys)
+    }
+
+    @Test fun aCompanionThatAnotherBiosUsesTooStays() {
+        import(Source("cn.bin", "console cn"))
+        File(bios, "CN.rom0.bin").writeText("console other")
+        File(bios, "cn.rom0").writeText("console three")
+        listOf("cn.nvm", "cn.bin.rom1").forEach { File(bios, it).writeText("of cn") }
+        val deletion = BiosImporter.deletion(File(bios, "cn.bin"), installed() + File(bios, "cn.rom0"))
+        assertFalse(deletion.question, "cn.nvm" in deletion.question)
+        assertNull(deletion.run())
+        assertEquals(setOf("CN.rom0.bin", "cn.rom0", "cn.nvm"), folder().keys)
+    }
+
+    @Test fun aBiosThatCannotBeDeletedKeepsItsCompanions() {
+        import(Source("cn.bin", "console cn"), Source("cn.nvm", "clock"))
+        val deletion = BiosImporter.deletion(File(bios, "cn.bin"), installed())
+        // A folder with something in it, in the BIOS's place, is what a test can make undeletable.
+        File(bios, "cn.bin").delete()
+        File(bios, "cn.bin/inside").mkdirs()
+        assertEquals("cn.bin", deletion.run()?.name)
+        assertEquals("clock", File(bios, "cn.nvm").readText())
     }
 
     @Test fun anotherBiosOfTheSameNameStandsBesideTheFirstWithItsOwnCompanions() {

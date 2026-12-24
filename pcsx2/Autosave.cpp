@@ -14,6 +14,8 @@
 #include "common/Assertions.h"
 #include "common/Console.h"
 #include "common/FileSystem.h"
+#include "common/Path.h"
+#include "common/ScopedGuard.h"
 
 #include "IconsFontAwesome.h"
 #include "fmt/format.h"
@@ -35,9 +37,9 @@ namespace Autosave
 
 	namespace
 	{
-		// While a rotation is open its files are mid-move, and a .drop with an empty slot is how a save in
-		// progress looks, not a crash. Begin() holds the mutex while it moves files, and List() recovers
-		// only when no rotation is open, so neither sees the other half way.
+		// While an autosave is written or a rotation is open, a complete .new and a .drop with an empty
+		// slot are how that looks, not a crash. Begin() holds the mutex while it moves files, and List()
+		// recovers only when none is open, so neither sees the other half way.
 		std::mutex s_rotation_mutex;
 		int s_open_rotations = 0; // guarded by s_rotation_mutex
 
@@ -65,6 +67,42 @@ namespace Autosave
 					ops.Remove(drop);
 				}
 			}
+		}
+
+		// Puts a ".new" in place that is a complete state: the run ended before it got there. The autosaves up to
+		// the first empty slot move one place older, and with no slot empty the oldest becomes a .drop. This can be
+		// cut short after any step too: each file then has a name from which the next call goes on.
+		// Returns false if a complete one is still at ".new".
+		bool PlaceFinished(const std::string& newest, Catalog::FileOps& ops)
+		{
+			const std::string written = newest + ".new";
+			if (FileNameAt(newest, 2) == newest || !ops.Exists(written) || !SaveState_IsIntact(written))
+				return true;
+
+			int empty = 1;
+			while (empty <= KEEP_MAX && ops.Exists(FileNameAt(newest, empty)))
+				empty++;
+			for (int n = empty; n > 1; n--)
+			{
+				if (!ops.Rename(FileNameAt(newest, n - 1), n > KEEP_MAX ? FileNameAt(newest, KEEP_MAX) + ".drop" : FileNameAt(newest, n)))
+					return false;
+			}
+			if (ops.Rename(written, newest))
+				return true;
+
+			if (empty > 1)
+				ops.Rename(FileNameAt(newest, 2), newest);
+			return false;
+		}
+
+		// Deletes what libzip was building when an earlier run ended during an autosave.
+		void DeleteUnfinished(const std::string& newest, Catalog::FileOps& ops)
+		{
+			FileSystem::FindResultsArray unfinished;
+			FileSystem::FindFiles(std::string(Path::GetDirectory(newest)).c_str(),
+				fmt::format("{}.*.part", Path::GetFileName(newest)).c_str(), FILESYSTEM_FIND_FILES, &unfinished);
+			for (const FILESYSTEM_FIND_DATA& file : unfinished)
+				ops.Remove(file.FileName);
 		}
 	} // namespace
 
@@ -182,9 +220,9 @@ namespace Autosave
 
 	void Rotation::Undo(bool remove_new_newest)
 	{
-		// The file at the newest name after a failed save is the new one, possibly half written,
-		// and must go before the old newest can come back. After a failed Begin() it is still the
-		// original, unless it had already been moved.
+		// A file at the newest name after Begin() is the new one, and must go before the old newest
+		// can come back. After a failed Begin() it is still the original, unless it had already been
+		// moved.
 		bool newest_was_moved = false;
 		for (const Move& move : m_moves)
 			newest_was_moved = newest_was_moved || (move.from == m_newest);
@@ -206,22 +244,43 @@ namespace Autosave
 		if (newest.empty())
 			return SaveResult::NoGame;
 
-		Rotation rotation(newest, keep, ops);
-		if (!rotation.Begin())
+		// First what a run that was cut short left, as this save can fail too.
 		{
-			if (error)
-				*error = "The older autosaves could not be moved to make room.";
-			return SaveResult::RotationFailed;
+			std::lock_guard lock(s_rotation_mutex);
+			RecoverSetAside(newest, ops, true);
+			if (!PlaceFinished(newest, ops))
+			{
+				if (error)
+					*error = "The older autosaves could not be moved to make room.";
+				return SaveResult::RotationFailed;
+			}
+			s_open_rotations++;
 		}
+		const ScopedGuard closed([]() {
+			std::lock_guard lock(s_rotation_mutex);
+			s_open_rotations--;
+		});
+		DeleteUnfinished(newest, ops);
 
+		// The program can be ended while this is written, so until it is complete the others stay.
+		const std::string written = newest + ".new";
 		std::string save_error;
-		const bool wrote = save(newest, &save_error) && ops.Exists(newest);
-		if (!wrote)
+		if (!save(written, &save_error) || !ops.Exists(written))
 		{
-			rotation.Rollback();
+			ops.Remove(written);
 			if (error)
 				*error = save_error.empty() ? std::string("The save state was not written.") : std::move(save_error);
 			return SaveResult::SaveFailed;
+		}
+
+		Rotation rotation(newest, keep, ops);
+		if (!rotation.Begin() || !ops.Rename(written, newest))
+		{
+			rotation.Rollback();
+			ops.Remove(written);
+			if (error)
+				*error = "The older autosaves could not be moved to make room.";
+			return SaveResult::RotationFailed;
 		}
 
 		rotation.Commit();
@@ -243,7 +302,7 @@ namespace Autosave
 		if (newest.empty())
 			return SaveResult::NoGame;
 
-		// VMManager::SaveState() refuses too, but by then the older autosaves would have moved.
+		// VMManager::SaveState() refuses too, but does not say that this is why.
 		if (MemcardBusy::IsBusy())
 		{
 			if (error)
@@ -255,8 +314,8 @@ namespace Autosave
 			newest, keep,
 			[](const std::string& path, std::string* save_error) {
 				std::string reason;
-				// Not SaveStateToSlot(): that shows "Saving state to slot -2..." and keeps a .backup
-				// of the file it replaces, and the rotation has already set the old one aside.
+				// Not SaveStateToSlot(): that shows "Saving state to slot -2...", writes to the slot's own
+				// file and keeps a .backup of the one it replaces.
 				VMManager::SaveState(path.c_str(), false, false, [&reason](const std::string& e) { reason = e; });
 				if (reason.empty())
 					return true;
@@ -382,7 +441,10 @@ namespace Autosave
 		{
 			std::lock_guard lock(s_rotation_mutex);
 			if (s_open_rotations == 0)
+			{
 				RecoverSetAside(newest, Catalog::GetRealFileOps(), false);
+				PlaceFinished(newest, Catalog::GetRealFileOps());
+			}
 		}
 
 		for (int n = 1; n <= KEEP_MAX; n++)
@@ -415,5 +477,13 @@ namespace Autosave
 		if (!VMManager::HasValidVM())
 			return {};
 		return List(VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC());
+	}
+
+	void RecoverFolder(const std::string& folder)
+	{
+		FileSystem::FindResultsArray files;
+		FileSystem::FindFiles(folder.c_str(), "*.autosave*.p2s.*", FILESYSTEM_FIND_FILES, &files);
+		for (const FILESYSTEM_FIND_DATA& file : files)
+			List(file.FileName.substr(0, file.FileName.rfind(".autosave")) + ".autosave.p2s");
 	}
 } // namespace Autosave

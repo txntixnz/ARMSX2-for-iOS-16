@@ -79,6 +79,8 @@ namespace Host
 	std::string GetTextFromClipboard();
 
 	/// Requests settings reset. Can be called from any thread, will call back and apply on the CPU thread.
+	/// Returns false when this host does not reset them. A host without a keyboard keeps the hotkeys: the default ones are
+	/// keys of a keyboard.
 	bool RequestResetSettings(bool folders, bool core, bool controllers, bool hotkeys, bool ui);
 
 	/// Requests a specific display window size.
@@ -200,6 +202,9 @@ namespace Host
 
 		/// Implementation to retrieve a translated string.
 		s32 GetTranslatedStringImpl(const std::string_view context, const std::string_view msg, char* tbuf, size_t tbuf_space);
+
+		/// TranslatePluralToString for a host with no plural translations: msg with count in place of each %n.
+		std::string FormatPluralString(const std::string_view msg, int count);
 	} // namespace Internal
 } // namespace Host
 

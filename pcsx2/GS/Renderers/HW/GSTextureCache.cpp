@@ -4292,6 +4292,7 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 							dst->SetTBP0(old_dst->m_TEX0.TBP0);
 							dst->m_valid = old_dst->m_valid;
 							dst->m_drawn_since_read = old_dst->m_drawn_since_read;
+							dst->m_drawn_width = old_dst->m_drawn_width;
 							dst->SetEndBlock(old_dst->EndBlock());
 							dst->m_valid_rgb = true;
 							old_dst->m_valid_rgb = false;
@@ -6358,8 +6359,9 @@ bool GSTextureCache::Move(u32 SBP, u32 SBW, u32 SPSM, int sx, int sy, u32 DBP, u
 	if (cover_whole_target)
 		dst->m_rt_alpha_scale = src->m_rt_alpha_scale;
 
-	// Invalidate any sources that overlap with the target (since they're now stale).
-	InvalidateVideoMem(g_gs_renderer->m_mem.GetOffset(DBP, DBW, DPSM), GSVector4i(dx, dy, dx + w, dy + h), false);
+	// Invalidate any sources that overlap with the target (since they're now stale). The rectangle is in the target's
+	// pixels, and DBP can be an address inside it.
+	InvalidateVideoMem(g_gs_renderer->m_mem.GetOffset(dst->m_TEX0.TBP0, DBW, DPSM), GSVector4i(dx, dy, dx + w, dy + h), false);
 	// The move has already committed. A failed merge leaves the other target in the cache.
 	CombineAlignedInsideTargets(dst);
 	return true;
@@ -6806,29 +6808,25 @@ bool GSTextureCache::ShuffleMove(u32 BP, u32 BW, u32 PSM, int sx, int sy, int dx
 		return false;
 	}
 
-	const bool read_ba = (diff_x < 0);
-	const bool write_rg = (diff_x < 0);
+	// Eight pixels to the left copies blue and alpha onto red and green, eight to the right the other way round.
+	const bool ba_to_rg = (diff_x < 0);
 
-	const GSVector4i bbox = write_rg ? GSVector4i(dx, dy, dx + w, dy + h) : GSVector4i(sx, sy, sx + w, sy + h);
+	const GSVector4i bbox = ba_to_rg ? GSVector4i(dx, dy, dx + w, dy + h) : GSVector4i(sx, sy, sx + w, sy + h);
 
-	if ((read_ba || !write_rg) && !tgt->UnscaleRTAlpha())
-		return false;
-
-	if (!tgt->Update())
+	// The alpha is halved last, as an upload can leave it doubled.
+	if (!LoadMissingChannels(tgt) || !tgt->Update() || !tgt->UnscaleRTAlpha())
 		return false;
 
 	GSHWDrawConfig& config = GSRendererHW::GetInstance()->BeginHLEHardwareDraw(tgt->m_texture, nullptr, tgt->m_scale, tgt->m_texture, tgt->m_scale, bbox);
-	config.colormask.wrgba = (write_rg ? (1 | 2) : (4 | 8));
-	config.ps.process_ba = read_ba ? 1 : 0;
-	config.ps.process_rg = !read_ba ? 1 : 0;
-	config.ps.process_ba = !write_rg ? 2 : 0;
-	config.ps.process_rg = write_rg ? 2 : 0;
+	config.colormask.wrgba = (ba_to_rg ? (1 | 2) : (4 | 8));
+	config.ps.process_ba = ba_to_rg ? GSRendererHW::SHUFFLE_READ : GSRendererHW::SHUFFLE_WRITE;
+	config.ps.process_rg = ba_to_rg ? GSRendererHW::SHUFFLE_WRITE : GSRendererHW::SHUFFLE_READ;
 	config.ps.shuffle_across = true;
-	config.ps.write_rg = write_rg;
+	config.ps.write_rg = ba_to_rg;
 	config.ps.shuffle = true;
 	GSRendererHW::GetInstance()->EndHLEHardwareDraw(false);
 
-	if (!write_rg)
+	if (!ba_to_rg)
 	{
 		// Because we don't know the new alpha value which came from green, just go full paranoid.
 		tgt->m_alpha_min = 0;
@@ -6837,6 +6835,7 @@ bool GSTextureCache::ShuffleMove(u32 BP, u32 BW, u32 PSM, int sx, int sy, int dx
 		tgt->m_alpha_range = true;
 	}
 
+	NoteMovedInto(tgt, bbox);
 	return true;
 }
 
@@ -6910,17 +6909,101 @@ bool GSTextureCache::PageMove(u32 SBP, u32 DBP, u32 BW, u32 PSM, int sx, int sy,
 	if (!dtgt->Update())
 		return false;
 
+	if (!LoadMissingChannels(stgt) || !LoadMissingChannels(dtgt))
+		return false;
+
+	// One of the two can hold its alpha doubled.
+	const bool moves_alpha = dtgt->m_type == RenderTarget && (GSUtil::GetChannelMask(PSM) & 0x8);
+	if (moves_alpha && stgt->m_rt_alpha_scale != dtgt->m_rt_alpha_scale && (!stgt->UnscaleRTAlpha() || !dtgt->UnscaleRTAlpha()))
+		return false;
+
 	// Need to offset based on the target's actual BP.
 	const u32 real_src_offset = ((SBP - stgt->m_TEX0.TBP0) / GS_BLOCKS_PER_PAGE) + src_page_offset;
 	const u32 real_dst_offset = ((DBP - dtgt->m_TEX0.TBP0) / GS_BLOCKS_PER_PAGE) + dst_page_offset;
 	CopyPages(stgt, stgt->m_TEX0.TBW, real_src_offset, dtgt, dtgt->m_TEX0.TBW, real_dst_offset, num_pages);
+
+	// The pages follow each other across the target's width, so they reach from its left edge to its right one if they
+	// take more than one row.
+	const u32 dst_bw = std::max(dtgt->m_TEX0.TBW, 1U);
+	const int first_row = real_dst_offset / dst_bw;
+	const int last_row = (real_dst_offset + num_pages - 1) / dst_bw;
+	const int first_column = (first_row == last_row) ? (real_dst_offset % dst_bw) : 0;
+	const int last_column = (first_row == last_row) ? ((real_dst_offset + num_pages - 1) % dst_bw) : (dst_bw - 1);
+	const GSVector4i moved(first_column * pgs.x, first_row * pgs.y, (last_column + 1) * pgs.x, (last_row + 1) * pgs.y);
+
+	if (moves_alpha)
+	{
+		// Pages that start or end inside a row leave a part of the area as it was.
+		const bool fills_area = static_cast<u32>((last_row - first_row + 1) * (last_column - first_column + 1)) == num_pages;
+		if (fills_area && moved.rintersect(dtgt->m_valid).eq(dtgt->m_valid))
+		{
+			dtgt->m_alpha_min = stgt->m_alpha_min;
+			dtgt->m_alpha_max = stgt->m_alpha_max;
+			dtgt->m_alpha_range = stgt->m_alpha_range;
+		}
+		else
+		{
+			dtgt->m_alpha_min = std::min(dtgt->m_alpha_min, stgt->m_alpha_min);
+			dtgt->m_alpha_max = std::max(dtgt->m_alpha_max, stgt->m_alpha_max);
+			dtgt->m_alpha_range |= stgt->m_alpha_range || dtgt->m_alpha_min != dtgt->m_alpha_max;
+		}
+		dtgt->ResetAlphaKnown(GSAlphaKnownBits::Known::Nothing());
+	}
+
+	NoteMovedInto(dtgt, moved);
 	return true;
+}
+
+bool GSTextureCache::LoadMissingChannels(Target* t)
+{
+	if (t->m_type != RenderTarget)
+		return true;
+
+	RGBAMask missing;
+	missing._u32 = GSUtil::GetChannelMask(t->m_TEX0.PSM) & ((t->m_valid_rgb ? 0 : 0x7) | (t->HasValidAlpha() ? 0 : 0x8));
+
+	// A depth buffer at the same address can hold the colour instead. Local memory is behind it then.
+	for (const Target* ds : m_dst[DepthStencil])
+	{
+		if (ds->m_TEX0.TBP0 == t->m_TEX0.TBP0 && ds->m_valid_rgb)
+			missing._u32 &= 0x8;
+	}
+	if (missing._u32 == 0)
+		return true;
+
+	// Waiting uploads go first. Together with one of other channels they could pass for an upload that covers what was
+	// drawn, which is then not read back (NoteDirtyAdded).
+	if (!t->Update())
+		return false;
+	MarkTargetDirty(t, t->m_valid, t->m_TEX0.PSM, t->m_TEX0.TBW, missing, false);
+	if (!t->Update())
+		return false;
+
+	t->m_valid_rgb |= missing.c.r;
+	t->m_valid_alpha_low |= missing.c.a;
+	t->m_valid_alpha_high |= missing.c.a;
+	return true;
+}
+
+void GSTextureCache::NoteMovedInto(Target* dst, const GSVector4i& rect)
+{
+	// A target can be narrower than its buffer width, and the pixels past its edge are not kept.
+	const GSVector4i kept = rect.rintersect(dst->GetUnscaledRect());
+	if (!kept.rempty())
+	{
+		dst->UpdateValidity(kept);
+		dst->UpdateDrawn(kept);
+	}
+	InvalidateVideoMem(g_gs_renderer->m_mem.GetOffset(dst->m_TEX0.TBP0, dst->m_TEX0.TBW, dst->m_TEX0.PSM), rect, false);
 }
 
 void GSTextureCache::CopyPages(Target* src, u32 sbw, u32 src_offset, Target* dst, u32 dbw, u32 dst_offset, u32 num_pages, ShaderConvert shader)
 {
 	GL_PUSH("TC: GSTextureCache::CopyPages(): %u pages at %x[eff %x] BW %u to %x[eff %x] BW %u", num_pages,
 		src->m_TEX0.TBP0, src->m_TEX0.TBP0 + src_offset, sbw, dst->m_TEX0.TBP0, dst->m_TEX0.TBP0 + dst_offset, dbw);
+
+	// A 24-bit colour target can hold alpha from before it was 24-bit, which stays.
+	const u32 channels = (dst->m_type == RenderTarget) ? GSUtil::GetChannelMask(dst->m_TEX0.PSM) : 0xf;
 
 	// Create rectangles for the pages.
 	const GSVector2i& pgs = GSLocalMemory::m_psm[dst->m_TEX0.PSM].pgs;
@@ -6946,7 +7029,7 @@ void GSTextureCache::CopyPages(Target* src, u32 sbw, u32 src_offset, Target* dst
 		rc.src_rect = GSVector4(src_rect) / src_size;
 		rc.dst_rect = GSVector4(dst_rect) * dst_scale;
 		rc.filter = Nearest;
-		rc.wmask.wrgba = 0xf;
+		rc.wmask.wrgba = channels;
 	}
 
 	// No need to sort here, it's all from the same texture.
@@ -7002,12 +7085,15 @@ GSTextureCache::Target* GSTextureCache::FindOverlappingTarget(GSTextureCache::Ta
 	return nullptr;
 }
 
-GSTextureCache::Target* GSTextureCache::FindOverlappingTarget(u32 BP, u32 end_bp) const
+GSTextureCache::Target* GSTextureCache::FindOverlappingTarget(u32 BP, u32 end_bp, const Target* ignore) const
 {
 	for (int i = 0; i < 2; i++)
 	{
 		for (Target* tgt : m_dst[i])
 		{
+			if (tgt == ignore)
+				continue;
+
 			if (CheckOverlap(tgt->m_TEX0.TBP0, tgt->EndBlock(), BP, end_bp))
 				return tgt;
 		}
@@ -7291,6 +7377,7 @@ void GSTextureCache::IncAge()
 		for (auto i = list.begin(); i != list.end();)
 		{
 			Target* t = *i;
+			t->m_scratch_copy_streak = std::min(t->m_scratch_copy_streak, Target::COPIES_TO_RETIRE);
 
 			if (++t->m_age > max_rt_age)
 			{
@@ -7302,6 +7389,7 @@ void GSTextureCache::IncAge()
 					GL_CACHE("TC: Remove Target(%s): (0x%x) due to age", to_string(type),
 						t->m_TEX0.TBP0);
 
+					InvalidateSourcesFromTarget(t);
 					delete t;
 				}
 				else
@@ -9754,10 +9842,15 @@ void GSTextureCache::Target::UpdateDrawn(const GSVector4i& rect, bool can_update
 	if (m_drawn_since_read.rempty())
 	{
 		m_drawn_since_read = rect.rintersect(m_valid);
+		m_drawn_width = m_TEX0.TBW;
 	}
-	else if (can_update_size)
+	else
 	{
-		m_drawn_since_read = m_drawn_since_read.runion(rect);
+		// A draw over all of the unread rows leaves none that has the old width.
+		if (m_drawn_width != m_TEX0.TBW)
+			m_drawn_width = (can_update_size && rect.rcontains(m_drawn_since_read)) ? m_TEX0.TBW : 0;
+		if (can_update_size)
+			m_drawn_since_read = m_drawn_since_read.runion(rect);
 	}
 }
 
@@ -10284,11 +10377,13 @@ GSTextureCache::TempZAddress GSTextureCache::GetTemporaryZInfo()
 	return m_temporary_z_info;
 }
 
-void GSTextureCache::SetTemporaryZInfo(u32 address, u32 offset, u32 rt_offset)
+void GSTextureCache::SetTemporaryZInfo(u32 address, int offset, int rt_offset, const TempZLayout& layout, const GSVector4i& area)
 {
 	m_temporary_z_info.ZBP = address;
 	m_temporary_z_info.offset = offset;
 	m_temporary_z_info.rt_offset = rt_offset;
+	m_temporary_z_info.layout = layout;
+	m_temporary_z_info.area = area;
 	m_temporary_z_info.rect_since = GSVector4i::zero();
 }
 void GSTextureCache::SetTemporaryZInfo(TempZAddress address_info)
@@ -10309,6 +10404,21 @@ GSTexture* GSTextureCache::GetTemporaryZ()
 	return m_temporary_z;
 }
 
+
+void GSTextureCache::CopyBackTemporaryZ(Target* ds, const TempZLayout& layout, const GSVector4i& rect)
+{
+	const GSVector4i area = m_temporary_z_info.area.rintersect(ds->GetUnscaledRect()).rintersect(rect);
+	if (area.rempty())
+		return;
+
+	// Both in whole pixels of their texture, so the copy is one to one at a fractional scale too.
+	const GSVector4i dRect(GSVector4(area) * ds->m_scale);
+	const GSVector4i sRect(GSVector4(layout.FromDepthTarget(area)) * ds->m_scale);
+
+	GL_CACHE("TC: RT in RT Z copy back to 0x%x at %d,%d from %d,%d", ds->m_TEX0.TBP0, dRect.x, dRect.y, sRect.x, sRect.y);
+	g_gs_device->StretchRectAuto(m_temporary_z, GSVector4(sRect) / GSVector4(m_temporary_z->GetSize()).xyxy(), ds->m_texture,
+		GSVector4(dRect), Nearest);
+}
 
 void GSTextureCache::InvalidateTemporaryZ()
 {

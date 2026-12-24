@@ -342,11 +342,34 @@ public:
 		bool operator()(const PaletteKey& lhs, const PaletteKey& rhs) const;
 	};
 
+	/// The temporary depth buffer is laid out as the colour target: pixel p of a draw's frame and depth buffer is at
+	/// rt_pos + p in it, and at z_pos + p in the depth target it stands in for.
+	struct TempZLayout
+	{
+		GSVector2i z_pos;
+		GSVector2i rt_pos;
+
+		/// A rectangle of the temporary buffer, in the depth target.
+		GSVector4i ToDepthTarget(const GSVector4i& r) const
+		{
+			return r + GSVector4i(z_pos.x - rt_pos.x, z_pos.y - rt_pos.y).xyxy();
+		}
+		/// A rectangle of the depth target, in the temporary buffer.
+		GSVector4i FromDepthTarget(const GSVector4i& r) const
+		{
+			return r - GSVector4i(z_pos.x - rt_pos.x, z_pos.y - rt_pos.y).xyxy();
+		}
+	};
+
 	struct TempZAddress
 	{
 		u32 ZBP;
-		int offset;
-		int rt_offset;
+		int offset; ///< pages from the depth target's start to ZBUF
+		int rt_offset; ///< pages from the colour target's start to FRAME
+		TempZLayout layout; ///< of the draw it was made for
+		/// The part of the depth target the buffer stands in for: what was copied in, and what lay past the target's edge
+		/// then. The rest of the buffer never held the target's depth.
+		GSVector4i area;
 		GSVector4i rect_since;
 	};
 
@@ -386,7 +409,14 @@ public:
 		bool m_rt_alpha_scale = false;
 		bool m_downscaled = false;
 		bool m_from_deferred_scratch = false;
+		/// Plain scratch copies drawn into the target with no other draw between them (GSRendererHW::TryDeferScratchCopy).
 		u8 m_scratch_copy_streak = 0;
+		/// After so many, a copy that covers the target or has another buffer width retires it.
+		static constexpr u8 COPIES_TO_RETIRE = 2;
+		/// After so many, any copy does. They have to come in one frame (IncAge): a picture that has a corner updated once a
+		/// frame is no scratch slot. The target is read back when it goes, so the run is long enough to be worth that wait.
+		/// One with rows of several buffer widths (m_drawn_width) goes without a readback.
+		static constexpr u8 SMALL_COPIES_TO_RETIRE = 16;
 		u64 m_last_draw = 0;
 
 		bool m_is_frame = false;
@@ -404,6 +434,9 @@ public:
 		u32 m_end_of_valid = 0;
 		bool m_end_of_valid_known = false;
 		GSVector4i m_drawn_since_read{};
+		/// The buffer width m_drawn_since_read was drawn with, 0 when there were several. Rows drawn with another width than the
+		/// target has now belong to other pages than a readback writes them to.
+		u32 m_drawn_width = 0;
 		int readbacks_since_draw = 0;
 		/// The rectangle of the first read since the target was last drawn (GSTextureCache::StashRead).
 		GSVector4i m_first_read_rect = GSVector4i::zero();
@@ -934,9 +967,6 @@ protected:
 	bool PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, const GSVector2i& valid_size, bool is_frame,
 		bool preload, bool preserve_target, const GSVector4i draw_rect, Target* dst, GSTextureCache::Source* src, Preload& pending);
 
-	// Returns scaled texture size.
-	static GSVector2i ScaleRenderTargetSize(const GSVector2i& sz, float scale);
-
 	/// Expands a target when the block pointer for a display framebuffer is within another target, but the read offset
 	/// plus the height is larger than the current size of the target.
 	void ScaleTargetForDisplay(Target* t, const GIFRegTEX0& dispfb, int real_w, int real_h);
@@ -979,6 +1009,9 @@ public:
 	/// through it rather than open-coding a multiply that truncates. Also the device size of a
 	/// texture whose native size is `native`, since that is a span starting at 0.
 	static int ScaleNativeToDevice(int native, float scale);
+
+	/// The device size of a target with this unscaled size.
+	static GSVector2i ScaleRenderTargetSize(const GSVector2i& sz, float scale);
 
 	/// A target's unscaled size rounded up so that its device size is exactly scale times it
 	/// (GSTargetSizePolicy.h). Unchanged at 1x and above.
@@ -1229,7 +1262,7 @@ public:
 	Target* GetExactTarget(u32 BP, u32 BW, int type, u32 end_bp);
 	Target* GetTargetWithSharedBits(u32 BP, u32 PSM) const;
 	Target* FindOverlappingTarget(GSTextureCache::Target* target) const;
-	Target* FindOverlappingTarget(u32 BP, u32 end_bp) const;
+	Target* FindOverlappingTarget(u32 BP, u32 end_bp, const Target* ignore = nullptr) const;
 	Target* FindOverlappingTarget(u32 BP, u32 BW, u32 PSM, GSVector4i rc) const;
 
 	GSVector2i GetTargetSize(u32 bp, u32 fbw, u32 psm, s32 min_width, s32 min_height, bool can_expand = true);
@@ -1321,6 +1354,12 @@ public:
 	bool PageMove(u32 SBP, u32 DBP, u32 BW, u32 PSM, int sx, int sy, int dx, int dy, int w, int h);
 	void CopyPages(Target* src, u32 sbw, u32 src_offset, Target* dst, u32 dbw, u32 dst_offset, u32 num_pages,
 		ShaderConvert shader = ShaderConvert::COPY);
+	/// Draws the channels a colour target does not hold into it from local memory, which has them, and marks them valid.
+	/// A move on the GPU reads whole pixels, and can write a channel in a part of the target only.
+	bool LoadMissingChannels(Target* t);
+	/// What a move on the GPU into rect of dst changes besides its pixels: that area is valid and newer than local memory,
+	/// and the textures made from it are stale. rect is in the target's pixels.
+	void NoteMovedInto(Target* dst, const GSVector4i& rect);
 
 	void IncAge();
 
@@ -1339,10 +1378,12 @@ public:
 	void SetTemporaryZ(GSTexture* temp_z);
 	GSTexture* GetTemporaryZ();
 	TempZAddress GetTemporaryZInfo();
-	void SetTemporaryZInfo(u32 address, u32 offset, u32 rt_offset);
+	void SetTemporaryZInfo(u32 address, int offset, int rt_offset, const TempZLayout& layout, const GSVector4i& area);
 	void SetTemporaryZInfo(TempZAddress address_info);
 	/// Invalidates a temporary Z, a partial copy only created from the current DS for the current draw when Z is not offset but RT is.
 	void InvalidateTemporaryZ();
+	/// Copies `rect` of the depth target back from the temporary depth buffer, as far as the buffer stands in for it.
+	void CopyBackTemporaryZ(Target* ds, const TempZLayout& layout, const GSVector4i& rect);
 
 	/// Injects a texture into the hash cache, by using GSTexture::Swap(), transitively applying to all sources. Ownership of tex is transferred.
 	/// generated says it is an upscale made by the texture upscaler rather than a pack texture.

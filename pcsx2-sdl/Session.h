@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // What the SDL frontend decides without a window, a thread or a running game: its settings, what a start boots, and
-// whether a stop leaves a resume state. Main.cpp does the rest. The tests compile this file too.
+// whether a stop leaves a resume state or waits, and what it tells the player then. Main.cpp does the rest. The tests
+// compile this file too.
 
 #pragma once
 
+#include "pcsx2/Input/InputManager.h"
+
 #include <atomic>
+#include <chrono>
 
 class SettingsInterface;
 struct VMBootParameters;
@@ -16,8 +20,28 @@ namespace SDLFrontend
 	/// Writes the settings this frontend needs over the ones in `si`.
 	void ApplyFrontendSettings(SettingsInterface& si);
 
-	/// Puts the chosen groups of settings back to this frontend's defaults.
-	void ResetSettings(SettingsInterface& si, bool folders, bool core, bool controllers, bool hotkeys, bool ui);
+	/// Puts the chosen groups of settings back to this frontend's defaults. The defaults of the controllers and hotkeys are
+	/// keys of a keyboard, which nothing here reads. So the first pad gets the buttons of `controller` (GetGenericBindingMapping)
+	/// or keeps the ones it has when that is empty, and the hotkeys stay.
+	void ResetSettings(SettingsInterface& si, bool folders, bool core, bool controllers, bool hotkeys, bool ui,
+		const InputManager::GenericInputBindingMapping& controller = {});
+
+	/// The buttons of the first pad on a start that made the settings, because there was no usable file. The default ones are
+	/// keys of a keyboard, which nothing here reads, so the first controller gives it its own.
+	class FirstPad
+	{
+	public:
+		/// Before the CPU thread runs. Without it no controller changes the settings.
+		void SettingsMade() { m_waits_for_controller = true; }
+
+		/// CPU thread, holding the settings lock: a controller was connected, and `buttons` is its GetGenericBindingMapping, empty
+		/// when SDL does not know its layout. The first one with a known layout is mapped, unless the pad has buttons of a
+		/// controller by then. Returns whether `si` was changed.
+		bool ControllerConnected(SettingsInterface& si, const InputManager::GenericInputBindingMapping& buttons);
+
+	private:
+		bool m_waits_for_controller = false;
+	};
 
 	enum class StartMode
 	{
@@ -46,8 +70,9 @@ namespace SDLFrontend
 		void Ask(bool save_state);
 
 		/// CPU thread, as it shuts the VM down. `by_default` is EmuCore/SaveStateOnShutdown: it decides a stop that nobody
-		/// answered for, which is one that ends the whole program (a signal or the Quit Application hotkey).
-		bool Take(bool by_default);
+		/// answered for, which is one that ends the whole program (a signal or the Quit Application hotkey). `has_game`: a
+		/// game runs, which a later start can resume. The BIOS alone leaves no state.
+		bool Take(bool by_default, bool has_game);
 
 	private:
 		enum class Answer
@@ -58,4 +83,40 @@ namespace SDLFrontend
 		};
 		std::atomic<Answer> m_answer{Answer::None};
 	};
+
+	/// Holds back a stop while the game writes a memory card, so that its save is not cut short. CPU thread.
+	class CardWait
+	{
+	public:
+		using Clock = std::chrono::steady_clock;
+
+		/// A game that goes on writing for longer is stopped all the same: a firmware may end the program by force.
+		static constexpr std::chrono::seconds LIMIT{15};
+
+		enum class State
+		{
+			/// Nothing holds the stop back.
+			None,
+			/// The game runs and gets on with its save.
+			Saving,
+			/// The game was paused in the middle of its save. The stop follows once it has been resumed and has saved.
+			Paused,
+		};
+
+		/// Asked at every frame once the game is to stop. `writing` is MemcardBusy::IsWriting(), not IsBusy(): a firmware gives
+		/// the program a few seconds to end, and the resume state is written after the wait. `running`: the game runs, not
+		/// paused. `waits_for_resume`: a pause during the wait holds the stop until the player resumes the game. Without it,
+		/// and for a game that was paused before, nothing waits for a paused game: it does not get on with its save.
+		State Update(bool writing, bool running, bool waits_for_resume, Clock::time_point now);
+
+		State GetState() const { return m_state; }
+
+	private:
+		State m_state = State::None;
+		Clock::time_point m_since; // when the game last began to run in the Saving state
+	};
+
+	/// GS thread, when `state` is a new one: tells the player what a stop waits for, over the game and over an open window of
+	/// Big Picture. None takes back what was said, as the game closes.
+	void ShowCardWait(CardWait::State state);
 } // namespace SDLFrontend

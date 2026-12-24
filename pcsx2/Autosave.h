@@ -18,11 +18,17 @@
 //
 //   {serial} ({CRC}).autosave.p2s          the newest (VMManager::SAVESTATE_SLOT_AUTOSAVE, -2)
 //   {serial} ({CRC}).autosave.N.p2s        older ones, N = 2..KEEP_MAX
-//   {serial} ({CRC}).autosave.N.p2s.drop   transient: the oldest, set aside while a new one is being
-//                                          written so a failed save loses nothing. After a crash it is
-//                                          put back if its slot is empty, else deleted by the next save.
+//   {serial} ({CRC}).autosave.p2s.new      transient: a new one while it is being written. libzip builds
+//                                          it in a further file, "<that name>.xxxxxx.part". After a crash
+//                                          it is put in place as the newest if it is complete.
+//   {serial} ({CRC}).autosave.N.p2s.drop   transient: the oldest, set aside while the others move, so a
+//                                          move that fails loses nothing. After a crash it is put back if
+//                                          its slot is empty, else deleted by the next save.
 //
 // Every new autosave moves the existing ones one place older and drops the oldest past the keep count.
+// They move only once the new one is complete. Writing it takes a second or more on a phone, and a
+// program that is ended in that time leaves every earlier autosave under its own name.
+//
 // These are separate from numbered slots 1-10 and from the resume state
 // ({serial} ({CRC}).resume.p2s, EmuCore/SaveStateOnShutdown), which this code never touches and which
 // does not count against the keep limit. AutosaveOnShutdown writes into the rotation, not the resume
@@ -58,19 +64,19 @@ namespace Autosave
 	/// 2..KEEP_MAX the older ones ("... (CRC).autosave.3.p2s"). Returns `newest` for n <= 1.
 	std::string FileNameAt(const std::string& newest, int n);
 
-	/// Makes room for one new autosave, and puts everything back if it does not get written.
+	/// Makes room for one new autosave, and puts everything back if it does not get there.
 	///
 	///   Rotation rotation(newest, keep);
 	///   if (!rotation.Begin()) { ... nothing was changed ... }
-	///   write the new file to `newest`
-	///   if (written) rotation.Commit(); else rotation.Rollback();
+	///   put the new file at `newest`
+	///   if (it is there) rotation.Commit(); else rotation.Rollback();
 	///
 	/// Begin() moves every existing autosave one place older. The one that would pass `keep` is not
 	/// deleted but renamed to "<its name>.drop" until Commit(), which deletes it and any autosave past
 	/// `keep` (left from a larger setting), so a save that fails loses nothing.
-	/// Rollback() deletes whatever was written to `newest` (it may be half a file) and moves
-	/// everything back; the destructor does the same if neither was called. A step of Begin() that
-	/// fails undoes the steps before it and returns false.
+	/// Rollback() deletes whatever is at `newest` and moves everything back; the destructor does the
+	/// same if neither was called. A step of Begin() that fails undoes the steps before it and returns
+	/// false.
 	///
 	/// With keep == 1 there is no history: Begin() sets the current autosave aside as .drop in the
 	/// same way, so a failed save still leaves the previous autosave in place.
@@ -114,16 +120,18 @@ namespace Autosave
 		NoGame,
 		/// The game wrote to the memory card in the last few seconds. Nothing was changed; try again.
 		CardBusy,
-		/// A file could not be moved to make room. Nothing was changed and no save was attempted.
+		/// A file could not be moved. The previous autosaves are where they were, and the new one is
+		/// deleted, or was not written if the file is a complete one that a crash left.
 		RotationFailed,
-		/// The state could not be written. The previous autosaves are back where they were.
+		/// The state could not be written. Nothing was changed.
 		SaveFailed,
 	};
 
-	/// Writes one autosave with the rotation around it. `save` writes the state to the path it is
+	/// Writes one autosave and then rotates it into place. `save` writes the state to the path it is
 	/// given and returns false, with a reason, if it could not. The result is Saved only if `save`
-	/// returned true and the file exists afterwards. This is the whole of SaveNow() apart from reading
-	/// the VM, kept separate so the failure paths can be tested without one.
+	/// returned true and the file exists afterwards. What a crash left is put in place first, as List()
+	/// does. This is the whole of SaveNow() apart from reading the VM, kept separate so the failure
+	/// paths can be tested without one.
 	SaveResult RotatedSave(const std::string& newest, int keep,
 		const std::function<bool(const std::string& path, std::string* error)>& save, std::string* error = nullptr,
 		Catalog::FileOps& ops = Catalog::GetRealFileOps());
@@ -174,9 +182,10 @@ namespace Autosave
 	};
 
 	/// The autosaves that exist beside `newest` (see FileNameAt), newest first. This is rotation
-	/// order, not sorted by time stamp: the file at index 1 is the newest autosave. A ".drop" file
-	/// whose slot is empty (left by a crash) is first renamed back to the slot, unless a save is
-	/// running in this process; it deletes nothing.
+	/// order, not sorted by time stamp: the file at index 1 is the newest autosave. What a crash left is
+	/// put in place first, unless this process is writing an autosave: a ".drop" file whose slot is empty,
+	/// and a complete ".new" file, for which the others move one place older. There can be one more than the
+	/// keep count then, until the next save. It deletes nothing.
 	std::vector<Entry> List(const std::string& newest);
 
 	/// The autosaves of any game, for the game list.
@@ -184,4 +193,8 @@ namespace Autosave
 
 	/// The autosaves of the running game. Empty when there is no VM or the game has no name.
 	std::vector<Entry> ListForRunningGame();
+
+	/// Puts back what List() puts back, for every game with autosaves in `folder`: for a host that
+	/// reads the folder itself.
+	void RecoverFolder(const std::string& folder);
 } // namespace Autosave

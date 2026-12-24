@@ -81,6 +81,7 @@ namespace GameList
 		std::string title;
 		std::string title_sort;
 		std::string title_en;
+		bool title_is_custom = false; // the player gave the title; not in the cache
 		u64 total_size = 0;
 		std::time_t last_modified_time = 0;
 		std::time_t last_played_time = 0;
@@ -88,13 +89,13 @@ namespace GameList
 
 		const std::string& GetTitle(bool force_en = false) const
 		{
-			return title_en.empty() || !force_en ? title : title_en;
+			return title_en.empty() || !force_en || title_is_custom ? title : title_en;
 		}
 		const std::string& GetTitleSort(bool force_en = false) const
 		{
 			// If there's a separate EN title, then title_sort is in the wrong language and we can't use it
 			if (force_en && !title_en.empty())
-				return title_en;
+				return GetTitle(force_en);
 			return title_sort.empty() ? title : title_sort;
 		}
 
@@ -104,6 +105,10 @@ namespace GameList
 
 		__fi bool IsDisc() const { return (type == EntryType::PS1Disc || type == EntryType::PS2Disc); }
 		__fi bool IsArcade() const { return type == EntryType::Arcade; }
+
+		/// The serial in the names of this game's save states. A program file without a disc has no serial of its own: a
+		/// running one goes by its file name.
+		std::string GetSaveStateSerial() const;
 	};
 
 	const char* EntryTypeToString(EntryType type, bool translate);
@@ -142,7 +147,7 @@ namespace GameList
 	/// which is no failure.
 	bool RescanPath(const std::string& path);
 
-	/// Looks up the serial and CRC for a game in the most efficient manner possible (i.e. cache or scan).
+	/// Looks up the serial (GetSaveStateSerial) and CRC for a game in the most efficient manner possible (i.e. cache or scan).
 	/// A scan waits for the CDVD lock, so the caller must not hold it.
 	bool GetSerialAndCRCForFilename(const char* filename, std::string* serial, u32* crc);
 
@@ -170,9 +175,11 @@ namespace GameList
 	bool DownloadCovers(const std::vector<std::string>& url_templates, bool use_serial = false, ProgressCallback* progress = nullptr,
 		std::function<void(const Entry*, std::string)> save_callback = {});
 
-	// Custom properties support. Saving one changes the listed game and the cache, also during a scan, and reads no disc.
+	// Custom properties support. Saving one changes the listed game and the cache, and reads no disc. During a full rescan
+	// neither has a game that the scan has yet to come to; the scan lists that game with what was saved.
 	void CheckCustomAttributesForPath(const std::string& path, bool& has_custom_title, bool& has_custom_region);
 	void SaveCustomTitleForPath(const std::string& path, const std::string& custom_title);
 	void SaveCustomRegionForPath(const std::string& path, int custom_region);
-	std::string GetCustomTitleForPath(const std::string& path);
+	/// The game's title in the list, or nothing when it is not listed. `is_custom` says whether the player gave it.
+	std::string GetCustomTitleForPath(const std::string& path, bool* is_custom = nullptr);
 } // namespace GameList

@@ -253,6 +253,7 @@ namespace FullscreenUI
 	inline char s_achievements_login_username[256] = {};
 	inline char s_achievements_login_password[256] = {};
 	inline Achievements::LoginRequestReason s_achievements_login_reason = Achievements::LoginRequestReason::UserInitiated;
+	inline std::thread s_achievements_login_thread;
 
 	// cover downloader dialog state
 	inline bool s_cover_downloader_open = false;
@@ -407,6 +408,7 @@ namespace FullscreenUI
 	void SwitchToAchievementsWindow();
 	void SwitchToLeaderboardsWindow();
 	void DrawAchievementsLoginWindow();
+	void ShutdownAchievementsLogin();
 
 
 	//////////////////////////////////////////////////////////////////////////
@@ -448,6 +450,11 @@ namespace FullscreenUI
 	void SetSettingsChanged(SettingsInterface* bsi, const char* section, const char* key);
 	bool GetEffectiveBoolSetting(SettingsInterface* bsi, const char* section, const char* key, bool default_value);
 	s32 GetEffectiveIntSetting(SettingsInterface* bsi, const char* section, const char* key, s32 default_value);
+	/// Writes what was changed on this game's settings pages to its file, or deletes the file when no setting is left in it,
+	/// and has a running game read it. The pages then show what the file holds.
+	void SaveGameSettings();
+	/// Has the pages show what the game's file holds now, after something else wrote it.
+	void ReloadGameSettings();
 	void DoCopyGameSettings();
 	void DoClearGameSettings();
 	void RefreshGameAutoTuneLines();
@@ -528,6 +535,8 @@ namespace FullscreenUI
 	void DoCreateMemoryCard(std::string name, MemoryCardType type, MemoryCardFileType file_type, bool use_ntfs_compression = false);
 
 	inline SettingsPage s_settings_page = SettingsPage::Interface;
+	// The settings the pages show and edit for one game. Others write the game's file while the pages are open, such as
+	// auto-tune in a running game, so this is not saved as it is: SaveGameSettings() writes only what was changed here.
 	inline std::unique_ptr<INISettingsInterface> s_game_settings_interface;
 	inline std::unique_ptr<GameList::Entry> s_game_settings_entry;
 	// Whose settings are being edited. Kept beside the interface rather than read off
@@ -539,6 +548,7 @@ namespace FullscreenUI
 	inline std::vector<std::string> s_game_autotune_lines;
 	inline std::vector<std::pair<std::string, bool>> s_game_list_directories_cache;
 	inline std::vector<GSAdapterInfo> s_graphics_adapter_list_cache;
+	inline std::optional<GSRendererType> s_graphics_adapter_list_renderer; // whose adapters the list has
 	inline std::vector<Patch::PatchInfo> s_game_patch_list;
 	inline std::vector<std::string> s_enabled_game_patch_cache;
 	inline std::vector<Patch::PatchInfo> s_game_cheats_list;

@@ -7,6 +7,7 @@
 // for a good one.
 
 #include "Achievements.h"
+#include "CDVD/BlockdumpFileReader.h"
 #include "CDVD/CDVD.h"
 #include "CDVD/CDVDcommon.h"
 #include "CDVD/ChdWriter.h"
@@ -14,7 +15,7 @@
 #include "CDVD/IsoHasher.h"
 #include "CDVD/IsoReader.h"
 #include "Config.h"
-#include "Elfheader.h"
+#include "DiscImageTestSupport.h"
 #include "GameList.h"
 #include "Host.h"
 #include "INISettingsInterface.h"
@@ -43,76 +44,17 @@
 #include <future>
 #include <iterator>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
+using namespace DiscImageTest;
 
 namespace
 {
-	constexpr u32 SECTOR = IsoReader::SECTOR_SIZE;
-	constexpr u32 ROOT_LSN = 18;
-	constexpr u32 CNF_LSN = 19;
-	constexpr u32 ELF_LSN = 20;
-	constexpr u32 IMAGE_SECTORS = 32;
-
-	std::vector<u8> MakeElf(u32 entry_point)
-	{
-		std::vector<u8> elf(256);
-		ELF_HEADER header = {};
-		std::memcpy(header.e_ident, "\177ELF", 4);
-		header.e_type = 2;
-		header.e_machine = 8;
-		header.e_entry = entry_point;
-		std::memcpy(elf.data(), &header, sizeof(header));
-		return elf;
-	}
-
-	void AddDirectoryEntry(u8* directory, size_t* pos, const std::string& name, u32 lsn, u32 length, u8 flags)
-	{
-		IsoReader::ISODirectoryEntry entry = {};
-		entry.entry_length = static_cast<u8>((sizeof(entry) + name.size() + 1) & ~size_t{1});
-		entry.location_le = lsn;
-		entry.length_le = length;
-		entry.flags = static_cast<IsoReader::ISODirectoryEntryFlags>(flags);
-		entry.filename_length = static_cast<u8>(name.size());
-		std::memcpy(directory + *pos, &entry, sizeof(entry));
-		std::memcpy(directory + *pos + sizeof(entry), name.data(), name.size());
-		*pos += entry.entry_length;
-	}
-
-	// The smallest disc image the core identifies: SYSTEM.CNF and the ELF it names.
-	std::vector<u8> MakeImage(const std::string& elf_name, u32 entry_point)
-	{
-		std::vector<u8> image(IMAGE_SECTORS * SECTOR);
-		const std::string cnf = "BOOT2 = cdrom0:\\" + elf_name + ";1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
-		const std::vector<u8> elf = MakeElf(entry_point);
-
-		IsoReader::ISOPrimaryVolumeDescriptor pvd = {};
-		pvd.header.type_code = 1;
-		std::memcpy(pvd.header.standard_identifier, "CD001", 5);
-		pvd.header.version = 1;
-		pvd.total_sectors_le = IMAGE_SECTORS;
-		pvd.block_size_le = SECTOR;
-		size_t pos = 0;
-		AddDirectoryEntry(pvd.root_directory_entry, &pos, std::string(1, '\0'), ROOT_LSN, SECTOR,
-			IsoReader::ISODirectoryEntryFlag_Directory);
-		std::memcpy(&image[16 * SECTOR], &pvd, sizeof(pvd));
-
-		u8* root = &image[ROOT_LSN * SECTOR];
-		pos = 0;
-		AddDirectoryEntry(root, &pos, std::string(1, '\0'), ROOT_LSN, SECTOR, IsoReader::ISODirectoryEntryFlag_Directory);
-		AddDirectoryEntry(root, &pos, std::string(1, '\1'), ROOT_LSN, SECTOR, IsoReader::ISODirectoryEntryFlag_Directory);
-		AddDirectoryEntry(root, &pos, "SYSTEM.CNF;1", CNF_LSN, static_cast<u32>(cnf.size()), 0);
-		AddDirectoryEntry(root, &pos, elf_name + ";1", ELF_LSN, static_cast<u32>(elf.size()), 0);
-
-		std::memcpy(&image[CNF_LSN * SECTOR], cnf.data(), cnf.size());
-		std::memcpy(&image[ELF_LSN * SECTOR], elf.data(), elf.size());
-		return image;
-	}
-
 	constexpr u32 RAW_SECTOR = 2352;
 	constexpr u32 RAW_DATA = 24; // where a raw sector's 2048 bytes of data start
 	constexpr u8 RAW_REST = 0x5a; // what a raw sector holds before and after them
@@ -234,6 +176,47 @@ namespace
 		std::vector<u8> cso = MakeCso(image, {});
 		cso[CSO_HEADER_SIZE + bad_sector * sizeof(u32) + 3] &= 0x7f; // CSO_STORED
 		return cso;
+	}
+
+	// Gives the last frame other data than the image has there.
+	void ReplaceLastFrame(std::vector<u8>& cso, u32 frames, u8 index_shift, const std::vector<u8>& data)
+	{
+		u8* const entries = &cso[CSO_HEADER_SIZE + (frames - 1) * sizeof(u32)];
+		u32 start;
+		std::memcpy(&start, entries, sizeof(start));
+		const size_t start_byte = static_cast<size_t>(start) << index_shift;
+		const u32 end = static_cast<u32>((start_byte + data.size()) >> index_shift);
+		std::memcpy(entries + sizeof(u32), &end, sizeof(end));
+		cso.resize(start_byte);
+		cso.insert(cso.end(), data.begin(), data.end());
+	}
+
+	// The same data as `deflated` in `size` bytes: blocks that hold nothing are put before it.
+	std::vector<u8> PadDeflate(const std::vector<u8>& deflated, size_t size)
+	{
+		static constexpr u8 FIVE[] = {0x00, 0x00, 0x00, 0xff, 0xff}; // an empty stored block
+		static constexpr u8 SIX[] = {0x02, 0x00, 0x00, 0x00, 0xff, 0xff}; // an empty compressed one and an empty stored one
+		std::vector<u8> out;
+		if (size < deflated.size() + std::size(FIVE) * std::size(SIX))
+		{
+			ADD_FAILURE() << deflated.size() << " bytes cannot be padded to " << size;
+			return out;
+		}
+		size_t left = size - deflated.size();
+		for (; left % std::size(FIVE) != 0; left -= std::size(SIX))
+			out.insert(out.end(), std::begin(SIX), std::end(SIX));
+		for (; left != 0; left -= std::size(FIVE))
+			out.insert(out.end(), std::begin(FIVE), std::end(FIVE));
+		out.insert(out.end(), deflated.begin(), deflated.end());
+		return out;
+	}
+
+	// Data that does not get smaller when it is compressed.
+	void AddNoise(std::vector<u8>& image, u32 sectors)
+	{
+		std::minstd_rand random(1);
+		for (u32 i = 0; i < sectors * SECTOR; i++)
+			image.push_back(static_cast<u8>(random() >> 8));
 	}
 
 	void WriteGzip(const std::string& path, const std::vector<u8>& data)
@@ -518,6 +501,157 @@ TEST_F(CdvdLock, ATitleChangedOrRemovedDuringAScanDoesNotComeBack)
 	GameList::Refresh(false, true);
 	EXPECT_EQ(Listed(m_played).title, "My Title");
 	EXPECT_EQ(Listed(m_other).title, "Other");
+}
+
+// The settings file cannot hold a '[' in the name of a section, so the game is under another name there.
+TEST_F(CdvdLock, ACustomTitleIsFoundForAFileWithBracketsInItsName)
+{
+	const std::vector<u8> image = MakeImage("SLUS_999.03", 0x300000);
+	const std::string path = Path::Combine(m_games, "Game [Disc 1].iso");
+	ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), image.data(), image.size()));
+	GameList::Refresh(true);
+
+	GameList::SaveCustomTitleForPath(path, "My Title");
+	EXPECT_EQ(Listed(path).title, "My Title");
+	EXPECT_EQ(GameList::GetCustomTitleForPath(path), "My Title");
+}
+
+namespace
+{
+	// A cache file as the released versions write it. Each of these games has an English title of its own.
+	class CacheFile
+	{
+	public:
+		CacheFile()
+		{
+			Add(u32{0x45434C47}); // the signature
+			Add(u32{34}); // the version
+		}
+
+		void AddGame(const std::string& path, const char* serial, const char* title, const char* title_en)
+		{
+			FILESYSTEM_STAT_DATA sd;
+			ASSERT_TRUE(FileSystem::StatFile(path.c_str(), &sd));
+			for (const std::string& text : {path, std::string(serial), std::string(title), std::string("Sorted"), std::string(title_en)})
+			{
+				Add(static_cast<u32>(text.size()));
+				m_data.insert(m_data.end(), text.begin(), text.end());
+			}
+			Add(static_cast<u8>(GameList::EntryType::PS2Disc));
+			Add(static_cast<u8>(GameList::Region::NTSC_J));
+			Add(static_cast<u64>(sd.Size));
+			Add(static_cast<u64>(sd.ModificationTime));
+			Add(u32{0x12345678}); // the CRC
+			Add(u8{0}); // the compatibility rating
+		}
+
+		void Write() const
+		{
+			const std::string path = Path::Combine(EmuFolders::Cache, "gamelist.cache");
+			ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), m_data.data(), m_data.size()));
+		}
+
+	private:
+		template <typename T>
+		void Add(T value)
+		{
+			const u8* const bytes = reinterpret_cast<const u8*>(&value);
+			m_data.insert(m_data.end(), bytes, bytes + sizeof(value));
+		}
+
+		std::vector<u8> m_data;
+	};
+
+	// Stops a scan as soon as it has listed so many games.
+	class CancelScan final : public QuietProgress
+	{
+	public:
+		explicit CancelScan(u32 games)
+			: m_games(games)
+		{
+		}
+
+		bool IsCancelled() const override { return GameList::GetEntryCount() >= m_games; }
+
+	private:
+		u32 m_games;
+	};
+} // namespace
+
+TEST_F(CdvdLock, ACustomTitleIsShownAlsoWhereEnglishTitlesArePreferred)
+{
+	CacheFile cache;
+	cache.AddGame(m_played, "SLPS-99901", "Original", "English");
+	cache.Write();
+	GameList::Refresh(false, true);
+	EXPECT_EQ(Listed(m_played).GetTitle(false), "Original");
+	EXPECT_EQ(Listed(m_played).GetTitle(true), "English");
+	EXPECT_EQ(Listed(m_played).GetTitleSort(false), "Sorted");
+	EXPECT_EQ(Listed(m_played).GetTitleSort(true), "English");
+
+	GameList::SaveCustomTitleForPath(m_played, "My Title");
+	for (const char* when : {"after the edit", "from the cache"})
+	{
+		EXPECT_EQ(Listed(m_played).GetTitle(false), "My Title") << when;
+		EXPECT_EQ(Listed(m_played).GetTitle(true), "My Title") << when;
+		EXPECT_EQ(Listed(m_played).GetTitleSort(true), "My Title") << when << ", in the place of the title it shows";
+		EXPECT_EQ(Listed(m_played).title_en, "English") << when;
+		GameList::Refresh(false, true);
+	}
+
+	// A custom region alone changes no title.
+	GameList::SaveCustomTitleForPath(m_played, "");
+	GameList::SaveCustomRegionForPath(m_played, static_cast<int>(GameList::Region::PAL_E));
+	EXPECT_EQ(Listed(m_played).GetTitle(true), "English");
+	GameList::Refresh(false, true);
+	EXPECT_EQ(Listed(m_played).GetTitle(true), "English");
+}
+
+TEST_F(CdvdLock, AnEditAfterACancelledScanLosesNoGameFromTheCache)
+{
+	GameList::Refresh(true);
+	CancelScan cancel(1);
+	GameList::Refresh(false, false, &cancel);
+	ASSERT_EQ(GameList::GetEntryCount(), 1u);
+	GameList::SaveCustomTitleForPath(GameList::GetEntryByIndex(0)->path, "My Title");
+
+	// From the cache alone.
+	GameList::Refresh(false, true);
+	EXPECT_EQ(Listed(m_played).serial, "SLUS-99901");
+	EXPECT_EQ(Listed(m_other).serial, "SLUS-99902");
+}
+
+TEST_F(CdvdLock, ATitleRemovedAfterACancelledScanDoesNotComeBack)
+{
+	GameList::Refresh(true);
+	GameList::SaveCustomTitleForPath(m_played, "Old Title");
+	CancelScan cancel(0);
+	GameList::Refresh(false, false, &cancel);
+	ASSERT_EQ(GameList::GetEntryCount(), 0u);
+	GameList::SaveCustomTitleForPath(m_played, "");
+
+	GameList::Refresh(false, true);
+	EXPECT_EQ(Listed(m_played).title, "Played");
+}
+
+TEST_F(CdvdLock, WhatACancelledScanLeftIsNotTakenForAFileThatIsReadAgain)
+{
+	for (const bool one_game : {true, false})
+	{
+		CacheFile cache;
+		cache.AddGame(m_other, "SLUS-00000", "Outdated", "");
+		cache.Write();
+		CancelScan cancel(0);
+		GameList::Refresh(false, false, &cancel);
+
+		if (one_game)
+			EXPECT_TRUE(GameList::RescanPath(m_other));
+		else
+			GameList::Refresh(true);
+		EXPECT_EQ(Listed(m_other).serial, "SLUS-99902") << one_game;
+		GameList::Refresh(false, true);
+		EXPECT_EQ(Listed(m_other).serial, "SLUS-99902") << one_game;
+	}
 }
 
 TEST_F(CdvdLock, ARescanIsRefusedWhileAGameHasTheDiscReader)
@@ -850,6 +984,92 @@ TEST_F(CdvdLock, TheSecondLayerIsFoundInEveryFormOfTheImage)
 	}
 }
 
+// A mounted disc of two layers whose file changes while it is open.
+class SecondLayer : public CdvdLock
+{
+protected:
+	// Far enough from the start that it is not read ahead when the image is opened.
+	static constexpr u32 LAYER1 = 1024;
+
+	void SetUp() override
+	{
+		CdvdLock::SetUp();
+		m_image = MakeImage("SLUS_999.07", 0x700000);
+		std::memcpy(&m_image[16 * SECTOR + offsetof(IsoReader::ISOPrimaryVolumeDescriptor, total_sectors_le)], &LAYER1, sizeof(LAYER1));
+		m_image.resize(2 * LAYER1 * SECTOR);
+		std::memcpy(&m_image[LAYER1 * SECTOR], &m_image[16 * SECTOR], SECTOR);
+		m_path = Path::Combine(m_games, "2 layers.iso");
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(m_path.c_str(), m_image.data(), m_image.size()));
+		ASSERT_TRUE(cdvdLock());
+		CDVDsys_ChangeSource(CDVD_SourceType::Iso);
+		ASSERT_TRUE(CDVD->open(m_path, nullptr));
+	}
+
+	void TearDown() override
+	{
+		DoCDVDclose();
+		cdvdUnlock();
+		CdvdLock::TearDown();
+	}
+
+	// The first sectors of the image are what the file holds from now on.
+	void WriteFile(u32 sectors)
+	{
+		{
+			const auto file = FileSystem::OpenManagedCFile(m_path.c_str(), "r+b");
+			ASSERT_NE(file, nullptr);
+			ASSERT_EQ(std::fwrite(m_image.data(), SECTOR, sectors, file.get()), sectors);
+		}
+		std::filesystem::resize_file(m_path, sectors * SECTOR);
+
+		// The reader's cache is small: these sectors take the place of all that it has.
+		u8 sector[SECTOR];
+		for (u32 lsn = 17; lsn < LAYER1; lsn += 32)
+			EXPECT_EQ(DoCDVDreadSector(sector, lsn, CDVD_MODE_2048), 0);
+	}
+
+	static int Layers()
+	{
+		s32 dual = -1;
+		u32 layer1 = 0;
+		EXPECT_EQ(CDVD->getDualInfo(&dual, &layer1), 0);
+		EXPECT_EQ(layer1, (dual == 1) ? LAYER1 : (2 * LAYER1));
+		return dual + 1;
+	}
+
+	std::vector<u8> m_image;
+	std::string m_path;
+};
+
+TEST_F(SecondLayer, IsLookedForAgainWhenItCouldNotBeRead)
+{
+	WriteFile(LAYER1);
+	EXPECT_EQ(Layers(), 1);
+	EXPECT_EQ(Layers(), 1);
+	WriteFile(2 * LAYER1);
+	EXPECT_EQ(Layers(), 2);
+}
+
+// The drive asks at every seek.
+TEST_F(SecondLayer, IsNotLookedForAgainWhenItWasFound)
+{
+	EXPECT_EQ(Layers(), 2);
+	WriteFile(LAYER1);
+	EXPECT_EQ(Layers(), 2);
+}
+
+TEST_F(SecondLayer, IsNotLookedForAgainWhenThereWasNone)
+{
+	std::vector<u8> descriptor(SECTOR);
+	std::swap_ranges(descriptor.begin(), descriptor.end(), &m_image[LAYER1 * SECTOR]);
+	WriteFile(2 * LAYER1);
+	EXPECT_EQ(Layers(), 1);
+
+	std::swap_ranges(descriptor.begin(), descriptor.end(), &m_image[LAYER1 * SECTOR]);
+	WriteFile(2 * LAYER1);
+	EXPECT_EQ(Layers(), 1);
+}
+
 TEST_F(CdvdLock, ACdSectorReadFillsWhatItsModeAsksForAndNoMore)
 {
 	struct
@@ -902,51 +1122,112 @@ TEST_F(CdvdLock, TheImageVerifierHashesTheRawSectorsOfEveryCdLayout)
 	}
 }
 
-// The dump of a CD has room for the subchannel, which the disc reader does not give out.
-TEST_F(CdvdLock, ABlockDumpHoldsTheRawSectorAndZeros)
+// Reads of the disc are dumped to a file, as with "Save CDVD Block Dump" in the desktop app.
+class BlockDump : public CdvdLock
 {
-	const std::string old_folder = std::exchange(EmuConfig.CurrentBlockdump, Path::Combine(m_root, "dumps"));
-	ASSERT_TRUE(FileSystem::CreateDirectoryPath(EmuConfig.CurrentBlockdump.c_str(), true));
-	EmuConfig.CdvdDumpBlocks = true;
+protected:
+	void SetUp() override
+	{
+		CdvdLock::SetUp();
+		m_dumps = Path::Combine(m_root, "dumps");
+		m_old_folder = std::exchange(EmuConfig.CurrentBlockdump, m_dumps);
+	}
+
+	void TearDown() override
+	{
+		EmuConfig.CurrentBlockdump = m_old_folder;
+		CdvdLock::TearDown();
+	}
+
+	// Calls `read` with dumping on. Gives back the path of the dump.
+	std::string Dump(const std::function<void()>& read)
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(m_dumps, ec);
+		EXPECT_TRUE(FileSystem::CreateDirectoryPath(m_dumps.c_str(), true));
+		EmuConfig.CdvdDumpBlocks = true;
+		read();
+		EmuConfig.CdvdDumpBlocks = false;
+		FileSystem::FindResultsArray found;
+		EXPECT_TRUE(FileSystem::FindFiles(m_dumps.c_str(), "*.dump", FILESYSTEM_FIND_FILES, &found));
+		return found.empty() ? std::string() : found[0].FileName;
+	}
+
+	static constexpr size_t HEADER = 16;
+
+private:
+	std::string m_dumps, m_old_folder;
+};
+
+// The dump of a CD has room for the subchannel, which the disc reader does not give out.
+TEST_F(BlockDump, ACdSectorIsTheRawSectorAndZerosWhateverModeItIsReadIn)
+{
 	const CdLayout& layout = CD_LAYOUTS[std::size(CD_LAYOUTS) - 1];
 	const std::vector<u8> raw = MakeRawSectors(MakeImage("SLUS_999.06", 0x600000), layout);
 	const std::vector<u8> image = MakeCdImage(raw, layout);
 	const std::string path = Path::Combine(m_games, "Layout.bin");
 	ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), image.data(), image.size()));
 
-	ASSERT_TRUE(cdvdLock());
-	CDVDsys_SetFile(CDVD_SourceType::Iso, path);
-	CDVDsys_ChangeSource(CDVD_SourceType::Iso);
-	EXPECT_TRUE(DoCDVDopen(nullptr));
-	u8 sector[SECTOR];
-	EXPECT_EQ(DoCDVDreadSector(sector, CNF_LSN, CDVD_MODE_2048), 0);
-	EXPECT_EQ(DoCDVDreadTrack(ELF_LSN, CDVD_MODE_2048), 0);
-	s32 result;
-	while ((result = DoCDVDgetBuffer(sector)) == -2)
-		std::this_thread::sleep_for(1ms);
-	EXPECT_EQ(result, 0);
-	DoCDVDclose();
-	cdvdUnlock();
-	EmuConfig.CdvdDumpBlocks = false;
-	EmuConfig.CurrentBlockdump = old_folder;
-
-	FileSystem::FindResultsArray dumps;
-	ASSERT_TRUE(FileSystem::FindFiles(Path::Combine(m_root, "dumps").c_str(), "*.dump", FILESYSTEM_FIND_FILES, &dumps));
-	const std::optional<std::vector<u8>> dump = FileSystem::ReadBinaryFile(dumps[0].FileName.c_str());
-	ASSERT_TRUE(dump.has_value());
-	constexpr size_t HEADER = 16;
-	constexpr size_t ENTRY = sizeof(u32) + CD_FRAMESIZE_RAW; // the sector's number and the sector
-	ASSERT_EQ(dump->size(), HEADER + 2 * ENTRY);
-	for (const u32 lsn : {CNF_LSN, ELF_LSN})
+	for (const int mode : {CDVD_MODE_2048, CDVD_MODE_2328, CDVD_MODE_2340, CDVD_MODE_2352})
 	{
-		const u8* const entry = &(*dump)[HEADER + (lsn - CNF_LSN) * ENTRY];
-		u32 number;
-		std::memcpy(&number, entry, sizeof(number));
-		EXPECT_EQ(number, lsn);
-		EXPECT_EQ(std::memcmp(entry + sizeof(u32), &raw[lsn * RAW_SECTOR], RAW_SECTOR), 0) << "sector " << lsn;
-		EXPECT_TRUE(std::all_of(entry + sizeof(u32) + RAW_SECTOR, entry + ENTRY, [](u8 byte) { return byte == 0; }))
-			<< "sector " << lsn;
+		SCOPED_TRACE(fmt::format("mode {}", mode));
+		const std::string file = Dump([&] {
+			ASSERT_TRUE(cdvdLock());
+			CDVDsys_SetFile(CDVD_SourceType::Iso, path);
+			CDVDsys_ChangeSource(CDVD_SourceType::Iso);
+			EXPECT_TRUE(DoCDVDopen(nullptr));
+			std::vector<u8> sector(CD_FRAMESIZE_RAW, 0xee);
+			EXPECT_EQ(DoCDVDreadSector(sector.data(), CNF_LSN, mode), 0);
+			EXPECT_EQ(DoCDVDreadTrack(ELF_LSN, mode), 0);
+			s32 result;
+			while ((result = DoCDVDgetBuffer(sector.data())) == -2)
+				std::this_thread::sleep_for(1ms);
+			EXPECT_EQ(result, 0);
+			DoCDVDclose();
+			cdvdUnlock();
+		});
+
+		const std::optional<std::vector<u8>> dump = FileSystem::ReadBinaryFile(file.c_str());
+		ASSERT_TRUE(dump.has_value());
+		constexpr size_t ENTRY = sizeof(u32) + CD_FRAMESIZE_RAW; // the sector's number and the sector
+		ASSERT_EQ(dump->size(), HEADER + 2 * ENTRY);
+		for (const u32 lsn : {CNF_LSN, ELF_LSN})
+		{
+			const u8* const entry = &(*dump)[HEADER + (lsn - CNF_LSN) * ENTRY];
+			u32 number;
+			std::memcpy(&number, entry, sizeof(number));
+			EXPECT_EQ(number, lsn);
+			EXPECT_EQ(std::memcmp(entry + sizeof(u32), &raw[lsn * RAW_SECTOR], RAW_SECTOR), 0) << "sector " << lsn;
+			EXPECT_TRUE(std::all_of(entry + sizeof(u32) + RAW_SECTOR, entry + ENTRY, [](u8 byte) { return byte == 0; }))
+				<< "sector " << lsn;
+		}
 	}
+}
+
+TEST_F(BlockDump, TheDumpOfAWholeDvdIsTheSameDisc)
+{
+	Verified original;
+	const std::string file = Dump([&] { original = Verify(m_other); });
+	const Verified dumped = Verify(file);
+	EXPECT_EQ(dumped.sectors, IMAGE_SECTORS);
+	EXPECT_EQ(dumped.hash.size(), 32u);
+	EXPECT_EQ(dumped.hash, original.hash);
+	EXPECT_EQ(dumped.errors, std::vector<std::string>());
+}
+
+TEST_F(BlockDump, TheDiscEndsAfterItsLastSector)
+{
+	// The size comes from the header: this dump holds none of its sectors yet.
+	const u32 header[HEADER / sizeof(u32)] = {0x32564442 /* BDV2 */, SECTOR, IMAGE_SECTORS, 0};
+	const std::string path = Path::Combine(m_games, "Empty.dump");
+	ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), header, sizeof(header)));
+
+	BlockdumpFileReader reader;
+	ASSERT_TRUE(reader.Open(path, nullptr));
+	EXPECT_EQ(reader.ChunkForOffset(IMAGE_SECTORS * SECTOR - 1).chunkID, IMAGE_SECTORS - 1);
+	EXPECT_EQ(reader.ChunkForOffset(IMAGE_SECTORS * SECTOR).chunkID, -1);
+	EXPECT_EQ(reader.ChunkForOffset((IMAGE_SECTORS + 150) * SECTOR).chunkID, -1);
+	reader.Close();
 }
 
 TEST_F(CdvdLock, ASectorThatCannotBeReadIsAnErrorInEveryMode)
@@ -1041,6 +1322,106 @@ TEST_F(CdvdLock, ACompressedImageWithAShortLastFrameVerifiesAndConverts)
 	const ChdWriter::Result converted = ChdWriter::ConvertImage(packed, chd, {}, nullptr);
 	ASSERT_TRUE(converted.ok) << converted.error;
 	EXPECT_EQ(Verify(chd).hash, Verify(plain).hash);
+}
+
+// The file says how long a frame's compressed data is. The reader's buffer holds 256 KB, or the most that a frame can take
+// and the alignment of the index when that is more.
+TEST_F(CdvdLock, ACompressedFrameThatDoesNotFitTheReadersBufferIsAnError)
+{
+	struct
+	{
+		u32 frame_size;
+		u8 index_shift;
+		u32 buffer_size;
+	} constexpr FORMS[] = {{2048, 0, 256 * 1024}, {2048, 5, 256 * 1024}, {1024 * 1024, 5, 1024 * 1024 + 4128 + 32}};
+
+	const std::string path = Path::Combine(m_games, "Long frame.cso");
+	for (const auto& form : FORMS)
+	for (const bool fits : {true, false})
+	for (const bool precache : {false, true})
+	{
+		SCOPED_TRACE(fmt::format("frames of {}, index shift {}, {}, {}", form.frame_size, form.index_shift,
+			fits ? "fits" : "does not fit", precache ? "from memory" : "from the file"));
+		std::vector<u8> image = MakeImage("SLUS_999.09", 0x900000);
+		const u32 frames = std::max<u32>(image.size() / form.frame_size, 1) + 1;
+		AddNoise(image, (frames * form.frame_size - image.size()) / SECTOR);
+		const u32 sectors = static_cast<u32>(image.size() / SECTOR);
+		const std::vector<u8> last_frame(image.end() - form.frame_size, image.end());
+		std::vector<u8> cso = MakeCso(image, {Codec::Deflate, form.frame_size, form.index_shift});
+		ReplaceLastFrame(cso, frames, form.index_shift,
+			PadDeflate(Compress(last_frame, Codec::Deflate), form.buffer_size + (fits ? 0 : (1 << form.index_shift))));
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), cso.data(), cso.size()));
+
+		InputIsoFile iso;
+		Error error;
+		ASSERT_TRUE(iso.Open(path, &error)) << error.GetDescription();
+		QuietProgress progress;
+		if (precache)
+			ASSERT_TRUE(iso.Precache(&progress, &error)) << error.GetDescription();
+		u8 sector[CD_FRAMESIZE_RAW + 24];
+		EXPECT_EQ(iso.ReadSync(sector, sectors - 1), fits ? static_cast<int>(SECTOR) : -1);
+		if (fits)
+			EXPECT_EQ(std::memcmp(sector + iso.GetBlockOffset(), &image[(sectors - 1) * SECTOR], SECTOR), 0);
+		EXPECT_EQ(iso.ReadSync(sector, CNF_LSN), static_cast<int>(SECTOR));
+	}
+}
+
+// Where a frame ends is where the next one starts. A wrong entry loses the frame that starts there, and not the one
+// before it, whatever length that one seems to have.
+TEST_F(CdvdLock, AWrongIndexEntryLosesOnlyTheFrameThatStartsThere)
+{
+	constexpr u32 SECTORS = 403;
+	constexpr u32 WRONG = 50; // most of the file follows it
+	std::vector<u8> image = MakeImage("SLUS_999.09", 0x900000);
+	AddNoise(image, SECTORS - IMAGE_SECTORS);
+
+	for (const Codec codec : {Codec::Deflate, Codec::LZ4})
+	for (const u32 entry : {WRONG, SECTORS}) // the last one is only an end
+	for (const u32 value : {0u, 100u, 600000u, 0x7fffffffu})
+	for (const bool precache : {false, true})
+	{
+		SCOPED_TRACE(fmt::format("codec {}, entry {} is {}, {}", static_cast<int>(codec), entry, value,
+			precache ? "from memory" : "from the file"));
+		const std::string path = Path::Combine(m_games, (codec == Codec::LZ4) ? "Wrong index.zso" : "Wrong index.cso");
+		std::vector<u8> packed = MakeCso(image, {codec});
+		std::memcpy(&packed[CSO_HEADER_SIZE + entry * sizeof(value)], &value, sizeof(value));
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), packed.data(), packed.size()));
+
+		InputIsoFile iso;
+		Error error;
+		ASSERT_TRUE(iso.Open(path, &error)) << error.GetDescription();
+		QuietProgress progress;
+		if (precache)
+			ASSERT_TRUE(iso.Precache(&progress, &error)) << error.GetDescription();
+		std::vector<u32> bad;
+		for (u32 lsn = 0; lsn < SECTORS; lsn++)
+		{
+			u8 sector[CD_FRAMESIZE_RAW + 24];
+			if (iso.ReadSync(sector, lsn) != static_cast<int>(SECTOR) ||
+				std::memcmp(sector + iso.GetBlockOffset(), &image[lsn * SECTOR], SECTOR) != 0)
+				bad.push_back(lsn);
+		}
+		EXPECT_EQ(bad, (entry == SECTORS) ? std::vector<u32>() : std::vector<u32>{WRONG});
+	}
+}
+
+TEST_F(CdvdLock, AZsoFrameThatHoldsLessThanItsSectorsIsAnError)
+{
+	std::vector<u8> image = MakeImage("SLUS_999.09", 0x900000);
+	AddNoise(image, IMAGE_SECTORS);
+	const u32 last = static_cast<u32>(image.size() / SECTOR) - 1;
+	for (const u32 missing : {1u, SECTOR / 2})
+	{
+		const std::string path = Path::Combine(m_games, fmt::format("Short by {}.zso", missing));
+		std::vector<u8> zso = MakeCso(image, {Codec::LZ4});
+		ReplaceLastFrame(zso, last + 1, 0, Compress({&image[last * SECTOR], &image[last * SECTOR] + SECTOR - missing}, Codec::LZ4));
+		ASSERT_TRUE(FileSystem::WriteBinaryFile(path.c_str(), zso.data(), zso.size()));
+
+		const Verified found = Verify(path);
+		EXPECT_EQ(found.hash, "") << missing;
+		EXPECT_EQ(found.errors, std::vector<std::string>{fmt::format("Read error at LSN {}", last)}) << missing;
+		EXPECT_FALSE(ChdWriter::ConvertImage(path, path + ".chd", {}, nullptr).ok) << missing;
+	}
 }
 
 TEST_F(CdvdLock, AnImageWhoseExecutableCannotBeReadIsListedWithoutACRC)

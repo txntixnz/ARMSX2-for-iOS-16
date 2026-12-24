@@ -12,18 +12,16 @@ class VKSwapChain;
 
 /// LSFG — Lossless Scaling frame generation, driven from our own Vulkan present path.
 ///
-/// The upstream consumer app captures the screen with MediaProjection and composites over the
-/// target process, because Android 12+ forbids injecting code into a non-debuggable app. That
-/// constraint is not ours: ARMSX2 owns its swapchain, so we hand the library our own images
-/// through its AHardwareBuffer entry points. No screen capture, no overlay, no accessibility
-/// service, and the interpolated frames never leave our process.
+/// The interpolation (FrameGen/, ported from Eden) is compute passes on the renderer's own VkDevice.
+/// PresentWithGeneration records them after the frame's own commands and presents the interpolated
+/// frames through the same swap chain, ahead of the real one.
 ///
 /// NOTHING PROPRIETARY IS BUNDLED. The interpolation shaders are read at runtime out of the
 /// user's own legitimately purchased Lossless.dll, which they supply through the Storage Access
 /// Framework exactly as they supply a PS2 BIOS. Absent that file the feature stays off.
 ///
-/// Every entry point is a no-op when ARMSX2_HAS_LSFG is undefined (the play flavour, and any
-/// build whose fetch did not produce the library), so call sites need no #ifdef of their own.
+/// Every entry point is a no-op when ARMSX2_HAS_LSFG is undefined (every build but the Android
+/// ones), so call sites need no #ifdef of their own.
 namespace GSLsfg
 {
 	/// Why frame generation is unavailable, for the UI to explain rather than just grey a row out.
@@ -31,26 +29,23 @@ namespace GSLsfg
 	enum class Unavailable : u8
 	{
 		Available = 0,   ///< usable right now
-		NotCompiledIn,   ///< play flavour, or the library was not fetched
-		NotVulkan,       ///< the OpenGL backend has no AHardwareBuffer path
+		NotCompiledIn,   ///< not an Android build
+		NotVulkan,       ///< the game that runs is on another renderer
 		GpuUnsupported,  ///< needs Adreno 7xx or newer, a 6xx on Turnip, or a Mali on malisx2
 		NoDll,           ///< the user has not supplied Lossless.dll
 		DllUnreadable,   ///< supplied, but not a PE we can read shaders out of
-		InitFailed,      ///< the library refused to initialise on this device
+		InitFailed,      ///< the device lacks something, or the DLL has no usable shaders
 		DeviceLost,      ///< the GPU was lost while it ran on this GPU and driver (NoteDeviceLost)
 	};
 
 	/// Why the feature cannot run, evaluated in the order above, except that DeviceLost is checked
 	/// right after GpuUnsupported (it is last so the ordinals the settings screen mirrors stay put).
-	/// Safe to call at any time and from any thread; it reads a cached capability verdict rather
-	/// than touching Vulkan.
+	/// Safe to call at any time and from any thread; it reads the API of the open device and a cached
+	/// capability verdict rather than touching Vulkan.
 	Unavailable GetUnavailableReason();
 
 	/// True only when GetUnavailableReason() == Available.
 	bool IsAvailable();
-
-	/// One-line explanation of the current reason, for the log and the settings row.
-	const char* GetUnavailableReasonString();
 
 	/// One line for the performance overlay, and the only place frame generation ever admits it
 	/// is not running. EMPTY ONLY when the user has not enabled it — every other state says
@@ -65,18 +60,12 @@ namespace GSLsfg
 	/// overlay is off.
 	bool StatusIsProblem();
 
-	/// Frames reaching the DISPLAY per second — real plus generated — over the last one-second
-	/// window. Deliberately not the emulator's FPS, which frame generation does not change: what
-	/// changes is how many frames get presented, and that is only visible if something counts it.
-	/// 0 before the first window closes and after Shutdown.
-	float GetDisplayFPS();
-
-	/// Record what the renderer that just came up can do. Called once from GSDeviceVK::Create so
+	/// Record what the Vulkan device that just came up can do. Called once from GSDeviceVK::Create so
 	/// the frontend can answer "is this supported" without a device, and so the verdict survives
 	/// into the settings screen after the game stops. `gpu_supported` is true for an Adreno 7xx or
 	/// newer, an Adreno 6xx on Turnip, and a Mali on malisx2. `device_id` names the GPU and the
 	/// driver build; NoteDeviceLost keeps its verdict against it.
-	void NoteRendererCapability(bool is_vulkan, bool gpu_supported, std::string device_id);
+	void NoteRendererCapability(bool gpu_supported, std::string device_id);
 
 	/// The GPU was lost while frame generation ran on it. Its compute passes are the likeliest
 	/// cause, so it stays off on this device id from now on, also after the app restarts: the id is
@@ -151,16 +140,12 @@ namespace GSLsfg
 	/// True while a successful Initialize() is in effect.
 	bool IsActive();
 
-	/// Frames displayed per rendered frame. 1 = passthrough, 2..4 = the multiplier in effect.
-	u32 GetMultiplier();
-
 	/// Present `multiplier - 1` interpolated frames followed by the real one, in place of the
-	/// caller's own vkQueuePresentKHR.
+	/// caller's own present, and acquire the next image.
 	///
 	/// `render_finished` is the semaphore the frame's rendering signals; it is consumed here, so
 	/// the caller must NOT also wait on it. The swapchain's current image index is read at entry
-	/// and used for the final, real present — the extra images this acquires move the swapchain's
-	/// notion of "current", which is harmless because the caller re-acquires straight afterwards.
+	/// and used for the final, real present.
 	///
 	/// `frame_has_new_content` must be false when this present carries no freshly rendered game
 	/// frame — a pause-menu repaint of the previous one, a blank the GS produced nothing for, a

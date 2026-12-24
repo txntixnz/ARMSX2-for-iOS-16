@@ -121,7 +121,8 @@ namespace VMManager
 	VMState GetState();
 
 	/// Alters the current state of the VM.
-	void SetState(VMState state);
+	/// `keep_taps` is SetPaused()'s.
+	void SetState(VMState state, bool keep_taps = false);
 
 	/// Returns true if there is an active virtual machine.
 	bool HasValidVM();
@@ -187,7 +188,9 @@ namespace VMManager
 	void IdlePollUpdate();
 
 	/// Changes the pause state of the VM, resetting anything needed when unpausing.
-	void SetPaused(bool paused);
+	/// The game does not see a button that was tapped during the pause. With `keep_taps` it does: for the end of a
+	/// pause in which the player stayed in the game, such as the one for an autosave.
+	void SetPaused(bool paused, bool keep_taps = false);
 
 	/// Reloads settings, and applies any changes present.
 	void ApplySettings();
@@ -246,11 +249,12 @@ namespace VMManager
 	/// Returns the path to save state for the specified disc/elf.
 	std::string GetSaveStateFileName(const char* filename, s32 slot, bool backup = false);
 
-	/// Returns true if there is a save state in the specified slot.
+	/// Returns true if there is a save state in the specified slot, or one is being written to it.
 	bool HasSaveStateInSlot(const char* game_serial, u32 game_crc, s32 slot);
 
 	/// Loads state from the specified file. A state that is refused leaves the VM as it was.
-	/// One that turns out to be broken after its first parts were loaded resets the VM.
+	/// One that turns out to be broken after its first parts were loaded resets the VM, unless another state loads
+	/// in full before the reset.
 	bool LoadState(const char* filename, Error* error = nullptr);
 
 	/// Loads state from the specified slot.
@@ -262,6 +266,16 @@ namespace VMManager
 
 	/// Saves state to the specified slot.
 	void SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void(const std::string&)> error_callback);
+
+	/// Saves a state to memory, under the same conditions as SaveState(). `state` is left alone if it is refused.
+	/// For a frontend that keeps the states itself. It may take one every frame to rewind, so this shows no messages.
+	bool SaveStateToBuffer(std::vector<u8>* state, Error* error);
+
+	/// Loads a state that SaveStateToBuffer() saved, under the same conditions and with the same result as LoadState().
+	bool LoadStateFromBuffer(std::span<const u8> state, Error* error);
+
+	/// Opens or closes the PINE server, whichever the settings and hardcore mode call for. CPU thread.
+	void ReloadPINE();
 
 	/// Waits until all compressing save states have finished saving to disk.
 	void WaitForSaveStateFlush();
@@ -518,6 +532,9 @@ namespace VMManager
 		void SetLimiterForTests(LimiterModeType mode, float speed, bool enable_fast_forward_graphics = false);
 		/// Tests only: registers the calling thread as the CPU thread, or, with false, leaves none registered.
 		void SetCPUThreadForTests(bool registered);
+		/// Tests only: while on, a save waits before it packs and writes its state, so it is under way however fast
+		/// the machine is. A save on the calling thread would never return.
+		void HoldSavesForTests(bool hold);
 #endif
 	} // namespace Internal
 } // namespace VMManager

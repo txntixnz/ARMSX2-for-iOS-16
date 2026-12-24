@@ -41,6 +41,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_vk_calibrated_timestamps_tests.cpp
 	gs_vk_readback_kick_tests.cpp
 	gs_vk_present_wait_tests.cpp
+	gs_gpu_move_tests.cpp
 	gs_gpu_profile_tests.cpp
 	gs_draw_staging_tests.cpp
 	gs_draw_env_snapshot_tests.cpp
@@ -76,11 +77,13 @@ add_pcsx2_test(gs_vertex_tests
 	gs_sw_span_seed_tests.cpp
 	gs_sw_fog_blend_tests.cpp
 	gs_block_range_tests.cpp
+	gs_local_memory_clear_tests.cpp
 	gs_local_memory_move_tests.cpp
 	gs_local_memory_write_stamp_tests.cpp
 	gs_local_memory_write_source_bounds_tests.cpp
 	gs_readback_block_write_tests.cpp
 	gs_local_memory_four_bit_stream_tests.cpp
+	gs_local_memory_transfer_edge_tests.cpp
 	gs_write_stamp_writer_tests.cpp
 	gs_hash_memo_tests.cpp
 	gs_hash_raw_key_tests.cpp
@@ -89,6 +92,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_burst_memo_draw_tests.cpp
 	gs_copy_run_tests.cpp
 	gs_deferred_scratch_copy_tests.cpp
+	gs_draw_without_target_tests.cpp
 	gs_native_scaling_region_copy_tests.cpp
 	gs_stretch_rect_tests.cpp
 	gs_alpha_known_bits_tests.cpp
@@ -134,17 +138,21 @@ add_pcsx2_test(gs_vertex_tests
 	gs_target_rebase_tests.cpp
 	gs_target_rebase_integration_tests.cpp
 	gs_dither_scale_tests.cpp
+	gs_target_alpha_scale_tests.cpp
 	gs_cull_grid_refresh_tests.cpp
 	gs_split_seam_tests.cpp
 	gs_cull_grid_native_target_tests.cpp
 	gs_point_safe_features_tests.cpp
 	gs_field_shift_detector_tests.cpp
 	gs_device_loss_tests.cpp
+	gs_renderer_swap_tests.cpp
 	gs_device_textures_tests.cpp
 	gs_channel_shuffle_cover_tests.cpp
 	gs_depth_shuffle_tests.cpp
 	gs_sw_palette_block_copy_tests.cpp
 	gs_target_dirty_tests.cpp
+	gs_temporary_depth_tests.cpp
+	gs_depth_rescale_tests.cpp
 	gs_lean_target_tests.cpp
 	gs_texture_memo_tests.cpp
 	gs_texture_memo_tripwire_tests.cpp
@@ -159,9 +167,17 @@ add_pcsx2_test(gs_vertex_tests
 	gs_xxh_block_hasher_tests.cpp
 	gs_texture_replacement_loader_tests.cpp
 	gs_texture_replacement_worker_tests.cpp
+	gs_texture_replacement_mipmap_tests.cpp
 	gs_texture_name_pin_tests.cpp
 	gs_block_id_tests.cpp
 )
+
+# The Mali kernel probe is built on Linux and Android only. The fake compiles it a second time with its
+# system calls replaced.
+if(UNIX AND NOT APPLE)
+	target_sources(gs_vertex_tests PRIVATE mali_kbase_fake.c mali_kbase_probe_tests.cpp)
+	set_source_files_properties(mali_kbase_fake.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-std=c11")
+endif()
 
 target_include_directories(gs_vertex_tests PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/../../../../pcsx2

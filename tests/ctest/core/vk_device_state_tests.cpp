@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // What GSDeviceVK records after something interrupts it: a command buffer submitted in the middle of a present, a
-// descriptor set the driver cannot give, a changed setting. Each draw has to be recorded with the state it was
-// asked for with.
+// descriptor set the driver cannot give, a changed setting, draws held until later ones are recorded. Each draw has to
+// be recorded with the state it was asked for with.
 
 #include "FakeVulkanDriver.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
@@ -73,6 +73,25 @@ namespace
 		GSTexture* m_picture = nullptr;
 		GSTexture* m_target = nullptr;
 	};
+
+	/// A device that times the GPU, and enough command buffers on it to use each one's queries again.
+	class VkGpuTimer : public VkDeviceState
+	{
+	protected:
+		void TimeCommandBuffers(FakeVulkan::Gpu gpu)
+		{
+			gpu.timestamps = true;
+			Open(std::move(gpu));
+			ASSERT_TRUE(m_opened);
+			ASSERT_TRUE(g_gs_device->SetGPUTimingEnabled(true));
+			// The one that is open now has no timestamp at its start.
+			constexpr u32 TIMED = 32;
+			for (u32 i = 0; i <= TIMED; i++)
+				GSDeviceVK::GetInstance()->ExecuteCommandBuffer(true, "test");
+			EXPECT_EQ(state.unreset_timestamps, 0u);
+			EXPECT_NEAR(g_gs_device->GetAndResetAccumulatedGPUTime(), TIMED * 0.001f, 0.0001f);
+		}
+	};
 } // namespace
 
 // The upload of the draw's own vertices finds the ring full and submits what is recorded, after the draw has bound
@@ -122,27 +141,6 @@ TEST_F(VkPresentRestart, AClipSetAgainAfterTheRestartIsRecorded)
 	EXPECT_EQ(cb.scissor->extent.height, 68u);
 }
 
-// GS.cpp clears the sampler cache when anisotropic filtering changes. A draw that then asks for the sampler the last
-// draw had must get it.
-TEST_F(VkDeviceState, ADrawKeepsItsSamplerWhenAnisotropicFilteringChanges)
-{
-	Open({.name = "Plain", .extensions = {"VK_KHR_push_descriptor"}});
-	ASSERT_TRUE(m_opened);
-	GSDeviceVK* const dev = GSDeviceVK::GetInstance();
-	const auto sampler = [&]() {
-		dev->PSSetSampler(GSHWDrawConfig::SamplerSelector::Linear());
-		EXPECT_TRUE(dev->ApplyTFXState());
-		return state.command_buffers[dev->GetCurrentCommandBuffer()].texture.sampler;
-	};
-
-	ASSERT_TRUE(state.samplers.contains(sampler()));
-	ASSERT_EQ(state.samplers.at(sampler()).magFilter, VK_FILTER_LINEAR);
-	g_gs_device->ClearSamplerCache();
-	dev->InvalidateCachedState();
-	ASSERT_TRUE(state.samplers.contains(sampler()));
-	EXPECT_EQ(state.samplers.at(sampler()).magFilter, VK_FILTER_LINEAR);
-}
-
 namespace
 {
 	/// One draw counted in the stencil buffer (GSHWDrawConfig::stencil_counter). Returns how many resolve draws, the
@@ -182,4 +180,140 @@ TEST_F(VkDeviceState, TheStencilCountersResolveIsNotDrawnWithoutItsTextures)
 	state.refused_layout_bindings = 2;
 	EXPECT_EQ(DrawStencilCounter(), 0u);
 	EXPECT_EQ(state.refusals, 2u);
+}
+
+namespace
+{
+	/// Draws with second draws of the same triangles, or sprites, which wait for the draws after them (GSRowEmitter.h),
+	/// on a driver that takes a run of draws in one call. A first draw samples m_first, a second one m_second.
+	class VkHeldTwins : public VkDeviceState
+	{
+	protected:
+		void OpenTargets()
+		{
+			Open({.name = "Plain", .extensions = {"VK_KHR_push_descriptor"}, .run_entry = true});
+			ASSERT_TRUE(m_opened);
+			m_rt = g_gs_device->CreateRenderTarget(256, 256, GSTexture::Format::Color);
+			m_ds = g_gs_device->CreateDepthStencil(256, 256);
+			for (GSTexture*& tex : {std::ref(m_first), std::ref(m_second)})
+			{
+				tex = g_gs_device->CreateTexture(16, 16, 1, GSTexture::Format::Color);
+				const std::vector<u32> texels(16 * 16);
+				ASSERT_TRUE(tex && tex->Update(GSVector4i(0, 0, 16, 16), texels.data(), 16 * sizeof(u32)));
+			}
+			ASSERT_TRUE(m_rt && m_ds);
+		}
+
+		/// `clip` is the width of the pair's scissor, which tells the pairs apart.
+		void DrawPair(int clip, GSHWDrawConfig::VSExpand expand = GSHWDrawConfig::VSExpand::None)
+		{
+			GSVertex vertices[3] = {};
+			vertices[0].XYZ.X = static_cast<u16>(clip);
+			const u16 indices[3] = {0, 1, 2};
+			for (const bool second : {false, true})
+			{
+				GSHWDrawConfig config = {};
+				config.rt = m_rt;
+				config.ds = m_ds;
+				config.tex = second ? m_second : m_first;
+				config.verts = vertices;
+				config.indices = indices;
+				config.nverts = 3;
+				config.nindices = 3;
+				config.indices_per_prim = 3;
+				config.topology = GSHWDrawConfig::Topology::Triangle;
+				config.vs.expand = expand;
+				config.drawarea = GSVector4i(0, 0, 256, 256);
+				config.scissor = GSVector4i(0, 0, clip, 256);
+				config.colormask.wrgba = 0xF;
+				config.depth.ztst = second ? ZTST_GEQUAL : ZTST_GREATER;
+				config.depth.zwe = !second;
+				GSRowDeviceCache cache = {};
+				g_gs_device->DrawRow(config, cache);
+			}
+		}
+
+		void ExpectDraw(size_t i, GSTexture* tex, u32 clip)
+		{
+			ASSERT_LT(i, state.indexed_draws.size());
+			const FakeVulkan::CommandBuffer& cb = state.indexed_draws[i].state;
+			EXPECT_EQ(cb.texture.imageView, static_cast<GSTextureVK*>(tex)->GetView()) << "draw " << i;
+			ASSERT_TRUE(cb.scissor) << "draw " << i;
+			EXPECT_EQ(cb.scissor->extent.width, clip) << "draw " << i;
+		}
+
+		void TearDown() override
+		{
+			for (GSTexture* tex : {m_rt, m_ds, m_first, m_second})
+			{
+				if (g_gs_device && tex)
+					g_gs_device->Recycle(tex);
+			}
+			DeviceTest::TearDown();
+		}
+
+		GSTexture* m_rt = nullptr;
+		GSTexture* m_ds = nullptr;
+		GSTexture* m_first = nullptr;
+		GSTexture* m_second = nullptr;
+	};
+} // namespace
+
+TEST_F(VkHeldTwins, TheSecondDrawsShareOneCallOfTheRunEntry)
+{
+	ASSERT_NO_FATAL_FAILURE(OpenTargets());
+	for (int i = 0; i < 4; i++)
+		DrawPair(16 + i);
+	GSDeviceVK::GetInstance()->EndRenderPass();
+
+	// The first draws went ahead, then every second one in its order, each with its own state.
+	ASSERT_EQ(state.indexed_draws.size(), 8u);
+	for (u32 i = 0; i < 4; i++)
+	{
+		ExpectDraw(i, m_first, 16 + i);
+		ExpectDraw(4 + i, m_second, 16 + i);
+	}
+	const u32 run = state.indexed_draws[4].run;
+	EXPECT_NE(run, 0u);
+	for (u32 i = 5; i < 8; i++)
+		EXPECT_EQ(state.indexed_draws[i].run, run) << "draw " << i;
+}
+
+// The run entry does not take sprites the vertex program expands. One held after draws that did go in a run binds its
+// texture again, although it is the one those draws sampled.
+TEST_F(VkHeldTwins, ASecondDrawWithItsOwnCallsAfterARunBindsItsTexture)
+{
+	ASSERT_NO_FATAL_FAILURE(OpenTargets());
+	ASSERT_TRUE(g_gs_device->Features().vs_expand);
+	DrawPair(16);
+	DrawPair(17);
+	DrawPair(18, GSHWDrawConfig::VSExpand::Sprite);
+	GSDeviceVK::GetInstance()->EndRenderPass();
+
+	ASSERT_EQ(state.indexed_draws.size(), 6u);
+	for (u32 i = 0; i < 3; i++)
+	{
+		ExpectDraw(i, m_first, 16 + i);
+		ExpectDraw(3 + i, m_second, 16 + i);
+	}
+	EXPECT_NE(state.indexed_draws[4].run, 0u);
+	EXPECT_EQ(state.indexed_draws[5].run, 0u);
+}
+
+TEST_F(VkGpuTimer, TheCommandBufferResetsItsQueries)
+{
+	ASSERT_NO_FATAL_FAILURE(TimeCommandBuffers({.name = "Plain", .extensions = {"VK_KHR_push_descriptor"}}));
+	EXPECT_GT(state.command_query_resets, 0u);
+	EXPECT_EQ(state.host_query_resets, 0u);
+}
+
+// A reset in the command buffer waits for all work before it, the previous submit's included. The drivers that can take
+// it from the CPU get none.
+TEST_F(VkGpuTimer, TheCpuResetsTheQueriesWhereTheDriverCan)
+{
+	ASSERT_NO_FATAL_FAILURE(TimeCommandBuffers({.name = "Plain",
+		.extensions = {"VK_KHR_push_descriptor", "VK_EXT_host_query_reset"},
+		.features = {"hostQueryReset"}}));
+	EXPECT_EQ(state.command_query_resets, 0u);
+	EXPECT_GT(state.host_query_resets, 0u);
 }

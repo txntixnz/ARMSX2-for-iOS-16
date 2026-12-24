@@ -3,6 +3,7 @@ package com.armsx2.ui
 import androidx.compose.runtime.mutableStateOf
 import com.armsx2.EmuState
 import com.armsx2.runtime.MainActivityRuntime
+import com.armsx2.ui.settings.UPSCALE_OPTIONS
 import com.armsx2.config.AutoTuneStore
 import com.armsx2.config.ConfigStore
 import com.armsx2.config.Settings
@@ -165,6 +166,34 @@ object InGameOverlay {
         }
     }
 
+    /** Shows what is stored for [serial] (null: the global settings) again, if the screens show those settings. */
+    internal fun showStored(serial: String?) {
+        if (serial == currentSerial.value && scopeOf(serial) == settingsScope.value)
+            settingsState.value = ConfigStore.resolveForDisplay(serial)
+    }
+
+    /** Puts a change made in the store itself into effect: on the screens that show [serial]'s settings (null: the
+     *  global ones), in the game's file and in the core of a running game. [saveSettings] would not do, since it
+     *  stores a value just given back to the global settings as the game's own again. */
+    internal fun applyStored(serial: String?, pacingOnly: Boolean = false) {
+        showStored(serial)
+        val running = MainActivityRuntime.nativeReady.value && MainActivityRuntime.eState.value != EmuState.STOPPED
+        val stored = ConfigStore.resolveForGame(serial)
+        runCatching {
+            when {
+                serial != null && running && serial == runningGameKey() -> stored.applyToRunningGame(serial, pacingOnly)
+                // Rewrites the game's file if it has one. Otherwise the next boot writes it.
+                serial != null -> stored.writeGameSettingsIni(ConfigStore.loadGlobal(), serial)
+                running -> {
+                    // The running game's file holds what differs from the global settings, so it changes with them.
+                    val game = runningGameKey()
+                    if (game != null) ConfigStore.resolveForGame(game).applyToRunningGame(game, base = stored)
+                    else stored.applyTo()
+                }
+            }
+        }
+    }
+
     /** The key the running game's settings are stored under, or null when only the global ones apply:
      *  with no game, and in the BIOS. */
     internal fun runningGameKey(): String? =
@@ -172,11 +201,12 @@ object InGameOverlay {
             ?: runCatching { gameKey(NativeApp.getPauseGameSerial(), NativeApp.isArcadeSession()) }.getOrNull()
 
     /** The key of a game started without a library entry (Boot Disc), from [coreName], the core's name for
-     *  what runs: "SLUS-21621 (A422BB13)". A start from the library looks its settings up by the bare serial.
+     *  what runs: "SLUS-21621 (A422BB13)", or a program's file name in place of the serial, which can have brackets of
+     *  its own. A start from the library looks its settings up by what is before the CRC.
      *  A CRC of 0 is an [arcade] game's, or the BIOS's, whose serial is the date it was built. */
     internal fun gameKey(coreName: String, arcade: Boolean): String? =
         if (coreName.endsWith(" (00000000)") && !arcade) null
-        else coreName.substringBefore(" (").trim().takeIf(String::isNotBlank)
+        else coreName.substringBeforeLast(" (").trim().takeIf(String::isNotBlank)
 
     private fun scopeOf(serial: String?) = if (serial == null) SettingsScope.Global else SettingsScope.Game
 
@@ -196,10 +226,18 @@ object InGameOverlay {
         save(scopeOf(serial), serial, stored, change(stored))
     }
 
-    /** Steps the running game's resolution up or down, 1x to 8x, and returns the multiplier in force. */
-    fun stepResolution(dir: Int): Int {
+    /** What the resolution hotkeys step through: the choices below 1x of the resolution list, then 1x to 8x. */
+    private val resolutionSteps = UPSCALE_OPTIONS.map { it.value }.filter { it < 1f } + (1..8).map(Int::toFloat)
+
+    /** Steps the running game's resolution up or down, and returns the multiplier in force. Down ends at 1x, but for a
+     *  game that is below it already. */
+    fun stepResolution(dir: Int): Float {
         val current = MainActivityRuntime.upscale.value
-        val next = (current.toInt() + dir).coerceIn(1, 8).toFloat()
+        val next = when {
+            dir > 0 -> resolutionSteps.firstOrNull { it > current }
+            current == 1f -> null
+            else -> resolutionSteps.lastOrNull { it < current }
+        } ?: current
         // At an end of the scale there can be nothing to change, and a save makes the core load every setting.
         if (next != current || next != ConfigStore.resolveForGame(runningGameKey()).output.upscaleFloat) {
             // The save only sends the resolution when the stored one changes, and the core can run at another.
@@ -208,7 +246,7 @@ object InGameOverlay {
             runCatching { NativeApp.renderUpscalemultiplier(next) }
             changeRunningGame { it.copy(output = it.output.copy(upscaleFloat = next)) }
         }
-        return next.toInt()
+        return next
     }
 
     /** Points the menu's settings at the game that runs: when it opens, and when Swap Disc's game

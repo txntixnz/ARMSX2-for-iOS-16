@@ -778,15 +778,14 @@ data class GraphicsSettings(
      *  inserted into the Vulkan present path. Off unless the user both enables it AND
      *  supplies their own Lossless.dll: the interpolation shaders are read out of that
      *  file at runtime and nothing about them ships with ARMSX2. Vulkan on an Adreno 7xx or
-     *  newer, an Adreno 6xx on Turnip, or a Mali on malisx2, and absent entirely from the Play build. [lsfgMultiplier] is frames
+     *  newer, an Adreno 6xx on Turnip, or a Mali on malisx2. [lsfgMultiplier] is frames
      *  DISPLAYED per frame rendered, so 2 means one interpolated frame between each pair. */
     val lsfgEnabled: Boolean = false,
     val lsfgMultiplier: Int = 2,
     val lsfgDllPath: String = "",
-    /** EmuCore/GS/LsfgPerformance — LSFG 3.1p, a lighter shader family than 3.1. On by default:
-     *  this runs on a phone GPU that is already busy presenting the game, and the cheaper
-     *  pipeline is what makes frame generation pay for itself there. Falls back to 3.1 by itself
-     *  when the user's Lossless.dll predates 3.1p. */
+    /** EmuCore/GS/LsfgPerformance — LSFG 4 only: measure motion at a smaller size and one level
+     *  fewer. On by default, because this runs on a phone GPU that is already busy presenting the
+     *  game. LSFG 3.1 always runs its light shaders, 3.1p. */
     val lsfgPerformance: Boolean = true,
     /** EmuCore/GS/LsfgFp16 — LSFG's half-precision shader family, which phone GPUs run about
      *  twice as fast. On by default, as in ARMSX3. It needs shaderFloat16 on the Vulkan device,
@@ -796,9 +795,9 @@ data class GraphicsSettings(
     /** EmuCore/GS/LsfgModel — 0 = LSFG 3.1, 1 = LSFG 4. LSFG 4 needs a Lossless.dll from Lossless
      *  Scaling 3.3 or later; with an older one the core runs LSFG 3.1. */
     val lsfgModel: Int = 0,
-    /** EmuCore/GS/LsfgFlowScale — optical-flow resolution, as a PERCENTAGE of the presented
-     *  image (25..100). Lower is cheaper and blurrier. The native side inverts it: the library
-     *  takes a divisor, so 25% becomes 4.0. See GSLsfg.cpp. */
+    /** EmuCore/GS/LsfgFlowScale — optical-flow resolution, as a PERCENTAGE of the image frames are
+     *  generated from (25..100). Lower is cheaper and blurrier. 100 is automatic: the native side
+     *  picks it by the game's resolution. */
     val lsfgFlowScale: Int = 100,
     /** EmuCore/GS/LsfgTargetRate — target OUTPUT rate in Hz for the adaptive pacer; 0 holds
      *  [lsfgMultiplier] fixed.
@@ -1773,16 +1772,18 @@ data class Settings(
         }
     }
 
-    /** These settings with the started game's own memory card in slot 1, if it has one. Earlier versions had a
-     *  switch that gives each game a card named by its serial (the core makes and formats it at boot). No screen
-     *  shows it any more, but whoever turned it on has their saves on those cards. It counts only for a game still
-     *  on the factory-default card: one assigned by hand, for all games or for this one, must stay. */
-    internal fun withOwnCard(): Settings {
-        val serial = MainActivityRuntime.cardSerial?.takeIf { it.isNotBlank() } ?: return this
-        if (!MainActivityRuntime.prefs.getBoolean("memcard.perGame", false) ||
-            !system.memoryCardSlot1Filename.equals("mcd001.ps2", ignoreCase = true)) return this
-        return copy(system = system.copy(memoryCardSlot1Filename = "$serial.ps2", memoryCardSlot1Enabled = true))
-    }
+    /** Whether the game [serial], by default the started one, has a memory card of its own in slot 1. Earlier
+     *  versions had a switch that gives each game a card named by its serial (the core makes and formats it at
+     *  boot). No screen shows it any more, but whoever turned it on has their saves on those cards. It counts only
+     *  for a game still on the factory-default card: one assigned by hand, for all games or for this one, must stay. */
+    internal fun hasOwnCard(serial: String? = MainActivityRuntime.cardSerial): Boolean =
+        !serial.isNullOrBlank() && MainActivityRuntime.prefs.getBoolean("memcard.perGame", false) &&
+            system.memoryCardSlot1Filename.equals("mcd001.ps2", ignoreCase = true)
+
+    /** These settings with the game's own memory card in slot 1, if it has one ([hasOwnCard]). */
+    internal fun withOwnCard(serial: String? = MainActivityRuntime.cardSerial): Settings =
+        if (!hasOwnCard(serial)) this
+        else copy(system = system.copy(memoryCardSlot1Filename = "$serial.ps2", memoryCardSlot1Enabled = true))
 
     /** Every key [applyTo] persists, as "section/key" to value, without writing any of them. */
     internal fun emittedKeys(): LinkedHashMap<String, String> {

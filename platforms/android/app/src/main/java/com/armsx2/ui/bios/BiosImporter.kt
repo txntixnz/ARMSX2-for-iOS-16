@@ -13,18 +13,30 @@ import java.io.File
 import java.io.InputStream
 import kr.co.iefriends.pcsx2.NativeApp
 
-private const val PS1_BIOS_ADVICE = "PS1 BIOS files don't work for the PlayStation 2: use a BIOS dumped from a PlayStation 2."
-private const val PS1_BIOS_FOLDER_ERROR = "Those are PlayStation 1 BIOS files. $PS1_BIOS_ADVICE"
-
-/** What the player should know after a folder was imported: that it held nothing of use, or which files were
- *  left as they are. Null when there is nothing to say. */
+/** What the player should know after a folder was imported: that it held nothing of use, which companions came without
+ *  a BIOS, which files were left as they are, or which were refused. Null when there is nothing to say. */
 internal fun folderMessage(found: BiosImporter.Folder): String? {
+    if (found.imported.isEmpty()) return I18n.get(if (found.ps1) "setup.bios.error.ps1Folder" else "setup.bios.error.noneFound")
     val kept = found.imported.filter { it.taken }.map { it.file.name }
-    return when {
-        found.imported.isEmpty() -> if (found.ps1) PS1_BIOS_FOLDER_ERROR else I18n.get("setup.bios.error.noneFound")
-        kept.isNotEmpty() -> I18n.get("bios.companion.kept").format(kept.joinToString(", "))
-        else -> null
-    }
+    return listOfNotNull(
+        companionMessage(found.imported),
+        if (kept.isEmpty()) null else I18n.get("bios.companion.kept").format(kept.joinToString(", ")),
+        refusedMessage(found.imported),
+    ).joinToString("\n\n").ifEmpty { null }
+}
+
+/** Names the companions among [imported] that are in place, when no BIOS came with them: the list shows a BIOS, and
+ *  nothing shows a companion. Null when there is nothing to say. */
+internal fun companionMessage(imported: List<BiosImporter.Imported>): String? {
+    if (imported.any { it.info != null }) return null
+    val placed = imported.filterNot { it.taken || it.refused }.ifEmpty { return null }
+    return I18n.get("bios.companion.added").format(placed.joinToString(", ") { it.file.name })
+}
+
+/** Names the companions among [imported] that were refused. Null when there is none. */
+private fun refusedMessage(imported: List<BiosImporter.Imported>): String? {
+    val refused = imported.filter { it.refused }.ifEmpty { return null }
+    return I18n.get("bios.companion.refused").format(refused.joinToString(", ") { it.file.name })
 }
 
 /** A file offered for import. */
@@ -58,6 +70,22 @@ class BiosDocument(private val context: Context, private val uri: Uri, name: Str
     }
 }
 
+/** What deleting a BIOS takes: [files], the BIOS first. The question names each one, and nothing else is deleted. */
+class BiosDeletion(private val files: List<File>) {
+    val bios: File get() = files.first()
+    val question: String get() {
+        val companions = files.drop(1)
+        if (companions.isEmpty()) return bios.name
+        return bios.name + "\n\n" + I18n.get("bios.delete.companions").format(companions.joinToString(", ") { it.name })
+    }
+
+    /** Deletes the files in order. The first one that would not go, with the rest left alone, or null. */
+    fun run(): File? {
+        for (file in files) if (!file.delete() && file.exists()) return file
+        return null
+    }
+}
+
 /**
  * Copies BIOS files, and the files that go with them, into the BIOS folder, for the setup wizard and
  * the BIOS screen. A file already there stays as it is: the same BIOS is not copied twice, another one
@@ -72,9 +100,10 @@ object BiosImporter {
 
     /**
      * [file] in the BIOS folder, with what the core reads in it, or null [info] for a companion.
-     * [taken]: a different file has that name, and it was left as it is.
+     * [taken]: a different file has that name, and it was left as it is. [refused]: there is no file, as it could not
+     * be put there while a game runs ([canPlace]).
      */
-    class Imported(val file: File, val info: BiosInfo?, val taken: Boolean = false) {
+    class Imported(val file: File, val info: BiosInfo?, val taken: Boolean = false, val refused: Boolean = false) {
         /** It may become the BIOS in use. An arcade board's BIOS cannot run console games: it is in use for
          *  arcade games instead. */
         val selectable: Boolean get() = info != null && !Arcade.isArcadeBios(info)
@@ -85,21 +114,29 @@ object BiosImporter {
     class Folder(val imported: List<Imported>, val ps1: Boolean)
 
     /** Import [source], or fail with a message for the player. [replace]: a companion may take the
-     *  place of the file that has its name. */
+     *  place of the file that has its name, where [canPlace] allows it. [gameRuns]: a game runs. */
     @Synchronized
-    fun importFile(directory: File, source: BiosSource, replace: Boolean = false): Imported {
+    fun importFile(directory: File, source: BiosSource, replace: Boolean = false, gameRuns: Boolean = false): Imported {
         if (!isCompanion(source.name)) return importBios(directory, source)
-            ?: error(if (source.isPs1()) "This is a PlayStation 1 BIOS. $PS1_BIOS_ADVICE" else "Not a valid PlayStation 2 BIOS.")
+            ?: error(I18n.get(if (source.isPs1()) "bios.error.ps1" else "bios.error.notPs2"))
         // Its BIOS may still be to come: then it keeps its own name.
         val name = installedBiosNames(directory).firstNotNullOfOrNull { companionName(source.name, it, it) }
             ?: "${safeName(stem(source.name))}.${extension(source.name)}"
-        return importCompanion(directory, source, name, replace)
+        val companion = importCompanion(directory, source, name, replace, gameRuns)
+        refusedMessage(listOf(companion))?.let { error(it) }
+        return companion
     }
 
+    /** Whether a companion called [name] may be added or replaced while a game runs ([gameRuns]). Not an .nvm: the
+     *  console holds its own and writes that when the game closes. It only reads the others, at its start. */
+    fun canPlace(name: String, gameRuns: Boolean): Boolean = !gameRuns || extension(name) != "nvm"
+
     /** Import every PS2 BIOS among [sources], the files of one folder, with its companions. A companion
-     *  with no BIOS in the folder goes to the one in the BIOS folder it belongs to. */
+     *  with no BIOS in the folder goes to the one in the BIOS folder it belongs to. [gameRuns]: a game runs. */
     @Synchronized
-    fun importFolder(directory: File, sources: List<BiosSource>): Folder {
+    fun importFolder(directory: File, sources: List<BiosSource>, gameRuns: Boolean): Folder {
+        // The BIOS that runs is among these, so the companions of any other can come in.
+        val before = installedBiosNames(directory)
         val (companions, others) = sources.partition { isCompanion(it.name) }
         // By the name each has in the source folder, which its companions share.
         val found = others.mapNotNull { source ->
@@ -109,11 +146,28 @@ object BiosImporter {
             found.mapNotNull { (name, bios) -> companionName(source.name, name, bios.file.name) }
                 .ifEmpty { installedBiosNames(directory).mapNotNull { companionName(source.name, it, it) } }
                 .distinct()
-                .mapNotNull { runCatching { importCompanion(directory, source, it, replace = false) }.getOrNull() }
+                .mapNotNull { name ->
+                    val mayRun = gameRuns && before.any { companionName(name, it, it) != null }
+                    runCatching { importCompanion(directory, source, name, replace = false, mayRun) }.getOrNull()
+                }
         }
         val ps1 = found.isEmpty() && others.any { runCatching { it.isPs1() }.getOrDefault(false) }
         return Folder(found.map { it.second } + beside, ps1)
     }
+
+    /** What deleting [bios] takes with it: the companions the core reads with it, but for those that another of
+     *  [installed], the BIOS files of the folder, reads too. Left behind, they would go to the next BIOS of that name. */
+    fun deletion(bios: File, installed: List<File>): BiosDeletion {
+        val others = installed.filter { it != bios }
+        val companions = bios.parentFile?.listFiles().orEmpty().filter { file ->
+            file.isFile && isCompanion(file.name) && goesWith(file, bios) && others.none { goesWith(file, it) }
+        }
+        return BiosDeletion(listOf(bios) + companions.sortedBy { it.name.lowercase() })
+    }
+
+    /** Whether [companion] has the name the core looks for beside [bios]: "<stem>.<ext>" or "<file name>.<ext>". */
+    private fun goesWith(companion: File, bios: File): Boolean =
+        stem(companion.name).let { it.equals(stem(bios.name), ignoreCase = true) || it.equals(bios.name, ignoreCase = true) }
 
     /** The BIOS [source] in the BIOS folder, copied there unless it already is, or null when it is no PS2 BIOS. */
     private fun importBios(directory: File, source: BiosSource): Imported? {
@@ -129,9 +183,11 @@ object BiosImporter {
     }
 
     /** The companion [source] in the BIOS folder as [name], where a file of that name stays unless [replace]. */
-    private fun importCompanion(directory: File, source: BiosSource, name: String, replace: Boolean): Imported {
+    private fun importCompanion(directory: File, source: BiosSource, name: String, replace: Boolean, gameRuns: Boolean): Imported {
         val existing = existing(directory, name)
-        if (existing != null && !replace) return Imported(existing, null, taken = !sameBytes(source, existing))
+        val allowed = canPlace(name, gameRuns)
+        if (existing != null && !(replace && allowed)) return Imported(existing, null, taken = !sameBytes(source, existing))
+        if (!allowed) return Imported(File(directory, name), null, refused = true)
         return Imported(copy(source, existing ?: File(directory, name)), null)
     }
 
@@ -171,7 +227,7 @@ object BiosImporter {
     }
 
     private fun open(source: BiosSource): InputStream = source.open() ?: error("Unable to read the file.")
-    private fun isCompanion(name: String) = extension(name) in COMPANION_EXTS
+    internal fun isCompanion(name: String) = extension(name) in COMPANION_EXTS
     private fun safeName(name: String) = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
     private fun stem(name: String) = name.substringBeforeLast('.')
     private fun extension(name: String) = name.substringAfterLast('.', "").lowercase()

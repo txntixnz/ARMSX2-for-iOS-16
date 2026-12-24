@@ -11,6 +11,7 @@
 #include "common/FileSystem.h"
 #include "common/Path.h"
 #include "common/SHA256.h"
+#include "common/StringUtil.h"
 
 #include "fmt/format.h"
 
@@ -129,6 +130,12 @@ namespace Catalog
 
 	static std::mutex s_cover_record_mutex;
 
+	// What the cover `path` is recorded under. Windows and macOS find it whatever the case of its name.
+	static std::string Key(std::string_view path)
+	{
+		return StringUtil::toLower(Path::GetFileName(path));
+	}
+
 	CoverRecord::CoverRecord(std::string covers_dir)
 		: m_path(Path::Combine(covers_dir, FILE_NAME))
 	{
@@ -146,8 +153,12 @@ namespace Catalog
 		{
 			for (const auto& member : it->value.GetObject())
 			{
-				if (member.value.IsString())
-					files.emplace(std::string(member.name.GetString(), member.name.GetStringLength()), member.value.GetString());
+				if (!member.value.IsString())
+					continue;
+
+				const auto [file, added] = files.emplace(Key(std::string_view(member.name.GetString(), member.name.GetStringLength())), member.value.GetString());
+				if (!added && member.value.GetStringLength() == 0)
+					file->second.clear(); // one name in two cases, and the player chose one of them
 			}
 		}
 		return files;
@@ -157,7 +168,7 @@ namespace Catalog
 	{
 		std::lock_guard lock(s_cover_record_mutex);
 		std::map<std::string, std::string> files = Load();
-		files[std::string(Path::GetFileName(path))] = std::move(hash);
+		files[Key(path)] = std::move(hash);
 
 		rapidjson::Document doc;
 		doc.SetObject();
@@ -190,6 +201,20 @@ namespace Catalog
 		return Set(path, {});
 	}
 
+	bool CoverRecord::CopyPlayers(const std::string& source, const std::string& path)
+	{
+		const std::optional<std::string> bytes = FileSystem::ReadFileToString(source.c_str());
+		Error error;
+		if (!bytes.has_value() || !WriteFileAtomic(path, *bytes, &error))
+		{
+			Console.WarningFmt("Covers: could not copy {} to {}: {}", source, path, error.GetDescription());
+			return false;
+		}
+
+		SetPlayers(path);
+		return true;
+	}
+
 	// True for the file names the downloader saves the cover of the game `serial` under.
 	static bool IsDownloadName(const std::string& serial, std::string_view name)
 	{
@@ -198,8 +223,7 @@ namespace Catalog
 
 	CoverOwner CoverRecord::OwnerOf(const std::string& serial, const std::string& path) const
 	{
-		const std::string name(Path::GetFileName(path));
-		if (!IsDownloadName(serial, name))
+		if (!IsDownloadName(serial, Path::GetFileName(path)))
 			return CoverOwner::Player;
 
 		std::map<std::string, std::string> files;
@@ -207,7 +231,7 @@ namespace Catalog
 			std::lock_guard lock(s_cover_record_mutex);
 			files = Load();
 		}
-		const auto it = files.find(name);
+		const auto it = files.find(Key(path));
 		if (it == files.end())
 			return CoverOwner::Unknown;
 
@@ -239,7 +263,8 @@ namespace Catalog
 			AlreadyHadCover, ///< Downloaded fine, but a cover (with `force`, one of the player's) appeared meanwhile; the download was dropped.
 			Miss, ///< The server has no usable image for this URL.
 			RateLimited,
-			Failed, ///< No usable answer from the server (transport error, 5xx, disk error).
+			Failed, ///< No usable answer from the server (transport error, 5xx).
+			DiskError, ///< The cover arrived and could not be written, or the one it replaces could not be copied.
 			Cancelled,
 		};
 
@@ -372,15 +397,15 @@ namespace Catalog
 			const std::string path = Path::Combine(m_options.covers_dir, item.serial + extension);
 			const bool delete_old = item.force && !item.replace_path.empty() && item.replace_path != path;
 			if (item.force && !CopyUnlessDownloaded(item.serial, path))
-				return Attempt::Failed;
+				return Attempt::DiskError;
 			if (delete_old && !CopyUnlessDownloaded(item.serial, item.replace_path))
-				return Attempt::Failed;
+				return Attempt::DiskError;
 
 			Error error;
 			if (!WriteFileAtomic(path, response.body, &error))
 			{
 				Console.WarningFmt("Covers: could not write {}: {}", path, error.GetDescription());
-				return Attempt::Failed;
+				return Attempt::DiskError;
 			}
 			m_record.SetDownloaded(path, response.body);
 
@@ -442,6 +467,7 @@ namespace Catalog
 
 			u32 done = 0;
 			u32 consecutive_failures = 0;
+			bool disk_error = false; // what the last failure was
 			for (CoverWorkItem& item : work)
 			{
 				if (m_options.cancel.IsCancelled())
@@ -512,9 +538,10 @@ namespace Catalog
 						}
 						continue; // the disc's own serial is next
 					}
-					else if (attempt == Attempt::Failed)
+					else if (attempt == Attempt::Failed || attempt == Attempt::DiskError)
 					{
 						failed = true;
+						disk_error = (attempt == Attempt::DiskError);
 						break;
 					}
 					else if (attempt == Attempt::RateLimited)
@@ -566,11 +593,15 @@ namespace Catalog
 
 				if (consecutive_failures >= m_options.max_consecutive_failures)
 				{
-					Console.WarningFmt("Covers: {} downloads in a row got no answer; giving up for now", consecutive_failures);
-					m_summary.end = CoverJobEnd::NetworkDown;
+					Console.WarningFmt("Covers: {} downloads in a row failed, the last one because {}; giving up for now", consecutive_failures,
+						disk_error ? "it could not be saved" : "the server did not answer");
+					m_summary.end = disk_error ? CoverJobEnd::DiskError : CoverJobEnd::NetworkDown;
 					break;
 				}
 			}
+
+			if (m_summary.end == CoverJobEnd::Completed && m_summary.downloaded == 0 && disk_error)
+				m_summary.end = CoverJobEnd::DiskError;
 
 			SaveMissCache();
 			Report(done, std::string());

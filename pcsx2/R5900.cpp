@@ -90,6 +90,8 @@ void cpuReset()
 	EEsCycle = 0;
 	EEoCycle = cpuRegs.cycle;
 
+	ParamsRead = false; // the IOP's reset sets the console's clock from them
+
 	// The reset writes the IOP's registers and devices, so the IOP must be held. A VM reset
 	// already holds it and boot runs before the IOP thread exists; the hold covers other callers.
 	{
@@ -103,7 +105,7 @@ void cpuReset()
 
 	AllowParams1 = !VMManager::Internal::IsFastBootInProgress();
 	AllowParams2 = !VMManager::Internal::IsFastBootInProgress();
-	ParamsRead = false;
+	ParamsRead = false; // the BIOS can change them before a game asks
 
 	g_eeloadMain = 0;
 	g_eeloadExec = 0;
@@ -323,8 +325,11 @@ static __fi bool _cpuTestInterrupts()
 	{
 		//Console.Write("DMAC Disabled or suspended");
 
-		// VIF1 takes what its FIFO holds without the DMAC. If D1 has been started its data follows, so that waits for the DMAC.
-		if (vif1FifoWords() != 0 && !vif1ch.chcr.STR)
+		// A VIF takes what its FIFO holds without the DMAC. If its DMA has been started the data follows, so that waits
+		// for the DMAC.
+		if (vifFifoWords(0) != 0 && !vif0ch.chcr.STR)
+			TESTINT(VIF_VU0_FINISH, vif0VUFinish);
+		if (vifFifoWords(1) != 0 && !vif1ch.chcr.STR)
 		{
 			TESTINT(VU_MTVU_BUSY, MTVUInterrupt);
 			TESTINT(VIF_VU1_FINISH, vif1VUFinish);

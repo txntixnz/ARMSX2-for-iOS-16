@@ -59,7 +59,8 @@ namespace Achievements
 	void SaveState(SaveStateBase& writer);
 
 	/// Attempts to log in to RetroAchievements using the specified credentials.
-	/// If the login is successful, the token returned by the server will be saved.
+	/// If the login is successful, the token returned by the server will be saved, and the running client, if any,
+	/// starts to log in with it. Blocks the calling thread until the server answers; never call it from the CPU thread.
 	bool Login(const char* username, const char* password, Error* error);
 
 	/// Logs out of RetroAchievements, clearing any credentials.
@@ -67,6 +68,14 @@ namespace Achievements
 
 	/// Called when the system changes game, or is booting.
 	void GameChanged(u32 disc_crc, u32 crc);
+
+#ifdef PCSX2_RECOMPILER_TESTS
+	/// Tests only: makes `hash` the running game's, as if its disc had been read. Its set loads now, or with the next login.
+	void SetGameHashForTests(std::string hash);
+
+	/// Tests only: evaluates the game's achievements once, as FrameUpdate() does when the game's program runs.
+	void RunAchievementsForTests();
+#endif
 
 	/// Play achievement related sounds effects
 	void PlayAchievementSound(bool is_specific_sound_enabled, const std::string& custom_sound_name, const std::string& default_sound_name);
@@ -164,6 +173,7 @@ namespace Achievements
 	///     ],
 	///     "subsets": [ { "id": int, "title": "...", "numAchievements": int } ]
 	///   }
+	/// Reports no game while the client waits for the server. Callable from a UI thread.
 	/// Self-contained — no rcheevos headers needed by the caller.
 	std::string GetAchievementsAsJSON();
 
@@ -174,8 +184,7 @@ namespace Achievements
 	bool HasRichPresence();
 
 	/// Returns the current rich presence string.
-	/// Should be called with the lock held.
-	const std::string& GetRichPresenceString();
+	std::string GetRichPresenceString();
 
 	/// Returns the current game icon url.
 	/// Should be called with the lock held.

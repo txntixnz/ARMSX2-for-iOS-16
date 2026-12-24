@@ -105,7 +105,7 @@ namespace GameList
 
 static std::vector<GameList::Entry> s_entries;
 static std::recursive_mutex s_mutex; // guards everything here
-static GameList::CacheMap s_cache_map; // during a scan, the cached entries it has not come to yet
+static GameList::CacheMap s_cache_map; // the cached entries a scan has not come to yet, or never came to because it was cancelled
 static std::FILE* s_cache_write_stream = nullptr;
 static std::unique_ptr<INISettingsInterface> s_custom_attributes_ini; // the player's titles and regions: read when a scan starts, replaced by every edit
 
@@ -884,6 +884,8 @@ bool GameList::ScanFile(std::string path, std::time_t timestamp, std::unique_loc
 
 	lock.lock();
 
+	s_cache_map.erase(entry.path); // out of date now
+
 	if (s_cache_write_stream || OpenCacheForWriting())
 	{
 		if (!WriteEntryToCache(&entry))
@@ -982,6 +984,7 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 	std::vector<Entry> old_entries;
 	{
 		std::unique_lock lock(s_mutex);
+		s_cache_map.clear();
 		if (invalidate_cache)
 			DeleteCacheFile();
 		else
@@ -1021,10 +1024,12 @@ void GameList::Refresh(bool invalidate_cache, bool only_cache, ProgressCallback*
 		}
 	}
 
-	// don't need unused cache entries
+	// don't need unused cache entries, except those of the games a cancelled scan did not reach: an edit writes the cache
+	// anew from the list and these
 	std::unique_lock lock(s_mutex);
 	CloseCacheFileStream();
-	s_cache_map.clear();
+	if (!progress->IsCancelled())
+		s_cache_map.clear();
 }
 
 GameList::Entry* GameList::FindListedOrCachedEntry(const std::string& path)
@@ -1079,11 +1084,16 @@ bool GameList::RescanPath(const std::string& path)
 	return true;
 }
 
+std::string GameList::Entry::GetSaveStateSerial() const
+{
+	return (type == EntryType::ELF && serial.empty()) ? std::string(Path::GetFileTitle(path)) : serial;
+}
+
 bool GameList::GetSerialAndCRCForFilename(const char* filename, std::string* serial, u32* crc)
 {
 	if (const GameList::Entry* entry = GetEntryForPath(filename); entry)
 	{
-		*serial = entry->serial;
+		*serial = entry->GetSaveStateSerial();
 		*crc = entry->crc;
 		return true;
 	}
@@ -1100,7 +1110,7 @@ bool GameList::GetSerialAndCRCForFilename(const char* filename, std::string* ser
 	GameList::Entry temp_entry;
 	if (GameList::PopulateEntryFromPath(filename, &temp_entry))
 	{
-		*serial = std::move(temp_entry.serial);
+		*serial = temp_entry.GetSaveStateSerial();
 		*crc = temp_entry.crc;
 		return true;
 	}
@@ -1463,7 +1473,8 @@ std::string GameList::GetCoverImagePathForEntry(const Entry* entry)
 
 std::string GameList::GetNewCoverImagePathForEntry(const Entry* entry, const char* new_filename, bool use_serial)
 {
-	const std::string_view extension = Path::GetExtension(new_filename);
+	// GetCoverImagePathForEntry() looks for lower case extensions.
+	const std::string extension = StringUtil::toLower(Path::GetExtension(new_filename));
 	if (extension.empty())
 		return {};
 
@@ -1475,7 +1486,9 @@ std::string GameList::GetNewCoverImagePathForEntry(const Entry* entry, const cha
 			return existing_filename;
 	}
 
-	std::string cover_filename = fmt::format("{}.{}", use_serial ? entry->serial : entry->title, extension);
+	// A game without a serial, such as an .elf, goes by its title.
+	const bool by_serial = use_serial && !entry->serial.empty();
+	std::string cover_filename = fmt::format("{}.{}", by_serial ? entry->serial : entry->title, extension);
 	Path::SanitizeFileName(&cover_filename);
 	return Path::Combine(EmuFolders::Covers, cover_filename);
 }
@@ -1656,6 +1669,7 @@ void GameList::ApplyCustomTitleAndRegion(GameList::Entry* entry)
 {
 	const std::string section = EncodeIniKey(entry->path);
 	auto custom_title = s_custom_attributes_ini->GetOptionalStringValue(section.c_str(), "Title");
+	entry->title_is_custom = custom_title.has_value();
 	if (custom_title)
 		entry->title = std::move(custom_title.value());
 
@@ -1716,16 +1730,18 @@ void GameList::SaveCustomRegionForPath(const std::string& path, int custom_regio
 		UpdateCustomTitleAndRegion(path, std::move(names));
 }
 
-std::string GameList::GetCustomTitleForPath(const std::string& path)
+std::string GameList::GetCustomTitleForPath(const std::string& path, bool* is_custom)
 {
 	std::string ret;
 
 	std::unique_lock lock(s_mutex);
-	const GameList::Entry* entry = GetEntryForPath(EncodeIniKey(path).c_str());
+	const GameList::Entry* entry = GetEntryForPath(path.c_str());
 	if (entry)
 	{
 		ret = entry->title;
 	}
+	if (is_custom)
+		*is_custom = entry && entry->title_is_custom;
 
 	return ret;
 }

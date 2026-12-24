@@ -9,6 +9,7 @@
 #include "Achievements.h"
 #include "CDVD/CDVDcommon.h"
 #include "Catalog/CoverAutoDownload.h"
+#include "Catalog/Fetch.h"
 #include "Config.h"
 #include "GS/GS.h"
 #include "GS/Renderers/Common/GSDevice.h"
@@ -34,16 +35,24 @@
 #include "fmt/format.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace std::chrono_literals;
 using namespace FullscreenUI;
@@ -211,6 +220,21 @@ namespace
 			Frame();
 		}
 
+		// What the open dialog says, as one line.
+		static std::string DialogText()
+		{
+			Frame();
+			ImGuiContext& context = *ImGui::GetCurrentContext();
+			Frame([&context] {
+				ImGui::LogToBuffer();
+				context.LogWindow = nullptr; // or it ends with the page
+			});
+			std::string text = context.LogBuffer.c_str();
+			ImGui::LogFinish();
+			std::replace(text.begin(), text.end(), '\n', ' ');
+			return text;
+		}
+
 		// Draws the next frame while another thread has the settings, and says whether the dialog waited for them.
 		static bool TheDialogWaitsForTheSettings()
 		{
@@ -223,6 +247,26 @@ namespace
 		}
 
 		static bool SettingsWereChanged() { return s_settings_changed.exchange(false); }
+
+		// Runs what a press posted for the CPU thread, and says whether that sent something on to the thread that draws.
+		static bool RunTheHostsTaskAndSeeAMessage()
+		{
+			std::vector<StubHost::CpuThreadTask> tasks = StubHost::TakeCpuThreadTasks();
+			EXPECT_EQ(tasks.size(), 1u);
+			// From a thread that is not the CPU thread, the call for the GS thread is posted, where it can be seen.
+			VMManager::Internal::SetCPUThreadForTests(true);
+			for (StubHost::CpuThreadTask& task : tasks)
+				std::async(std::launch::async, task.function).get();
+			VMManager::Internal::SetCPUThreadForTests(false);
+			return StubHost::TakeCpuThreadTasks().size() == 1;
+		}
+
+		static bool AMessageIsShown()
+		{
+			std::this_thread::sleep_for(100ms); // it fades in
+			Frame();
+			return !ImGui::GetForegroundDrawList()->VtxBuffer.empty();
+		}
 
 		std::string m_dir;
 
@@ -366,16 +410,58 @@ TEST_F(BigPictureSettings, AMacroMadeForAnotherPadTypeCanBeShown)
 
 // ------------------------------------------------------------------ dialogs that change the settings
 
-TEST_F(BigPictureSettings, ResettingTheControllersIsAppliedAndKept)
+// The host does it, on the thread that reads the controllers, and saves and applies the result.
+TEST_F(BigPictureSettings, TheHostResetsTheSettings)
 {
-	Base().SetStringValue("Pad1", "Cross", "Keyboard/Q");
+	StubHost::resets_settings = true;
+	const ScopedGuard restore = [] { StubHost::resets_settings = false; };
+	const float default_scale = Pcsx2Config::GSOptions().UpscaleMultiplier;
 
-	ResetControllerSettings();
-	Choose(ICON_FA_CHECK " Yes");
-	EXPECT_TRUE(TheDialogWaitsForTheSettings());
+	for (const bool controllers : {false, true})
+	{
+		SCOPED_TRACE(controllers);
+		Base().SetStringValue("Pad1", "Cross", "Keyboard/Q");
+		Base().SetStringValue("Hotkeys", "OpenPauseMenu", "Keyboard/Q");
+		Base().SetFloatValue("EmuCore/GS", "upscale_multiplier", 4.0f);
+		controllers ? ResetControllerSettings() : DoResetSettings();
+		Pick(ICON_FA_CHECK " Yes");
+		EXPECT_TRUE(RunTheHostsTaskAndSeeAMessage());
 
-	EXPECT_NE(Base().GetStringValue("Pad1", "Cross"), "Keyboard/Q");
-	EXPECT_TRUE(SettingsWereChanged());
+		EXPECT_EQ(Base().GetStringValue("Pad1", "Cross") != "Keyboard/Q", controllers);
+		EXPECT_EQ(Base().GetStringValue("Hotkeys", "OpenPauseMenu") != "Keyboard/Q", controllers);
+		EXPECT_EQ(Base().GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), controllers ? 4.0f : default_scale);
+	}
+}
+
+// The default hotkeys are keys of a keyboard. The SDL frontend has none and keeps the player's hotkeys.
+TEST_F(BigPictureSettings, TheQuestionBeforeAControllerResetSaysWhatIsLost)
+{
+	const ScopedGuard restore = [] { StubHost::has_keyboard = false; };
+	for (const bool keyboard : {false, true})
+	{
+		SCOPED_TRACE(keyboard);
+		StubHost::has_keyboard = keyboard;
+		ResetControllerSettings();
+		const std::string text = DialogText();
+		EXPECT_NE(text.find("All shared bindings and configuration will be lost"), std::string::npos) << text;
+		EXPECT_EQ(text.find("your hotkeys and input profiles will remain") != std::string::npos, !keyboard) << text;
+		EXPECT_EQ(text.find("your input profiles will remain") != std::string::npos, keyboard) << text;
+		Pick(ICON_FA_XMARK " No");
+		EXPECT_TRUE(StubHost::TakeCpuThreadTasks().empty());
+	}
+}
+
+TEST_F(BigPictureSettings, NoMessageSaysThatAHostThatRefusesHasResetTheSettings)
+{
+	for (const bool controllers : {false, true})
+	{
+		SCOPED_TRACE(controllers);
+		controllers ? ResetControllerSettings() : DoResetSettings();
+		Pick(ICON_FA_CHECK " Yes");
+		EXPECT_FALSE(AMessageIsShown());
+		EXPECT_FALSE(RunTheHostsTaskAndSeeAMessage());
+		ImGuiFullscreen::ClearToast();
+	}
 }
 
 TEST_F(BigPictureSettings, AnAchievementSoundIsPickedAndPutBackUnderTheSettingsLock)
@@ -464,6 +550,256 @@ TEST_F(BigPictureSettings, AGamesOldSettingsFileIsTheOneThatIsEdited)
 	EXPECT_EQ(s_game_settings_interface->GetFileName(), VMManager::GetGameSettingsPath("NM00001", 0));
 }
 
+// The VU1 and IOP thread rows read a key each that older versions did not have. Those wrote true or false to another.
+TEST_F(BigPictureSettings, AGamesOldThreadSettingsAreShownInTheirRows)
+{
+	const std::string path = VMManager::GetGameSettingsPath("SLUS-99901", 0x1234abcd);
+	ASSERT_TRUE(FileSystem::WriteStringToFile(path.c_str(),
+		"[EmuCore]\nEnableCheats = true\n[EmuCore/Speedhacks]\nvuThread = false\niopThread = true\n"));
+	SwitchToGameSettings("SLUS-99901", 0x1234abcd);
+
+	constexpr const char* section = "EmuCore/Speedhacks";
+	const auto expect = [](const SettingsInterface& si, const char* where) {
+		EXPECT_EQ(si.GetIntValue(section, "VU1ThreadChoice", -1), static_cast<int>(ThreadSetting::Off)) << where;
+		EXPECT_EQ(si.GetIntValue(section, "IOPThreadChoice", -1), static_cast<int>(ThreadSetting::On)) << where;
+		EXPECT_FALSE(si.ContainsValue(section, "vuThread")) << where;
+		EXPECT_TRUE(si.GetBoolValue("EmuCore", "EnableCheats", false)) << where;
+	};
+	const auto expect_file = [&](const char* where) {
+		INISettingsInterface file(path);
+		ASSERT_TRUE(file.Load());
+		expect(file, where);
+	};
+	expect(*s_game_settings_interface, "on the pages");
+	expect_file("in the file");
+
+	// A change of another setting takes none of it back.
+	s_game_settings_interface->SetBoolValue("EmuCore", "EnableWideScreenPatches", true);
+	SaveGameSettings();
+	expect(*s_game_settings_interface, "on the pages after a change");
+	expect_file("in the file after a change");
+}
+
+// Each renderer has its own adapters, and the highest resolution on offer is the chosen adapter's.
+TEST_F(BigPictureSettings, TheGraphicsPageListsTheAdaptersOfTheChosenRenderer)
+{
+	const auto names = [](const std::vector<GSAdapterInfo>& adapters) {
+		std::vector<std::string> ret;
+		for (const GSAdapterInfo& adapter : adapters)
+			ret.push_back(adapter.name);
+		return ret;
+	};
+	GSRendererType chosen = GSRendererType::VK;
+	std::vector<std::string> expected = names(GSGetAdapterInfo(chosen));
+	if (expected.empty())
+	{
+		chosen = GSRendererType::OGL;
+		expected = names(GSGetAdapterInfo(chosen));
+	}
+	if (expected.empty())
+		GTEST_SKIP() << "neither Vulkan nor OpenGL here";
+
+	const GSRendererType old_renderer = std::exchange(GSConfig.Renderer, GSRendererType::SW); // the one that runs
+	const ScopedGuard restore = [old_renderer] { GSConfig.Renderer = old_renderer; };
+	Base().SetIntValue("EmuCore/GS", "Renderer", static_cast<int>(chosen));
+	const Page page = [] { DrawGraphicsSettingsPage(GetEditingSettingsInterface(), false); };
+	for (const char* when : {"at first", "opened again"})
+	{
+		SwitchToSettings();
+		Frame(page);
+		EXPECT_EQ(names(s_graphics_adapter_list_cache), expected) << when;
+	}
+
+	// The settings of a game open without those of the emulator.
+	const auto fonts = std::tuple(ImGuiFullscreen::g_standard_font, g_medium_font, g_large_font);
+	FullscreenUI::Shutdown(true);
+	std::tie(ImGuiFullscreen::g_standard_font, g_medium_font, g_large_font) = fonts;
+	SwitchToGameSettings("SLUS-99901", 0x1234abcd);
+	Frame(page);
+	EXPECT_EQ(names(s_graphics_adapter_list_cache), expected) << "after Big Picture was closed";
+}
+
+// Auto-tune, the thread placement and Qt's volume control write the same file while the page is open.
+class BigPictureOpenGameSettings : public BigPictureSettings
+{
+protected:
+	static constexpr const char* SERIAL = "SLUS-99901";
+	static constexpr u32 CRC = 0x1234abcd;
+	static constexpr const char* OVERFLOW_HACK = ICON_FA_WAVE_SQUARE " VU Overflow Hack";
+
+	void SetUp() override
+	{
+		BigPictureSettings::SetUp();
+		m_file = VMManager::GetGameSettingsPath(SERIAL, CRC);
+		ASSERT_TRUE(FileSystem::WriteStringToFile(m_file.c_str(),
+			"[EmuCore]\nEnableCheats = true\n[EmuCore/GS]\nupscale_multiplier = 3\n[Patches]\nEnable = 60 FPS\nEnable = Widescreen\n"));
+		SwitchToGameSettings(SERIAL, CRC);
+	}
+
+	void SomeoneElse(const std::function<void(INISettingsInterface&)>& edit)
+	{
+		INISettingsInterface file(m_file);
+		ASSERT_TRUE(file.Load());
+		edit(file);
+		ASSERT_TRUE(file.Save());
+	}
+
+	void AutoTuneStores()
+	{
+		SomeoneElse([](INISettingsInterface& file) {
+			file.SetFloatValue("EmuCore/GS", "upscale_multiplier", 2.0f);
+			file.SetStringValue("AutoTune", "Change.0", "resolution");
+		});
+	}
+
+	void ExpectWhatAutoTuneStored() const
+	{
+		INISettingsInterface file(m_file);
+		ASSERT_TRUE(file.Load());
+		EXPECT_EQ(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), 2.0f);
+		EXPECT_EQ(file.GetStringValue("AutoTune", "Change.0"), "resolution");
+	}
+
+	static void TakeOutEverySetting()
+	{
+		s_game_settings_interface->DeleteValue("EmuCore", "EnableCheats");
+		s_game_settings_interface->DeleteValue("EmuCore/GS", "upscale_multiplier");
+		s_game_settings_interface->DeleteValue("Patches", "Enable");
+		SetSettingsChanged(s_game_settings_interface.get());
+	}
+
+	// What happens at the end of a frame in which a row was pressed.
+	static void EndOfFrame()
+	{
+		ASSERT_TRUE(s_game_settings_changed.exchange(false));
+		SaveGameSettings();
+	}
+
+	std::string m_file;
+};
+
+TEST_F(BigPictureOpenGameSettings, AChangeKeepsWhatAutoTuneStoredMeanwhile)
+{
+	AutoTuneStores();
+	Press(&DrawGameFixesSettingsPage, OVERFLOW_HACK);
+	EndOfFrame();
+
+	ExpectWhatAutoTuneStored();
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_TRUE(file.ContainsValue("EmuCore/Gamefixes", "VUOverflowHack"));
+	EXPECT_TRUE(file.GetBoolValue("EmuCore", "EnableCheats", false));
+	EXPECT_EQ(file.GetStringList("Patches", "Enable"), (std::vector<std::string>{"60 FPS", "Widescreen"}));
+
+	// The page goes on from what the file holds, also for the changes after this one.
+	EXPECT_EQ(s_game_settings_interface->GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), 2.0f);
+	SomeoneElse([](INISettingsInterface& other) { other.DeleteValue("AutoTune", "Change.0"); });
+	Press(&DrawGameFixesSettingsPage, OVERFLOW_HACK);
+	EndOfFrame();
+	ASSERT_TRUE(file.Reload());
+	EXPECT_FALSE(file.ContainsValue("AutoTune", "Change.0"));
+	EXPECT_EQ(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), 2.0f);
+}
+
+TEST_F(BigPictureOpenGameSettings, WhatThePlayerChoseWinsOverWhatAutoTuneStored)
+{
+	AutoTuneStores();
+	s_game_settings_interface->SetFloatValue("EmuCore/GS", "upscale_multiplier", 4.0f);
+	s_game_settings_interface->DeleteValue("EmuCore", "EnableCheats");
+	s_game_settings_interface->RemoveFromStringList("Patches", "Enable", "60 FPS");
+	SetSettingsChanged(s_game_settings_interface.get());
+	EndOfFrame();
+
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_EQ(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), 4.0f);
+	EXPECT_FALSE(file.ContainsValue("EmuCore", "EnableCheats"));
+	EXPECT_EQ(file.GetStringList("Patches", "Enable"), std::vector<std::string>{"Widescreen"});
+	EXPECT_EQ(file.GetStringValue("AutoTune", "Change.0"), "resolution");
+}
+
+TEST_F(BigPictureOpenGameSettings, TakingOutTheLastSettingKeepsWhatAutoTuneStoredMeanwhile)
+{
+	AutoTuneStores();
+	TakeOutEverySetting();
+	EndOfFrame();
+
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_EQ(file.GetStringValue("AutoTune", "Change.0"), "resolution");
+	EXPECT_FALSE(file.ContainsValue("EmuCore", "EnableCheats"));
+}
+
+TEST_F(BigPictureOpenGameSettings, ClosingThePageWritesNothing)
+{
+	TakeOutEverySetting();
+	EndOfFrame();
+	ASSERT_FALSE(FileSystem::FileExists(m_file.c_str())) << "no setting is left, so the file goes";
+
+	ASSERT_TRUE(FileSystem::WriteStringToFile(m_file.c_str(), "[EmuCore]\n"));
+	AutoTuneStores();
+	SwitchToSettings();
+	ExpectWhatAutoTuneStored();
+}
+
+TEST_F(BigPictureOpenGameSettings, ClearingTheSettingsTakesOutWhatAutoTuneStoredMeanwhile)
+{
+	AutoTuneStores();
+	DoClearGameSettings();
+	EndOfFrame();
+	INISettingsInterface file(m_file);
+	file.Load();
+	EXPECT_FALSE(file.ContainsValue("EmuCore/GS", "upscale_multiplier"));
+	EXPECT_FALSE(file.ContainsValue("AutoTune", "Change.0"));
+}
+
+TEST_F(BigPictureOpenGameSettings, CopyingTheGlobalSettingsReplacesWhatAutoTuneStoredMeanwhile)
+{
+	VMManager::SetDefaultSettings(Base(), false, true, false, false, false);
+	Base().SetFloatValue("EmuCore/GS", "upscale_multiplier", 3.0f); // what the page read, too
+	AutoTuneStores();
+	DoCopyGameSettings();
+	EndOfFrame();
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_EQ(file.GetFloatValue("EmuCore/GS", "upscale_multiplier", 0.0f), 3.0f);
+}
+
+// Qt's volume control deletes the file when the volume was the last setting in it.
+TEST_F(BigPictureOpenGameSettings, SettingsOfAFileThatWasDeletedDoNotComeBack)
+{
+	ASSERT_TRUE(FileSystem::DeleteFilePath(m_file.c_str()));
+	Press(&DrawGameFixesSettingsPage, OVERFLOW_HACK);
+	EndOfFrame();
+
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_TRUE(file.ContainsValue("EmuCore/Gamefixes", "VUOverflowHack"));
+	EXPECT_FALSE(file.ContainsValue("EmuCore", "EnableCheats"));
+}
+
+TEST_F(BigPictureOpenGameSettings, AFileThatCannotBeReadIsNotReplaced)
+{
+	std::filesystem::permissions(m_file, std::filesystem::perms::none);
+	if (FileSystem::ReadFileToString(m_file.c_str()).has_value())
+		GTEST_SKIP() << "this user may read every file";
+
+	Press(&DrawGameFixesSettingsPage, OVERFLOW_HACK);
+	EndOfFrame();
+	std::filesystem::permissions(m_file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+	INISettingsInterface file(m_file);
+	ASSERT_TRUE(file.Load());
+	EXPECT_FALSE(file.ContainsValue("EmuCore/Gamefixes", "VUOverflowHack"));
+
+	// The change is still on the page, and the next one saves both.
+	s_game_settings_interface->SetBoolValue("EmuCore", "EnableCheats", false);
+	SetSettingsChanged(s_game_settings_interface.get());
+	EndOfFrame();
+	ASSERT_TRUE(file.Reload());
+	EXPECT_TRUE(file.ContainsValue("EmuCore/Gamefixes", "VUOverflowHack"));
+	EXPECT_FALSE(file.GetBoolValue("EmuCore", "EnableCheats", true));
+}
+
 // ------------------------------------------------------------------ the disc of an ELF
 
 class BigPictureDiscPath : public BigPictureSettings
@@ -486,6 +822,8 @@ protected:
 		s_game_settings_entry->type = GameList::EntryType::ELF;
 		s_game_settings_entry->path = m_elf;
 
+		ASSERT_TRUE(FileSystem::WriteStringToFile(VMManager::GetGameSettingsPath({}, 0x1234abcd).c_str(), "[EmuCore]\nEnableCheats = true\n"));
+
 		// What a running game or a scan does.
 		std::promise<void> busy, done;
 		std::thread reader([&busy, wait = done.get_future()] {
@@ -505,13 +843,7 @@ protected:
 		INISettingsInterface saved(VMManager::GetGameSettingsPath({}, 0x1234abcd));
 		ASSERT_TRUE(saved.Load());
 		EXPECT_EQ(saved.GetStringValue("EmuCore", "DiscPath"), disc);
-	}
-
-	static bool AMessageIsShown()
-	{
-		std::this_thread::sleep_for(100ms); // it fades in
-		Frame();
-		return !ImGui::GetForegroundDrawList()->VtxBuffer.empty();
+		EXPECT_TRUE(saved.GetBoolValue("EmuCore", "EnableCheats", false)) << "written while the page was open";
 	}
 
 	std::string m_elf;
@@ -574,6 +906,33 @@ TEST_F(BigPictureSettings, TheLoadListSaysWhichStatesAreBackups)
 
 	s_save_state_selector_loading = false;
 	ClearSaveStateEntryList();
+	EmuFolders::Savestates = old_savestates;
+}
+
+// A running program file without a disc goes by its file name, and so do its states.
+TEST_F(BigPictureSettings, TheStatesOfAProgramFileAreFound)
+{
+	const std::string old_savestates = std::exchange(EmuFolders::Savestates, m_dir);
+	const std::string elf = Path::Combine(m_dir, "Homebrew.elf");
+	ASSERT_TRUE(FileSystem::WriteStringToFile(elf.c_str(), std::string(256, '\1') + "abcd"));
+	GameList::Entry entry;
+	ASSERT_TRUE(GameList::PopulateEntryFromPath(elf, &entry));
+	ASSERT_EQ(entry.type, GameList::EntryType::ELF);
+	EXPECT_FALSE(OpenLoadStateSelectorForGameResume(&entry));
+
+	const std::string state = VMManager::GetSaveStateFileName("Homebrew", entry.crc, -1);
+	ASSERT_TRUE(FileSystem::WriteBinaryFile(state.c_str(), "x", 1));
+	EXPECT_EQ(VMManager::GetSaveStateFileName(elf.c_str(), -1), state);
+	EXPECT_TRUE(OpenLoadStateSelectorForGameResume(&entry));
+
+	// With a disc it runs under the disc's serial. A disc whose serial is not known has no states.
+	entry.serial = "SLUS-99901";
+	EXPECT_EQ(entry.GetSaveStateSerial(), "SLUS-99901");
+	entry.type = GameList::EntryType::PS2Disc;
+	entry.serial.clear();
+	EXPECT_EQ(entry.GetSaveStateSerial(), "");
+
+	CloseSaveStateSelector();
 	EmuFolders::Savestates = old_savestates;
 }
 
@@ -654,3 +1013,140 @@ TEST_F(BigPictureSettings, CoversWaitForBigPictureWhenItClosedMeanwhile)
 	PollAutoCovers();
 	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u);
 }
+
+namespace
+{
+	// Says that it has no cover, but not before it is told to answer.
+	class WaitingServer final : public Catalog::Fetcher
+	{
+	public:
+		Catalog::FetchResponse Get(const std::string& url, size_t max_body_bytes, const Catalog::FetchOptions& options) override
+		{
+			while (!answer && !options.cancel.IsCancelled())
+				std::this_thread::sleep_for(1ms);
+			Catalog::FetchResponse response;
+			response.result = options.cancel.IsCancelled() ? Catalog::FetchResult::Cancelled : Catalog::FetchResult::Ok;
+			response.status = 404;
+			return response;
+		}
+		Catalog::FetchResponse GetToFile(const std::string& url, const std::string& path, const Catalog::FetchOptions& options) override { return {}; }
+		Catalog::FetchResponse Post(const std::string& url, std::string_view body, std::string_view content_type, const Catalog::FetchOptions& options) override { return {}; }
+
+		std::atomic_bool answer{false};
+	};
+} // namespace
+
+// Covers for one game. Qt and Big Picture share the one cover download, and each stops only its own when it closes.
+class BigPictureCoverRun : public BigPictureSettings
+{
+protected:
+	void SetUp() override
+	{
+		BigPictureSettings::SetUp();
+		m_game = Path::Combine(m_dir, "Tekken 4.acgame");
+		ASSERT_TRUE(FileSystem::WriteStringToFile(m_game.c_str(), "[game]\nname=Tekken 4\ngameid=NM00004\n"));
+		for (std::string* folder : {&EmuFolders::Cache, &EmuFolders::Settings, &EmuFolders::Covers})
+			m_old_folders.push_back(std::exchange(*folder, m_dir));
+		m_misses = Path::Combine(m_dir, "covers/misses.json");
+		ASSERT_TRUE(FileSystem::CreateDirectoryPath(Path::Combine(m_dir, "covers").c_str(), true));
+
+		Base().SetStringList("GameList", "Paths", {m_dir});
+		GameList::Refresh(true);
+		ASSERT_EQ(GameList::GetEntryCount(), 1u);
+		s_initialized = true;
+		VMManager::Internal::SetCPUThreadForTests(true); // so that what the run has for the thread that draws is posted
+	}
+
+	void TearDown() override
+	{
+		ShutdownAutoCovers();
+		Catalog::AutoCovers::Shutdown();
+		VMManager::Internal::SetCPUThreadForTests(false);
+		s_initialized = false;
+		Base().SetStringList("GameList", "Paths", {});
+		GameList::Refresh(true);
+		for (std::string* folder : {&EmuFolders::Covers, &EmuFolders::Settings, &EmuFolders::Cache})
+		{
+			*folder = m_old_folders.back();
+			m_old_folders.pop_back();
+		}
+		BigPictureSettings::TearDown();
+	}
+
+	// What Big Picture does after a scan of the game list.
+	static void StartFromBigPicture()
+	{
+		OnGameListRefreshed();
+		PollAutoCovers();
+		std::vector<StubHost::CpuThreadTask> tasks = StubHost::TakeCpuThreadTasks();
+		ASSERT_EQ(tasks.size(), 1u);
+		tasks[0].function();
+	}
+
+	void ExpectThatClosingBigPictureLeavesARunOfQts()
+	{
+		WaitingServer server;
+		std::promise<Catalog::CoverJobSummary> finished;
+		Catalog::AutoCovers::Callbacks qt;
+		qt.on_finished = [&finished](const Catalog::CoverJobSummary& summary) { finished.set_value(summary); };
+		ASSERT_TRUE(Catalog::AutoCovers::StartRedownload({m_game}, std::move(qt), &server));
+
+		ShutdownAutoCovers();
+		server.answer = true;
+		const Catalog::CoverJobSummary summary = finished.get_future().get();
+		EXPECT_EQ(summary.end, Catalog::CoverJobEnd::Completed);
+		EXPECT_EQ(summary.missed, 1u);
+	}
+
+	std::string m_game, m_misses;
+
+private:
+	std::vector<std::string> m_old_folders;
+};
+
+TEST_F(BigPictureCoverRun, ClosingBigPictureLeavesARunThatQtStartedAfterItsOwn)
+{
+	// The server asked for a pause a moment ago, so a run ends at once and asks for nothing.
+	ASSERT_TRUE(FileSystem::WriteStringToFile(m_misses.c_str(), fmt::format("{{\"backoffUntil\": {}}}", std::time(nullptr) + 600)));
+	StartFromBigPicture();
+	while (Catalog::AutoCovers::IsRunning())
+		std::this_thread::sleep_for(1ms);
+	ASSERT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u) << "the run ended, and the thread that draws has yet to hear of it";
+	ASSERT_TRUE(FileSystem::DeleteFilePath(m_misses.c_str()));
+
+	ExpectThatClosingBigPictureLeavesARunOfQts();
+}
+
+TEST_F(BigPictureCoverRun, ClosingBigPictureLeavesARunThatQtStartedWhenItsOwnHadNothingToDo)
+{
+	const std::string cover = Path::Combine(m_dir, "Tekken 4.jpg");
+	ASSERT_TRUE(FileSystem::WriteBinaryFile(cover.c_str(), "x", 1));
+	StartFromBigPicture();
+	ASSERT_FALSE(Catalog::AutoCovers::IsRunning());
+	ASSERT_TRUE(FileSystem::DeleteFilePath(cover.c_str()));
+
+	ExpectThatClosingBigPictureLeavesARunOfQts();
+}
+
+#ifndef _WIN32
+TEST_F(BigPictureCoverRun, ClosingBigPictureStopsItsOwnRunAndWaitsForIt)
+{
+	// The run waits as it reads this file, until somebody opens it for writing.
+	ASSERT_EQ(mkfifo(m_misses.c_str(), 0600), 0);
+	StartFromBigPicture();
+	ASSERT_TRUE(Catalog::AutoCovers::IsRunning());
+
+	std::future<void> closed = std::async(std::launch::async, [] { ShutdownAutoCovers(); });
+	EXPECT_EQ(closed.wait_for(100ms), std::future_status::timeout);
+
+	Catalog::AutoCovers::Cancel(); // whatever closing did, the network is not asked
+	std::fclose(std::fopen(m_misses.c_str(), "wb"));
+	closed.get();
+	EXPECT_FALSE(Catalog::AutoCovers::IsRunning());
+
+	// The rest is looked for when Big Picture is back.
+	StubHost::TakeCpuThreadTasks();
+	PollAutoCovers();
+	EXPECT_EQ(StubHost::TakeCpuThreadTasks().size(), 1u);
+}
+#endif

@@ -393,6 +393,16 @@ bool AutoTune::TrialWasMeasured(AutoTuneLever lever, uint32_t governor_transitio
 	return governor_transitions_now != governor_transitions_at_start;
 }
 
+u32 AutoTune::GameFileCRC(u32 disc_crc, u32 elf_crc, bool arcade)
+{
+	return (disc_crc != 0 || arcade) ? disc_crc : elf_crc;
+}
+
+u32 AutoTune::RunningGameFileCRC()
+{
+	return GameFileCRC(VMManager::GetDiscCRC(), VMManager::GetCurrentCRC(), ArcadeInput::IsActive());
+}
+
 namespace
 {
 	std::mutex s_file_mutex;
@@ -401,22 +411,11 @@ namespace
 	std::string RunningGameFilePath()
 	{
 		const std::string serial = VMManager::GetSerialForGameSettings();
-		u32 crc = VMManager::GetDiscCRC();
-		if (crc == 0)
-			crc = VMManager::GetCurrentCRC();
+		const u32 crc = AutoTune::RunningGameFileCRC();
 		if (crc == 0 && !(ArcadeInput::IsActive() && !serial.empty()))
 			return {};
 
-		std::string path = VMManager::GetGameSettingsPath(serial, crc);
-		// A game whose settings still live in the old CRC-only file keeps them there: a new file under the
-		// serial would take over from it and drop what the player had set.
-		if (!FileSystem::FileExists(path.c_str()) && !ArcadeInput::IsActive())
-		{
-			std::string legacy = VMManager::GetGameSettingsPath({}, crc);
-			if (FileSystem::FileExists(legacy.c_str()))
-				path = std::move(legacy);
-		}
-		return path;
+		return VMManager::FindGameSettingsPath(serial, crc);
 	}
 
 	class VmEnv final : public AutoTuneEnv

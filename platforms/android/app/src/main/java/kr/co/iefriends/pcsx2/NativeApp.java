@@ -496,17 +496,9 @@ public class NativeApp {
 	/** RetroAchievements logout. Idempotent. */
 	public static native void logoutAchievements();
 
-	/** Toggle RetroAchievements hardcore mode. Writes
-	 *  EmuConfig.Achievements.HardcoreMode and triggers ApplySettings —
-	 *  enabling hardcore on a running VM resets it on the next frame
-	 *  (per upstream's design). Save states / cheats / runahead are
-	 *  blocked by Achievements.cpp gates while active. */
-	public static native void setHardcoreMode(boolean enabled);
-
 	/** True iff the rcheevos hardcore flag is currently set. The Kotlin
 	 *  achievements panel polls this for the badge / button colour. */
 	public static native boolean isHardcoreMode();
-	public static native boolean isHardcorePersisted();
 
 	/** Toggle a RetroAchievements presentation option. {@code key} is one of
 	 *  "notifications", "leaderboardNotifications", "overlays", "lbOverlays",
@@ -522,13 +514,13 @@ public class NativeApp {
 	public static native void setAchievementsUnlockSound(String path);
 
 	/** Repoint the RetroAchievements client at a loopback proxy. Persists
-	 *  the [Achievements] Host setting (read by CreateClient), forces
-	 *  hardcore off while active — saving the prior choice — and rebuilds
-	 *  the client so a running session picks up the new host. */
+	 *  the [Achievements] Host setting (read by CreateClient) and rebuilds
+	 *  the client so a running session picks up the new host. The core
+	 *  keeps hardcore off while it is set. */
 	public static native void setAchievementsHostOverride(String host);
 
-	/** Drop the host override set by {@link #setAchievementsHostOverride},
-	 *  restoring the saved hardcore choice and rebuilding the client. */
+	/** Drop the host override set by {@link #setAchievementsHostOverride}
+	 *  and rebuild the client. */
 	public static native void clearAchievementsHostOverride();
 
 	/** True iff the GS is currently in a HW renderer (OGL/VK), false for
@@ -622,12 +614,13 @@ public class NativeApp {
 	 *  one settings file on disk for that serial (blank = the running game). */
 	public static native String[] autoTuneDescribe(String serial);
 	/** Puts back what auto-tune changed in the game's settings file and forgets what it learned
-	 *  (applied on the CPU thread when the game is running). Returns null when the game has no
-	 *  file, else {hadRecord "1"/"0"} followed by kind, section, key, value for each key the record
-	 *  named. Kind "restored": put back, the value is what the file holds again (null: the key was
-	 *  deleted). Kind "absent" or "changed": left alone because the key is not in the file or the
-	 *  file holds another value, the value is what auto-tune wrote. The app must do the same to
-	 *  its own copy of the game's settings (AutoTuneStore.applyReset). */
+	 *  (applied on the CPU thread when the game is running). Returns null when the name of the game's
+	 *  file is not known (the game does not run, has no file on disk and is no arcade game), else
+	 *  {hadRecord "1"/"0"} followed by kind, section, key, value for each key the record named. Kind
+	 *  "restored": put back, the value is what the file holds again (null: the key was deleted).
+	 *  Kind "absent" or "changed": left alone because the key is not in the file or the file holds
+	 *  another value, the value is what auto-tune wrote. The app must do the same to its own copy of
+	 *  the game's settings (AutoTuneStore.applyReset). */
 	public static native String[] autoTuneReset(String serial);
 
 	/** Called from native (the CPU thread) after auto-tune moved one setting into the game's
@@ -714,8 +707,8 @@ public class NativeApp {
 	public static volatile int sRumbleDeviceId = -1;
 	// Master enable (default on).
 	public static volatile boolean sRumbleEnabled = true;
-	// One-shot length; re-issued when the game changes intensity, cancelled on
-	// zero. Long enough to cover sustained rumble between intensity changes.
+	// One-shot length; cancelled on zero. The core sends a level again when the game
+	// changes it, and one the game holds every two seconds (RumbleRelay).
 	private static final int RUMBLE_MS = 3000;
 
 	/** Called from native (IOP thread) when PS2 pad motor intensity changes for
@@ -1187,7 +1180,7 @@ public class NativeApp {
 	 *  fileType (File only): 1=8MB, 2=16MB, 3=32MB, 4=64MB. Returns success. */
 	public static native boolean createMemoryCard(String name, int type, int fileType);
 	public static native boolean isMemoryCard(String name);
-	/** An 8 MB file memory card as a folder card at [folder] (not there yet); false when it can't be read. */
+	/** An 8 MB file memory card as a folder card at [folder] (not there yet); false when it can't be read or converted. */
 	public static native boolean memcardFileToFolder(String file, String folder);
 	/** A folder card as an 8 MB file memory card written to [file]. */
 	public static native boolean memcardFolderToFile(String folder, String file);
@@ -1243,8 +1236,7 @@ public class NativeApp {
 	 *  Lossless.dll picked yet" are the same greyed-out row otherwise and only one
 	 *  of them is actionable. Pass the candidate DLL path; it is also what the query
 	 *  evaluates against, so the settings screen can check a pick before saving it.
-	 *  Safe to call with no game running and on any build (the Play build always
-	 *  answers NOT_COMPILED_IN). */
+	 *  Safe to call with no game running. */
 	public static native int lsfgAvailability(String dllPath);
 
 	/** Tell the native side the file behind the current path was replaced, so the next
@@ -1253,12 +1245,12 @@ public class NativeApp {
 	public static native void lsfgDllChanged();
 
 	/** Whether the Lossless.dll at the path has LSFG 4 (Lossless Scaling 3.3 or later). Reads the
-	 *  whole file: call it off the main thread, once per import. False on the Play build. */
+	 *  whole file: call it off the main thread, once per import. */
 	public static native boolean lsfgDllHasLsfg4(String dllPath);
 
 	/** Reads and translates every shader in the DLL, as the import check: the shader count in the
 	 *  low 16 bits (0 = no usable shaders), bit 16 set when LSFG 4 is included. Slow: call it off
-	 *  the main thread. 0 on the Play build. */
+	 *  the main thread. */
 	public static native int lsfgInspectDll(String dllPath);
 
 	/** The user switched frame generation back on: forget that it made this GPU fail, so the
@@ -1266,6 +1258,10 @@ public class NativeApp {
 	public static native void lsfgRetry();
 
 	public static native void flushShaderCache();
+
+	/** Deletes every renderer's compiled shaders and pipelines from the disk; the next start of a renderer makes them
+	 *  again. Only with no game running. Returns how many files went. */
+	public static native int clearShaderCache();
 
 	/**
 	 * Probe a file descriptor for PS2 BIOS metadata. Used by the setup
@@ -1352,6 +1348,8 @@ public class NativeApp {
 	public static native String getAutosavePathAt(int n);
 	public static native byte[] getAutosaveImageAt(int n);
 	public static native boolean loadAutosaveStateAt(int n);
+	/** Puts back the autosaves that a run which was cut short left under another name, for every game in `folder`. */
+	public static native void recoverAutosaves(String folder);
 	// Frames the GS has presented since it opened (host-side, not saved in the state). The
 	// auto-load-on-boot path waits until this is advancing before restoring, so the load happens
 	// once the renderer is actually presenting — otherwise the restored frame never reaches the
@@ -1375,6 +1373,10 @@ public class NativeApp {
 			// requested Close Game / Reset. Do not let a stale resume flip the
 			// Compose state back to RUNNING while the native VM is unwinding.
 			if (MainActivityRuntime.isVmStopInProgress())
+				return;
+			// Held for an autosave, or going on after it. If the game is still held then for another
+			// reason, startAutosaveIntervalJob says so.
+			if (MainActivityRuntime.isAutosaveHoldingGame())
 				return;
 			if (!paused && MainActivityRuntime.eState.getValue() == EmuState.STOPPED)
 				return;

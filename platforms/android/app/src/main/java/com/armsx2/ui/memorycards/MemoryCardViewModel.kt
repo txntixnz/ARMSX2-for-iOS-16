@@ -5,11 +5,14 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import com.armsx2.EmuState
+import com.armsx2.GameInfo
 import com.armsx2.MemoryCardBackup
 import com.armsx2.runtime.MainActivityRuntime
 import com.armsx2.config.ConfigStore
 import com.armsx2.i18n.I18n
+import java.io.DataInputStream
 import java.io.File
+import java.io.InputStream
 import kr.co.iefriends.pcsx2.NativeApp
 
 data class MemoryCardItem(
@@ -38,6 +41,135 @@ data class MemoryCardUiState(
     val imported: ImportedCard? = null,
 )
 
+/**
+ * Whether [file], from the memory cards folder, is listed as a card. Besides .ps2 only what the core reads
+ * right, since a game may format a card it cannot read: a .mc2 or .bin holds its pages without their spare
+ * bytes, and the core knows it by exactly that ending; a .mcr or .mcd is a PS1 card.
+ */
+internal fun isCard(file: File): Boolean = file.isDirectory || file.extension.equals("ps2", true) || when (file.extension) {
+    "mc2", "bin" -> hasNoSpareBytes(file.length())
+    "mcr", "mcd" -> file.length() == 128L * 1024L
+    else -> false
+}
+
+/**
+ * Whether a PS2 card file of [bytes] bytes holds its pages without their spare bytes: 512 bytes a page, so whole megabytes.
+ * With them a page is 528 bytes. A 32 or 64 MB card is then 33 or 66 MB, whole megabytes too, but a multiple of 528.
+ */
+private fun hasNoSpareBytes(bytes: Long): Boolean = bytes % (1L shl 20) == 0L && bytes % 528 != 0L
+
+/**
+ * Why [card] cannot be copied now, or null when it can. The core plays a .mc2 or .bin from a file beside it, "<name>x",
+ * and writes the card itself when it closes it. After a session that was cut short that file stays until the next start.
+ */
+internal fun copyBlockReason(card: File): String? =
+    if (readWithoutSpareBytes(card.name) && File(card.path + "x").isFile)
+        I18n.get("memcard.notWritten").format(card.name)
+    else null
+
+/** Whether the core reads the card file [name] as pages without their spare bytes. It reads every other one as pages with them. */
+private fun readWithoutSpareBytes(name: String): Boolean = name.endsWith(".mc2") || name.endsWith(".bin")
+
+/**
+ * The name [card], the copy of a file picked as [picked], gets in the memory cards folder: one under which the core reads
+ * it right. A .ps2 whose size says that it has no spare bytes is such a card only if it counts as many clusters as fill it:
+ * it has fewer when a game formatted it under that name, and its saves are read right only as a .ps2.
+ */
+private fun importedName(picked: String, card: File): String {
+    val ps2 = picked.endsWith(".ps2", true)
+    val name = if (ps2) picked.dropLast(4) else picked
+    val ending = name.substringAfterLast('.', "").lowercase()
+    val kept = name.substringBeforeLast('.') + "." + ending
+    val bytes = card.length()
+    return when {
+        hasNoSpareBytes(bytes) && (!ps2 || clusters(card) * 1024 == bytes) -> if (readWithoutSpareBytes(kept)) kept else "$name.bin"
+        bytes == 128L * 1024 && !ps2 && (ending == "mcr" || ending == "mcd") -> kept
+        else -> if (ps2) picked else "$picked.ps2"
+    }
+}
+
+/** How many clusters, of 1 KB, the PS2 card [card] says it has. */
+private fun clusters(card: File): Long = DataInputStream(card.inputStream()).use {
+    it.skipBytes(0x30)
+    Integer.reverseBytes(it.readInt()).toLong()
+}
+
+/** An imported card's [name], and the [file] it is in. [taken]: that is another card of its name, and the import was left out. */
+internal class PlacedCard(val name: String, val file: File, val taken: Boolean)
+
+/**
+ * Copies the card in [input], picked as [picked], into [directory]. A card of its name stays as it is: the import is left
+ * out, or gets a new name with [keepBoth]. It has a name of no card until all of it is there.
+ */
+internal fun placeCard(directory: File, picked: String, input: InputStream, keepBoth: Boolean): PlacedCard {
+    directory.mkdirs()
+    val copy = File(directory, ".import.part")
+    try {
+        copy.outputStream().use(input::copyTo)
+        val name = importedName(picked, copy)
+        // Replacing a card keeps its name, so one the core reads another way (CARD.MC2) is not a card to replace.
+        val existing = directory.listFiles().orEmpty().firstOrNull {
+            it.isFile && it.name.equals(name, true) && readWithoutSpareBytes(it.name) == readWithoutSpareBytes(name)
+        }
+        if (existing != null && !keepBoth) return PlacedCard(name, existing, taken = true)
+        val target = uniqueFile(directory, name)
+        check(copy.length() > 0L && copy.renameTo(target)) { "Unable to import $picked." }
+        return PlacedCard(name, target, taken = false)
+    } finally {
+        copy.delete()
+    }
+}
+
+/** [name] in [directory], or "name-2", "name-3"... when it is taken. Compared ignoring case, as the
+ *  shared storage compares names, so an import never sits beside a card differing only in case. */
+private fun uniqueFile(directory: File, name: String): File {
+    directory.mkdirs()
+    val taken = directory.list().orEmpty().map { it.lowercase(java.util.Locale.ROOT) }.toSet()
+    val base = name.substringBeforeLast('.', name)
+    val extension = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+    var target = File(directory, name)
+    var index = 2
+    while (target.name.lowercase(java.util.Locale.ROOT) in taken) target = File(directory, "$base-$index$extension").also { index++ }
+    return target
+}
+
+/** The serial that slot 1 of [game] goes by ([com.armsx2.config.Settings.hasOwnCard]): while it runs the one it
+ *  started with, which is none when another app started it, else the one its next start has. */
+private fun cardSerial(game: GameInfo): String? {
+    val runs = MainActivityRuntime.eState.value != EmuState.STOPPED &&
+        MainActivityRuntime.currentGame.value?.settingsKey == game.settingsKey
+    return if (runs) MainActivityRuntime.cardSerial else game.serial
+}
+
+/** The card in [slot] of [game], or null when that slot is empty. */
+internal fun cardInSlot(game: GameInfo, slot: Int): String? {
+    val system = runCatching { ConfigStore.resolveForGame(game.settingsKey).withOwnCard(cardSerial(game)) }.getOrNull()?.system ?: return null
+    return if (slot == 1) system.memoryCardSlot1Filename.takeIf { system.memoryCardSlot1Enabled }
+    else system.memoryCardSlot2Filename.takeIf { system.memoryCardSlot2Enabled }
+}
+
+/** The games the card [name] is for, by the keys of their settings: the ones it was assigned to, and the one it is
+ *  the own card of, which only its name says. */
+internal fun gamesWithCard(name: String): List<String> {
+    val assigned = ConfigStore.allOverrides().filterValues { overrides ->
+        name.equals(overrides.optString("memoryCardSlot1Filename"), true) ||
+            name.equals(overrides.optString("memoryCardSlot2Filename"), true)
+    }.keys
+    val own = OWN_CARD.matchEntire(name.uppercase())?.groupValues?.get(1)
+        ?.takeIf { serial -> ConfigStore.resolveForGame(serial).hasOwnCard(serial) }
+    return (assigned + listOfNotNull(own)).sorted()
+}
+
+private val OWN_CARD = Regex("""([A-Z]{4}-\d{5})\.PS2""")
+
+/** What to say when [game] goes on with its own card in [slot] whatever was chosen for it, else null. */
+internal fun ownCardStays(game: GameInfo, slot: Int): String? {
+    val serial = cardSerial(game)
+    return if (slot == 1 && ConfigStore.resolveForGame(game.settingsKey).hasOwnCard(serial))
+        I18n.get("memcard.ownCard").format("$serial.ps2")
+    else null
+}
+
 class MemoryCardViewModel(application: Application) : AndroidViewModel(application) {
     var state = androidx.compose.runtime.mutableStateOf(MemoryCardUiState())
         private set
@@ -47,7 +179,7 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
         val cards = cardDirectory().apply { mkdirs() }
             .listFiles()
             .orEmpty()
-            .filter { it.isDirectory || it.extension.equals("ps2", true) }
+            .filter(::isCard)
             .map { file ->
                 MemoryCardItem(
                     file = file,
@@ -114,32 +246,27 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
-        val requested = if (name.endsWith(".ps2", true)) name else "$name.ps2"
-        val existing = cardDirectory().listFiles().orEmpty().firstOrNull { it.isFile && it.name.equals(requested, true) }
-        if (existing != null) {
-            state.value = state.value.copy(clash = ImportClash(uri, requested, existing, canReplace = !NativeApp.hasActiveVM()))
-            return
-        }
-        importAs(uri, requested)
+        importCard(uri, name, keepBoth = false)
     }
 
-    private fun importAs(uri: Uri, requested: String) {
-        val context = getApplication<Application>()
-        val target = uniqueFile(cardDirectory(), requested)
-        val success = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use(input::copyTo) }
-                ?: error("Unable to read the selected file.")
-            target.length() > 0L && NativeApp.isMemoryCard(target.name)
-        }.getOrDefault(false)
-        if (!success) target.delete()
-        state.value = if (success) state.value.copy(imported = ImportedCard(target, replaced = false)) else state.value.copy(error = "Memory card import failed.")
+    private fun importCard(uri: Uri, name: String, keepBoth: Boolean) {
+        val placed = runCatching {
+            getApplication<Application>().contentResolver.openInputStream(uri)?.use { placeCard(cardDirectory(), name, it, keepBoth) }
+        }.getOrNull()
+        if (placed != null && placed.taken) {
+            state.value = state.value.copy(clash = ImportClash(uri, placed.name, placed.file, canReplace = !NativeApp.hasActiveVM()))
+            return
+        }
+        val card = placed?.file?.takeIf { runCatching { NativeApp.isMemoryCard(it.name) }.getOrDefault(false) }
+        if (card == null) placed?.file?.delete()
+        state.value = if (card != null) state.value.copy(imported = ImportedCard(card, replaced = false)) else state.value.copy(error = "Memory card import failed.")
         refresh()
     }
 
     /** [clash]'s card beside the one of its name, under a new name. */
     fun keepBoth(clash: ImportClash) {
         state.value = state.value.copy(clash = null)
-        importAs(clash.uri, clash.name)
+        importCard(clash.uri, clash.name, keepBoth = true)
     }
 
     fun dismissClash() {
@@ -173,21 +300,21 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** Put the card an import just added in [slot]: for the game [serial] when the screen is for one, else for every game. */
-    fun useImported(card: ImportedCard, slot: Int, serial: String?) {
+    /** Put the card an import just added in [slot]: for [game] when the screen is for one, else for every game. */
+    fun useImported(card: ImportedCard, slot: Int, game: GameInfo?) {
         state.value = state.value.copy(imported = null)
         val item = state.value.cards.firstOrNull { it.file.name == card.file.name }
             ?: MemoryCardItem(card.file, slot1 = false, slot2 = false, size = card.file.length())
-        if (serial != null) assignToGame(serial, slot, item) else assign(slot, item)
+        if (game?.settingsKey != null) assignToGame(game, slot, item) else assign(slot, item)
     }
 
     fun dismissImported() {
         state.value = state.value.copy(imported = null)
     }
 
-    /** Whether Slot 1 or 2 has the card named [name]: the game [serial]'s slots when there is one, else every game's. */
-    fun inUse(name: String, serial: String?): Boolean {
-        if (serial != null) return (1..2).any { perGameCard(serial, it).equals(name, true) }
+    /** Whether Slot 1 or 2 has the card named [name]: [game]'s slots when there is one, else every game's. */
+    fun inUse(name: String, game: GameInfo?): Boolean {
+        if (game?.settingsKey != null) return (1..2).any { cardInSlot(game, it).equals(name, true) }
         val system = ConfigStore.loadGlobal().system
         return (system.memoryCardSlot1Enabled && system.memoryCardSlot1Filename.equals(name, true)) ||
             (system.memoryCardSlot2Enabled && system.memoryCardSlot2Filename.equals(name, true))
@@ -346,17 +473,19 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
      * already resolves and applies this at every boot, so no native call is needed —
      * it takes effect the next time the game starts.
      */
-    fun assignToGame(serial: String, slot: Int, item: MemoryCardItem) {
+    fun assignToGame(game: GameInfo, slot: Int, item: MemoryCardItem) {
+        val serial = game.settingsKey ?: return
         val ok = runCatching {
             val overrides = ConfigStore.loadOverrides(serial) ?: org.json.JSONObject()
             overrides.put("memoryCardSlot${slot}Enabled", true)
             overrides.put("memoryCardSlot${slot}Filename", item.file.name)
             ConfigStore.saveOverrides(serial, overrides)
         }.getOrDefault(false)
-        state.value = if (ok) {
-            state.value.copy(message = "${item.file.name} set for this game (slot $slot). Restart the game to apply.")
-        } else {
-            state.value.copy(error = "Unable to set a per-game card.")
+        val stays = ownCardStays(game, slot)
+        state.value = when {
+            !ok -> state.value.copy(error = "Unable to set a per-game card.")
+            stays != null -> state.value.copy(error = stays)
+            else -> state.value.copy(message = "${item.file.name} set for this game (slot $slot). Restart the game to apply.")
         }
         refresh()
     }
@@ -364,30 +493,21 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
     /**
      * Drop this game's per-game card for [slot] so it falls back to the global choice.
      */
-    fun clearGameCard(serial: String, slot: Int) {
+    fun clearGameCard(game: GameInfo, slot: Int) {
+        val serial = game.settingsKey ?: return
         val ok = runCatching {
             val overrides = ConfigStore.loadOverrides(serial) ?: org.json.JSONObject()
             overrides.remove("memoryCardSlot${slot}Enabled")
             overrides.remove("memoryCardSlot${slot}Filename")
             ConfigStore.saveOverrides(serial, overrides)
         }.getOrDefault(false)
-        state.value = if (ok) {
-            state.value.copy(message = "Slot $slot follows the global card again. Restart the game to apply.")
-        } else {
-            state.value.copy(error = "Unable to clear the per-game card.")
+        val stays = ownCardStays(game, slot)
+        state.value = when {
+            !ok -> state.value.copy(error = "Unable to clear the per-game card.")
+            stays != null -> state.value.copy(error = stays)
+            else -> state.value.copy(message = "Slot $slot follows the global card again. Restart the game to apply.")
         }
         refresh()
-    }
-
-    /** The card filename this game currently resolves to (for the "in use" chip). */
-    fun perGameCard(serial: String?, slot: Int): String? {
-        serial ?: return null
-        val resolved = runCatching { ConfigStore.resolveForGame(serial) }.getOrNull() ?: return null
-        return if (slot == 1) {
-            resolved.system.memoryCardSlot1Filename.takeIf { resolved.system.memoryCardSlot1Enabled }
-        } else {
-            resolved.system.memoryCardSlot2Filename.takeIf { resolved.system.memoryCardSlot2Enabled }
-        }
     }
 
     fun deletionBlockReason(item: MemoryCardItem): String? {
@@ -397,10 +517,7 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
         val global = ConfigStore.loadGlobal().system
         if (name.equals(global.memoryCardSlot1Filename, true) || name.equals(global.memoryCardSlot2Filename, true))
             return I18n.get("library.cardAssignedGlobal")
-        val assigned = ConfigStore.allOverrides().filterValues { overrides ->
-            name.equals(overrides.optString("memoryCardSlot1Filename"), true) ||
-                name.equals(overrides.optString("memoryCardSlot2Filename"), true)
-        }.keys.sorted()
+        val assigned = gamesWithCard(name)
         if (assigned.isNotEmpty())
             return I18n.get("library.cardAssignedGames").format(assigned.joinToString(", "))
         if (item.file.canonicalFile != File(cardDirectory().canonicalFile, item.file.name))
@@ -427,9 +544,18 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    /** Whether [card] can be copied now; if not, says why. The screens ask before the player picks a place for an
+     *  export, as picking one makes the file there. */
+    fun canCopy(card: File): Boolean {
+        val reason = copyBlockReason(card) ?: return true
+        state.value = state.value.copy(error = reason)
+        return false
+    }
+
     /** Copy a (file) memory card out to a user-chosen SAF location for backup / moving to another
      *  device. Folder cards aren't a single file, so the UI only offers Export for file cards. */
     fun export(src: File, uri: Uri) {
+        if (!canCopy(src)) return
         val ok = runCatching {
             getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                 src.inputStream().use { it.copyTo(out) }
@@ -451,6 +577,7 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
             state.value = state.value.copy(error = "Stop the game before backing up a memory card.")
             return
         }
+        if (!canCopy(card)) return
         when (MemoryCardBackup.verify(card)) {
             MemoryCardBackup.Health.MISSING ->
                 state.value = state.value.copy(error = "${card.name} is not there to back up.")
@@ -508,19 +635,6 @@ class MemoryCardViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun cardDirectory(): File = File(MainActivityRuntime.assetCopyRoot(getApplication()), "memcards")
-
-    /** [name] in [directory], or "name-2", "name-3"... when it is taken. Compared ignoring case, as the
-     *  shared storage compares names, so an import never sits beside a card differing only in case. */
-    private fun uniqueFile(directory: File, name: String): File {
-        directory.mkdirs()
-        val taken = directory.list().orEmpty().map { it.lowercase(java.util.Locale.ROOT) }.toSet()
-        val base = name.substringBeforeLast('.', name)
-        val extension = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
-        var target = File(directory, name)
-        var index = 2
-        while (target.name.lowercase(java.util.Locale.ROOT) in taken) target = File(directory, "$base-$index$extension").also { index++ }
-        return target
-    }
 
     private fun directorySize(directory: File): Long = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
 }

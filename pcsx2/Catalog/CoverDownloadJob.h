@@ -22,7 +22,7 @@
 //  * A 403 or 429 stops the run and starts a back-off that is also kept on disk, so the next
 //    launch does not walk straight back into the rate limit.
 //  * Several transport errors or 5xx replies in a row end the run (offline, DNS down) without
-//    recording misses.
+//    recording misses. So do covers that arrive and cannot be saved.
 //  * Cancellation is checked between games and inside the transfer.
 
 #include "Catalog/CancelToken.h"
@@ -90,8 +90,8 @@ namespace Catalog
 	};
 
 	/// Which cover files the downloader wrote, kept beside them in <covers_dir>/downloaded.json as file
-	/// name -> SHA-256 of the bytes written, or "" for a cover the player chose. The UI writes it too
-	/// while a job runs, so every call reads the file again. Safe to use from any thread.
+	/// name in lower case -> SHA-256 of the bytes written, or "" for a cover the player chose. The UI
+	/// writes it too while a job runs, so every call reads the file again. Safe to use from any thread.
 	class CoverRecord
 	{
 	public:
@@ -99,7 +99,8 @@ namespace Catalog
 
 		explicit CoverRecord(std::string covers_dir);
 
-		/// Whose the existing cover `path` of the game `serial` is. A file that cannot be read is the player's.
+		/// Whose the existing cover `path` of the game `serial` is. A cover that is in the record and cannot be read
+		/// is the player's.
 		CoverOwner OwnerOf(const std::string& serial, const std::string& path) const;
 
 		/// Notes that the downloader wrote `bytes` to `path`, a file in the covers folder.
@@ -107,6 +108,10 @@ namespace Catalog
 
 		/// Notes that the player chose the cover at `path`, a file in the covers folder.
 		bool SetPlayers(const std::string& path);
+
+		/// Copies the picture `source` to `path`, a file in the covers folder, and notes that the player chose it.
+		/// When that fails (false), the cover that was at `path` stays. `source` may be `path` itself.
+		bool CopyPlayers(const std::string& source, const std::string& path);
 
 	private:
 		std::map<std::string, std::string> Load() const;
@@ -154,6 +159,7 @@ namespace Catalog
 		RateLimited, ///< A 403 or 429 arrived; a back-off was recorded.
 		BackedOff, ///< A back-off from an earlier run is still running; nothing was requested.
 		NetworkDown, ///< Too many transport errors or server errors in a row.
+		DiskError, ///< Covers arrived and could not be saved: too many in a row, or the run saved none.
 	};
 
 	struct CoverJobSummary
@@ -164,7 +170,7 @@ namespace Catalog
 		u32 already_had_cover = 0; ///< has_cover said yes (before or after the download). Not for `force`.
 		u32 skipped_known_miss = 0; ///< Every URL was in the miss cache; no request made.
 		u32 missed = 0; ///< Asked, and every URL answered 404 or sent no image.
-		u32 failed = 0; ///< Transport or server errors; not remembered, retried next run.
+		u32 failed = 0; ///< Transport, server or disk errors; not remembered, retried next run.
 		u32 kept_own = 0; ///< With `force`: games that keep the cover the player chose. Not all are in `total`.
 		u32 requests = 0;
 	};
@@ -200,7 +206,7 @@ namespace Catalog
 		/// A body larger than this is not a cover. Real ones are under 1 MB.
 		size_t max_cover_bytes = 16 * 1024 * 1024;
 
-		/// This many failed games in a row (no answer from the server) end the run.
+		/// This many failed games in a row (no answer from the server, or a cover that cannot be saved) end the run.
 		u32 max_consecutive_failures = 3;
 
 		u32 connect_timeout_seconds = 10;

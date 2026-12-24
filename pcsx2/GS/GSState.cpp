@@ -38,19 +38,6 @@
 
 GSHWAutoFlushLevel GSState::GetAutoFlushLevel() const
 {
-	// Default follows the process renderer type, matching the historical global gate; the SW
-	// renderer overrides with the SW rule.
-	//
-	// The override is the point of making this virtual, and it is a deliberate behaviour
-	// change: the old gate asked GSIsHardwareRenderer(), which is a property of the process,
-	// so a hardware renderer running the SW engine as its fallback floor took the hardware
-	// key and the floor stopped matching the renderer above it on self-texturing draws.
-	// The level has to follow the engine that consumes the draws.
-	//
-	// The SW override never returns SpritesOnly, so a software run with the hardware key at
-	// SpritesOnly now arms the full auto-flush handlers where it used to arm the narrowed
-	// ones. That costs the staged vertex on non-sprite prims and nothing else:
-	// IsAutoFlushDraw still early-outs on those prims, so the draws are the same.
 	return GSIsHardwareRenderer() ?
 			   GSConfig.UserHacks_AutoFlush :
 			   (GSConfig.AutoFlushSW ? GSHWAutoFlushLevel::Enabled : GSHWAutoFlushLevel::Disabled);
@@ -251,8 +238,6 @@ GSVertexKernels::CullGrid GSState::ConfigCullGrid()
 GSState::GSState(GSBackQueue::Channel* shared_chan, bool is_front_parser)
 	: m_vt(this)
 {
-	// m_nativeres seems to be a hack. Unfortunately it impacts draw call number which make debug painful in the replayer.
-	// Let's keep it disabled to ease debug.
 	m_nativeres = GSConfig.UpscaleMultiplier == 1.0f;
 	SetCullGrid(ConfigCullGrid());
 	m_mipmap = GSConfig.Mipmap;
@@ -321,7 +306,7 @@ GSState::~GSState()
 	if (m_draw_index.buff)
 		_aligned_free(m_draw_index.buff);
 
-	// GV7-1c: every mode drains before teardown, so all pool nodes hold their
+	// The back thread is drained and stopped before teardown, so all pool nodes hold their
 	// own arrays here (records in flight would alias them otherwise). Only this
 	// object's own channel storage is freed — a front object pointing at the
 	// back's channel has empty arenas of its own.
@@ -561,8 +546,8 @@ void GSState::SetPrimHandlers()
 	m_fpGIFPackedRegHandlerSTQRGBAXYZF2[P] = &GSState::GIFPackedRegHandlerSTQRGBAXYZF2<P, auto_flush>; \
 	m_fpGIFPackedRegHandlerSTQRGBAXYZ2[P] = &GSState::GIFPackedRegHandlerSTQRGBAXYZ2<P, auto_flush>;
 
-// The stage-3c layouts, for the three prims the kernel carries. Everything else
-// keeps a null here and goes through Transfer's per-qword replay.
+// The layouts beyond the two contiguous triples, for the three prims the kernel
+// carries. Everything else keeps a null here and goes through Transfer's per-qword replay.
 #define SetHandlerLayout(P, auto_flush) \
 	m_fpGIFPackedRegHandlerLayout[GIF_REG_NOPSTQRGBAXYZF2 - 2][P] = \
 		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::NopTripleXYZF2, auto_flush>(); \
@@ -1585,30 +1570,6 @@ GSVideoMode GSState::GetVideoMode()
 	ASSUME(0); // unreachable
 }
 
-float GSState::GetTvRefreshRate()
-{
-	const GSVideoMode videomode = GetVideoMode();
-
-	//TODO: Check vertical frequencies for VESA video modes, old ones were untested.
-
-	switch (videomode)
-	{
-		case GSVideoMode::NTSC:
-		case GSVideoMode::SDTV_480P:
-			return (60 / 1.001f);
-		case GSVideoMode::PAL:
-			return 50;
-		case GSVideoMode::HDTV_720P:
-		case GSVideoMode::HDTV_1080I:
-			return 60;
-		default:
-			Console.Error("GS: Unknown video mode. Please report: https://github.com/ARMSX2/ARMSX2/issues");
-			return 0;
-	}
-
-	ASSUME(0); // unreachable
-}
-
 const char* GSState::GetFlushReasonString(GSFlushReason reason)
 {
 	switch (reason)
@@ -2320,8 +2281,8 @@ constexpr GSState::GIFPackedRegHandlerC GSState::LayoutHandlerOrNull()
 }
 
 // Whether the auto_flush instantiation of this prim's fused handler routes its
-// chunks between the kernel and the staged loop (stage 3b), or stays on the
-// staged loop outright. Every prim the kernel carries routes. For the triangle
+// chunks between the kernel and the staged loop, or stays on the staged loop
+// outright. Every prim the kernel carries routes. For the triangle
 // classes EarlyDetectShuffle is a constant false and the predicate is invariant
 // across a chunk. For sprites EarlyDetectShuffle reads the incoming vertex out
 // of m_v, so the routing asks the predicate without it (IsAutoFlushDrawImpl).
@@ -2385,8 +2346,7 @@ __noinline void GSState::KickPackedOneLegacy(const GIFPackedReg* RESTRICT rv, u6
 // The staged single kick, and a run of them. HandleAutoFlush reads the incoming
 // vertex out of m_v, so the auto_flush instantiations cannot use the direct kick:
 // they write m_v first and go through VertexKick. This is the arm the routing
-// falls back to -- the code that ran before stage 3b, in the order it ran -- and
-// it is what a chunk whose IsAutoFlushDraw is true runs, unchanged.
+// falls back to: it is what a chunk whose IsAutoFlushDraw is true runs.
 template <u32 prim, GSVertexKernels::PackedLayout layout>
 __fi void GSState::KickPackedOneStaged(const GIFPackedReg* RESTRICT rv)
 {
@@ -2636,7 +2596,7 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 			snapshot_done = true;
 		}
 
-		// The routing decision, once per chunk (stage 3b).
+		// The routing decision, once per chunk.
 		//
 		// HandleAutoFlush performs no store and no flush when IsAutoFlushDraw is
 		// false: every Flush(AUTOFLUSH) it can reach is inside that predicate's
@@ -2744,9 +2704,8 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZF2(const GIFPackedReg* RESTRICT r, u3
 	if constexpr (auto_flush && !KickRoutesAutoFlush<prim>())
 	{
 		// HandleAutoFlush reads the incoming vertex out of m_v, so the autoflush
-		// instantiations keep the staged-m_v path. Sprites and the prim types the
-		// kernel does not carry keep this loop verbatim: stage 3b routes only the
-		// triangle classes, and this arm must cost exactly what it cost before.
+		// instantiations keep the staged-m_v path for the prim types the kernel does
+		// not carry (KickRoutesAutoFlush).
 		const GIFPackedReg* RESTRICT r_end = r + size;
 		while (r < r_end)
 		{
@@ -2916,10 +2875,6 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZ2(const GIFPackedReg* RESTRICT r, u32
 	m_q = r[size - 3].STQ.Q; // remember the last one, STQ outputs this to the temp Q each time
 }
 
-void GSState::GIFPackedRegHandlerNOP(const GIFPackedReg* RESTRICT r, u32 size)
-{
-}
-
 // The latched Q a tag carrying an ST descriptor leaves behind.
 // GIFPackedRegHandlerSTQ applies two fix-ups on the way -- an integer +0.0
 // becomes FLT_MIN, so a negative zero passes through, and a NaN becomes
@@ -3056,19 +3011,16 @@ void GSState::GIFPackedRegHandlerLayout(const GIFPackedReg* RESTRICT r, u32 size
 
 		if constexpr (auto_flush && !KickRoutesAutoFlush<prim>())
 		{
-			// Sprites, at either autoflush level: HandleAutoFlush reads the
-			// incoming vertex out of m_v and its EarlyDetectShuffle is per-prim
-			// state, so the run stays on the staged loop. It still loses the
-			// per-qword dispatch and the two indirect handler calls a vertex,
-			// which is what stage 3c option (a) is.
+			// HandleAutoFlush reads the incoming vertex out of m_v, so a prim the
+			// kernel does not carry stays on the staged loop. It still loses the
+			// per-qword dispatch and the two indirect handler calls a vertex.
 			KickPackedStagedRun<prim, layout>(rest, n);
 		}
 		else
 		{
 			// The kernel only for the pairs the corpus enters it on. For the
 			// rest `kicked` is a compile-time false and this folds away to the
-			// per-vertex loop stage 3c found them on, which is what they run
-			// today anyway -- sprites never reach the kernel at all.
+			// per-vertex loop.
 			bool kicked = false;
 			if constexpr (LayoutUsesKernel<prim, layout>())
 			{
@@ -4287,8 +4239,8 @@ void GSState::FlushPrim()
 		PineDraw::FinishDraw();
 
 	// Front side: reset the buffer and rebuild the carry-over window. Inline this
-	// must run after the executor (Draw reads the buffer); with the pool handoff
-	// (GV7-1) it targets the fresh front buffer instead.
+	// must run after the executor (Draw reads the buffer); with the split on it
+	// targets the fresh front buffer the draw node was exchanged for.
 	m_index->tail = 0;
 	m_vertex->head = 0;
 
@@ -4334,8 +4286,8 @@ void GSState::ExecDrawRecord(const GSBackQueue::DrawRecord& rec)
 	// Install the record's state. Inline this re-writes exactly what FlushPrim
 	// captured moments ago (and FlushDraw keeps PRIM/m_draw_env/m_context aimed
 	// at m_prev_env around this call, so no re-aim is needed); on the back
-	// object (GV7-1) this becomes the real staging install, which also aims the
-	// draw pointers the way FlushDraw does today.
+	// object this is the real install, which also aims the draw pointers the way
+	// FlushDraw does.
 	//
 	// What the back thread reads from a draw record, and when: everything, here, before DrawRecordTail runs; nothing
 	// after (the slot is retired when this returns, and only rec.node outlives it, released after the tail). The two
@@ -4793,6 +4745,8 @@ void GSState::Write(const u8* mem, int len)
 			rec.draw_serial = s_n;
 			rec.first_slice = true;
 
+			GSNoteTransfer(rec.blit, rec.rect);
+
 			// See FlushWrite: split front keeps its own count in step.
 			if (m_mem_target != this)
 				s_transfer_n++;
@@ -4892,26 +4846,9 @@ void GSState::Read(u8* mem, int len)
 	if (!m_tr.Update(w, h, bpp, len))
 		return;
 
-	const u64 draw = s_n;
-
-	if (draw != s_n)
-		DevCon.Warning("Warning! Possible incorrect data download");
-
-	// If it wraps memory, we need to break it up so we don't read out of bounds.
-	if ((m_tr.end + len) > m_mem.m_vmsize)
-	{
-		const int first_transfer = m_mem.m_vmsize - m_tr.end;
-		const int second_transfer = len - first_transfer;
-		memcpy(mem, &m_tr.buff[m_tr.end], first_transfer);
-		m_tr.end = 0;
-		memcpy(&mem[first_transfer], &m_tr.buff, second_transfer);
-		m_tr.end = second_transfer;
-	}
-	else
-	{
-		memcpy(mem, &m_tr.buff[m_tr.end], len);
-		m_tr.end += len;
-	}
+	// Update() holds the end of this read inside m_tr.total, which is at most the size of the buffer.
+	memcpy(mem, &m_tr.buff[m_tr.end], len);
+	m_tr.end += len;
 
 	if(m_tr.end >= m_tr.total)
 		m_env.TRXDIR.XDIR = 3;
@@ -4957,7 +4894,7 @@ void GSState::ExecMoveRecord(const GSBackQueue::MoveRecord& rec)
 {
 	// Install the record's registers and run the virtual Move chain (HW hack ->
 	// TC move -> software blit) unchanged. Inline this is a self-assignment; on
-	// the back object (GV7-1) it is the real record install.
+	// the back object it is the real record install.
 	m_env.BITBLTBUF = rec.blit;
 	m_env.TRXPOS = rec.pos;
 	m_env.TRXREG = rec.reg;
@@ -5056,7 +4993,7 @@ void GSState::SubmitPcrtcSync()
 void GSState::ExecPcrtcSyncRecord(const GSBackQueue::PcrtcSyncRecord& rec)
 {
 	// Inline this re-writes the digest it was captured from; on the back object
-	// (GV7-1) it refreshes the copy read by the Draw() heuristics and the Merge
+	// it refreshes the copy read by the Draw() heuristics and the Merge
 	// circuit. Merge's scanmask decrement stays back-side; the front mirrors it
 	// at enqueue once the copies are distinct.
 	std::memcpy(&PCRTCDisplays, &rec.displays, sizeof(PCRTCDisplays));
@@ -5143,7 +5080,7 @@ void GSState::ReadLocalMemoryUnsync(u8* mem, int qwc, GIFRegBITBLTBUF BITBLTBUF,
 {
 	// Deliberately does NOT drain the back queue. This runs on the EE thread, and
 	// the queue's empty-wait admits exactly one waiter — the MTGS thread, which is
-	// already using it (the lockstep tail of PushRecord, and InitReadFIFO servicing
+	// already using it (DrainBackQueue, for one in the InitReadFIFO that services
 	// the very AsyncReadFIFO packet this function queues). Two waiters and one of
 	// them never wakes: a hard hang in Release, where the assert inside
 	// WaitForEmpty is compiled out.
@@ -5194,20 +5131,9 @@ void GSState::ReadLocalMemoryUnsync(u8* mem, int qwc, GIFRegBITBLTBUF BITBLTBUF,
 		tb.start = tb.total;
 	}
 
-	if ((tb.end + len) > m_mem.m_vmsize)
-	{
-		const int masked_end = tb.end & 0x3FFFFF; // 4mb.
-		const int first_transfer = m_mem.m_vmsize - masked_end;
-		const int second_transfer = len - first_transfer;
-		memcpy(mem, &tb.buff[masked_end], first_transfer);
-		memcpy(&mem[first_transfer], &tb.buff, second_transfer);
-		tb.end += len;
-	}
-	else
-	{
-		memcpy(mem, &tb.buff[tb.end], len);
-		tb.end += len;
-	}
+	// Update() holds the end of this read inside tb.total, which is at most the size of the buffer.
+	memcpy(mem, &tb.buff[tb.end], len);
+	tb.end += len;
 }
 
 bool GSState::EnsureAsyncReadbackMemory()
@@ -5381,14 +5307,14 @@ void GSState::Transfer(const u8* mem, u32 size)
 						// EVERY packed tag, which is 16,427 a frame on xenosaga
 						// and 12,205 on rcuya-effects.
 						// Both titles regressed about 3% on the SD865 for it,
-						// and neither runs a single stage-3c layout.
+						// and neither runs a single one of the layouts beyond the first two.
 						//
 						// So the two types that carry essentially all of every
-						// title's traffic keep the shape they had before stage
-						// 3c: one compare, and the handler pointer loaded at an
-						// immediate offset from `this`. The stage-3c layouts sit
-						// behind a `type >= TYPE_NOPSTQRGBAXYZF2` test the
-						// common path never takes.
+						// title's traffic take one compare each, and the handler
+						// pointer is loaded at an immediate offset from `this`.
+						// The other layouts sit behind a
+						// `type >= TYPE_NOPSTQRGBAXYZF2` test the common path
+						// never takes.
 						if (path.type == GIFPath::TYPE_STQRGBAXYZF2) // majority of the vertices are formatted like this
 						{
 							(this->*m_fpGIFPackedRegHandlersC[GIF_REG_STQRGBAXYZF2])((GIFPackedReg*)mem, total);
@@ -5412,7 +5338,7 @@ void GSState::Transfer(const u8* mem, u32 size)
 						}
 						else
 						{
-							// Cold: TYPE_UNKNOWN, and the stage-3c layouts. A
+							// Cold: TYPE_UNKNOWN, and the other fused layouts. A
 							// null entry means SetTag recognised the layout but
 							// nothing fuses it for this prim, and the per-qword
 							// replay below is exact for it -- it is what the tag
@@ -7300,29 +7226,6 @@ __fi GSVector4 GSState::GetTexCoordsImpl(const GSVertex& v, float q)
 	}
 }
 
-template<bool fst>
-__fi GSVector4 GSState::GetTexCoordsImpl(const GSVertex& v)
-{
-	return GetTexCoordsImpl<fst>(v, v.RGBAQ.Q);
-}
-
-__fi GSVector4 GSState::GetTexCoords(const GSVertex& v, float q)
-{
-	if (PRIM->FST)
-	{
-		return GetTexCoordsImpl<true>(v, q);
-	}
-	else
-	{
-		return GetTexCoordsImpl<false>(v, q);
-	}
-}
-
-__fi GSVector4 GSState::GetTexCoords(const GSVertex& v)
-{
-	return GetTexCoords(v, v.RGBAQ.Q);
-}
-
 template<u32 primclass, bool tme, bool fst>
 bool GSState::GetQuadCornersImpl(const GSVertex* v, const u16* i, GSVertex& vout0, GSVertex& vout1)
 {
@@ -7401,22 +7304,7 @@ void GSState::GetQuadBBoxWindowImpl(const GSVertex& v0, const GSVertex& v1, GSVe
 	}
 }
 
-#define GEN_TMPL_SELECT_1(func, ...) \
-if (m_vt.m_primclass == GS_TRIANGLE_CLASS) \
-{ \
-	func<GS_TRIANGLE_CLASS>(__VA_ARGS__); \
-} \
-else if (m_vt.m_primclass == GS_SPRITE_CLASS) \
-{ \
-	func<GS_SPRITE_CLASS>(__VA_ARGS__); \
-} \
-else \
-{ \
-	pxFail("Wrong prim class."); \
-}
-
-
-#define GEN_TMPL_SELECT_2(func, ...) \
+#define GEN_TMPL_SELECT(func, ...) \
 if (m_vt.m_primclass == GS_TRIANGLE_CLASS) \
 { \
 	if (PRIM->TME) \
@@ -7460,22 +7348,16 @@ else \
 
 bool GSState::GetQuadCorners(const GSVertex* v, const u16* i, GSVertex& vout0, GSVertex& vout1)
 {
-	GEN_TMPL_SELECT_2(GetQuadCornersImpl, v, i, vout0, vout1);
+	GEN_TMPL_SELECT(GetQuadCornersImpl, v, i, vout0, vout1);
 	return false;
-}
-
-void GSState::GetQuadBBoxWindow(const GSVertex& v0, const GSVertex& v1, GSVector4& xyout)
-{
-	GEN_TMPL_SELECT_1(GetQuadBBoxWindowImpl, v0, v1, xyout);
 }
 
 void GSState::GetQuadBBoxWindow(const GSVertex& v0, const GSVertex& v1, GSVector4& xyout, GSVector4& texout, bool keep_tex_order)
 {
-	GEN_TMPL_SELECT_2(GetQuadBBoxWindowImpl, v0, v1, xyout, texout, keep_tex_order);
+	GEN_TMPL_SELECT(GetQuadBBoxWindowImpl, v0, v1, xyout, texout, keep_tex_order);
 }
 
-#undef GEN_TMPL_SELECT_2
-#undef GEN_TMPL_SELECT_1
+#undef GEN_TMPL_SELECT
 
 void GSState::GetQuadRasterizedPoints(GSVector4& xy, GSVector4& tex, bool keep_order)
 {
@@ -7523,12 +7405,6 @@ void GSState::GetQuadRasterizedPoints(GSVector4& xy, GSVector4& tex, bool keep_o
 	}
 }
 
-void GSState::GetQuadRasterizedPoints(GSVector4& xy, bool keep_order)
-{
-	GSVector4 tex_ignore;
-	GetQuadRasterizedPoints(xy, tex_ignore, keep_order);
-}
-
 __forceinline bool GSState::IsAutoFlushDraw(u32 prim, int& tex_layer)
 {
 	return IsAutoFlushDrawImpl<true>(prim, tex_layer);
@@ -7541,12 +7417,9 @@ __forceinline bool GSState::IsAutoFlushDraw(u32 prim, int& tex_layer)
 template <bool check_shuffle>
 __forceinline bool GSState::IsAutoFlushDrawImpl(u32 prim, int& tex_layer)
 {
-	// The engine's level, not the hardware key. A software run whose GameDB entry asks
-	// for SpritesOnly used to refuse the split for every non-sprite primitive here, while
-	// ResetHandlers had already armed the full handlers from the SW rule -- so Jak 3's
-	// shadow volume, one triangle fan texturing from the frame buffer it writes, called
-	// this 5,973 times in a frame and was refused every time. The console re-reads the
-	// buffer per primitive on that draw; see GetAutoFlushLevel.
+	// The level ResetHandlers armed the handlers from, and not the hardware setting: the software renderer splits
+	// every primitive that needs it, whatever that setting says. Jak 3's shadow volume is a triangle fan that
+	// textures from the frame buffer it writes, and the console reads the buffer again for each triangle.
 	if (!PRIM->TME || (m_autoflush_level == GSHWAutoFlushLevel::SpritesOnly && prim != GS_SPRITE))
 		return false;
 
@@ -7967,17 +7840,6 @@ __forceinline void GSState::HandleAutoFlush()
 	}
 }
 
-// Called once per vertex kick, so the common case (no recent buffer switch, or draw
-// buffering off) must stay inline — an out-of-line call here costs caller-saved spills
-// in every GIF vertex handler loop on top of the call itself.
-__fi bool GSState::CheckOverlapVerts(u32 n)
-{
-	if (!m_recent_buffer_switch || !GSConfig.UserHacks_DrawBuffering)
-		return false;
-
-	return CheckOverlapVertsSlow(n);
-}
-
 __noinline bool GSState::CheckOverlapVertsSlow(u32 n)
 {
 	if (((m_vertex->tail + 1) - m_vertex->head) == n)
@@ -8058,48 +7920,6 @@ __noinline bool GSState::CheckOverlapVertsSlow(u32 n)
 					return true;
 			}
 		}
-		
-		/*const GSVertex* v = &m_vertex->buff[0];
-
-		GSVector4i new_area = GSVector4i(m_v.XYZ.X - m_context->XYOFFSET.OFX, m_v.XYZ.Y - m_context->XYOFFSET.OFY).xyxy();
-		for (u32 i = 0; i < (n - 1); i++)
-		{
-			const int pos = m_index->buff[(m_index->tail - 1) - i];
-			GSVector2i pre_vert = GSVector2i(v[pos].XYZ.X - m_context->XYOFFSET.OFX, v[pos].XYZ.Y - m_context->XYOFFSET.OFY);
-			new_area.x = std::min(new_area.x, pre_vert.x);
-			new_area.z = std::max(new_area.z, pre_vert.x);
-			new_area.y = std::min(new_area.y, pre_vert.y);
-			new_area.w = std::max(new_area.w, pre_vert.y);
-		}
-		new_area = new_area.sra32<4>();
-
-		if (new_area.rintersect(temp_draw_rect).eq(new_area))
-		{
-			const int end_pos = m_index->tail - (n - 1);
-			//Need to check if it's already drawn at this vector with this setup, if it has, it means one of the other draws might be drawing over it, which is a bad time for us, so best check.
-			for (int j = 0; j < end_pos; j+=n)
-			{
-				if (v[m_index->buff[j]].XYZ.X == m_v.XYZ.X && v[m_index->buff[j]].XYZ.Y == m_v.XYZ.Y)
-				{
-					int min_point = std::max(j - 2, 0);
-					int match = 0;
-
-					for (int k = min_point; k < (min_point + 5); k++)
-					{
-						if (k == j)
-							continue;
-
-						if (v[m_index->buff[k]].XYZ.X == v[m_vertex->tail - 2].XYZ.X && v[m_index->buff[k]].XYZ.Y == v[m_vertex->tail - 2].XYZ.Y)
-							match |= 1;
-						if (v[m_index->buff[k]].XYZ.X == v[m_vertex->tail - 1].XYZ.X && v[m_index->buff[k]].XYZ.Y == v[m_vertex->tail - 1].XYZ.Y)
-							match |= 2;
-					}
-
-					if (match)
-						return true;
-				}
-			}
-		}*/
 	}
 	return false;
 }

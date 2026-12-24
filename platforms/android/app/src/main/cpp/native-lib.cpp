@@ -13,8 +13,10 @@
 #include "pcsx2/GS.h"
 #include "pcsx2/Counters.h"
 #include "pcsx2/Elfheader.h" // ElfObject, for the boot-ELF disc pairing
+#include "pcsx2/IopThread/IopThreadVm.h"
 #include "pcsx2/IopThread/OwnerAsserts.h"
 #include "pcsx2/VMManager.h"
+#include "pcsx2/Autosave.h"
 #include "pcsx2/DebugTools/PineSession.h"
 #include "pcsx2/DebugTools/PineMachine.h"
 #include "pcsx2/AutoTune/AutoTuneApplier.h" // per-game auto-tune record: read, reset, write back
@@ -32,6 +34,7 @@
 #include "PerformanceMetrics.h"
 #include "GameList.h"
 #include "GameDatabase.h"
+#include "GS/GSCacheFile.h"
 #include "GS/GSPerfMon.h"
 #include "GS/PanelRecord.h"
 #include "GS/PanelSync.h"
@@ -803,33 +806,21 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loginAchievements(JNIEnv *env, jclass clazz
     const std::string user = GetJavaString(env, p_user);
     const std::string pass = GetJavaString(env, p_pass);
     Error error;
-    bool ok = false;
-    // Live achievement clients require the CPU thread.
-    bool temporary_client = !Achievements::IsActive();
-    if (!temporary_client)
-    {
-        // Recheck on the CPU thread: a queued settings apply may have disabled achievements.
-        Host::RunOnCPUThread([user, pass, &error, &ok, &temporary_client]() {
-            temporary_client = !Achievements::IsActive();
-            if (!temporary_client)
-                ok = Achievements::Login(user.c_str(), pass.c_str(), &error);
-        }, /*block=*/true);
-    }
-    if (temporary_client)
-        ok = Achievements::Login(user.c_str(), pass.c_str(), &error);
-    if (!ok)
+    if (!Achievements::Login(user.c_str(), pass.c_str(), &error))
     {
         const std::string msg = error.GetDescription();
         return env->NewStringUTF(msg.empty() ? "Login failed." : msg.c_str());
     }
 
-    // Login wrote Username to BASE (in-memory, lost on restart) and Token
-    // to SECRETS (file-backed via INISettingsInterface — persists). Mirror
-    // Username INTO secrets.ini too so the next app launch can re-push it
-    // to BASE before Achievements::Initialize runs. Without this the user
-    // re-logs in every launch even though the token survives.
+    // Login wrote Username to BASE and Token to SECRETS, two files. Resetting
+    // the app's settings deletes BASE's only, so Username goes into SECRETS
+    // too: the next launch copies it back to BASE before
+    // Achievements::Initialize runs, and the player is still signed in.
     if (s_secrets_settings_interface)
     {
+        // The CPU thread reads the secrets with the other settings, and saves the score there when it has logged in.
+        const auto secrets_lock = Host::GetSecretsSettingsLock();
+        const auto settings_lock = Host::GetSettingsLock();
         s_secrets_settings_interface->SetStringValue("Achievements", "Username", user.c_str());
         s_secrets_settings_interface->Save();
     }
@@ -874,37 +865,6 @@ static void SaveBaseSettingsIfDirty()
         s_settings_interface->Save();
 }
 
-// Enable / disable RetroAchievements hardcore mode. Persists the hardcore
-// flag and applies it via VMManager::ApplySettings — the settings-diff path
-// in Achievements::UpdateSettings() applies a turn-OFF live (DisableHardcoreMode),
-// but a turn-ON on a running game is DEFERRED until the next system reset
-// (upstream design: hardcore can only engage from a clean boot). The Kotlin
-// side therefore resets the VM after calling this with `true`.
-//
-// CRITICAL: the INI key for hardcore is "ChallengeMode", NOT "HardcoreMode" —
-// Pcsx2Config maps the field via SettingsWrapBitBoolEx(HardcoreMode,
-// "ChallengeMode") and upstream FullscreenUI reads/writes "ChallengeMode".
-// Writing the wrong key meant ApplySettings never saw the change (the toggle
-// silently did nothing). We also Save() so the choice survives a process kill.
-extern "C"
-JNIEXPORT void JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_setHardcoreMode(JNIEnv *env, jclass clazz, jboolean enabled) {
-    Host::SetBaseBoolSettingValue("Achievements", "ChallengeMode", enabled == JNI_TRUE);
-    // This is the user driving the toggle, so it outranks whatever
-    // setAchievementsHostOverride stashed: drop the saved value so clearing the
-    // override later restores nothing and leaves this choice standing. Keeps
-    // hardcore under the user's own control while an override is active — the
-    // override only supplies the default.
-    Host::RemoveBaseSettingValue("Achievements", "HostOverrideSavedHardcore");
-    SaveBaseSettingsIfDirty();
-    // ApplySettings owns EmuConfig and resets the JIT caches, so it is the CPU thread's to run;
-    // see the assert at the top of VMManager::ApplySettings().
-    Host::RunOnCPUThread([]() {
-        if (VMManager::HasValidVM())
-            VMManager::ApplySettings();
-    });
-}
-
 // Returns the live hardcore-mode flag (rcheevos s_hardcore_mode), not the
 // persisted EmuConfig setting — they can transiently differ while a
 // hardcore-enable is waiting for the next boot.
@@ -912,16 +872,6 @@ extern "C"
 JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_isHardcoreMode(JNIEnv *env, jclass clazz) {
     return Achievements::IsHardcoreModeActive() ? JNI_TRUE : JNI_FALSE;
-}
-
-// Returns the PERSISTED hardcore setting (Achievements/ChallengeMode) — what will take
-// effect on the next game boot. Unlike isHardcoreMode() this is valid with NO game
-// running, so the global (home-screen) toggle can show and drive the setting directly
-// instead of reflecting the live rcheevos flag (which is always off with no game).
-extern "C"
-JNIEXPORT jboolean JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_isHardcorePersisted(JNIEnv *env, jclass clazz) {
-    return Host::GetBaseBoolSettingValue("Achievements", "ChallengeMode", false) ? JNI_TRUE : JNI_FALSE;
 }
 
 // Toggle one of the RetroAchievements presentation options (notifications,
@@ -1035,15 +985,10 @@ static void PersistAndApplyAchievementsHostChange() {
 // [Achievements] Host setting CreateClient reads, so the override survives a
 // cold start. An empty host is ignored (use the clear path instead).
 //
-// Hardcore is forced off for the duration. The receiver only accepts loopback
-// hosts, and what listens there in practice is an offline RA proxy, which
-// cannot honour a hardcore award: the unlock is rejected server-side and
-// rcheevos surfaces nothing, so the user loses achievements silently. The
-// user's own setting is stashed in HostOverrideSavedHardcore and put back by
-// clearAchievementsHostOverride, so this borrows the setting rather than
-// overwriting it. Turning hardcore back on by hand while the override is
-// active still works and still wins (see setHardcoreMode) — the dev-proxy
-// case keeps working, it just is not the default any more.
+// The core keeps hardcore off while the client talks to such a proxy (see
+// Achievements::IsHardcoreModeWanted) and the player's hardcore setting is
+// left alone. Once the override is cleared, a hardcore setting that is on
+// engages on the next boot, same as any other hardcore enable.
 //
 // Hardcore handling contributed by misantronic (PR #617).
 extern "C"
@@ -1054,18 +999,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setAchievementsHostOverride(JNIEnv *env, jc
         return;
 
     Host::SetBaseStringSettingValue("Achievements", "Host", host.c_str());
-
-    // Only stash on the first set: a re-broadcast of the same override (the
-    // pending-replay path in RetroAchievementsHostOverrideReceiver fires one on
-    // every cold start) must not overwrite the saved value with the forced-off
-    // one and lose the user's setting.
-    if (!Host::ContainsBaseSettingValue("Achievements", "HostOverrideSavedHardcore")) {
-        const bool hardcore = Host::GetBaseBoolSettingValue("Achievements", "ChallengeMode", false);
-        Host::SetBaseBoolSettingValue("Achievements", "HostOverrideSavedHardcore", hardcore);
-        if (hardcore)
-            Host::SetBaseBoolSettingValue("Achievements", "ChallengeMode", false);
-    }
-
     PersistAndApplyAchievementsHostChange();
 }
 
@@ -1073,18 +1006,6 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_clearAchievementsHostOverride(JNIEnv *env, jclass clazz) {
     Host::RemoveBaseSettingValue("Achievements", "Host");
-
-    // Give the user's hardcore setting back. Absent key = nothing was borrowed
-    // (no override was active, or the user set hardcore by hand while it was),
-    // in which case ChallengeMode is already what they want and must be left
-    // alone. A restored ON only engages on the next boot, same as any other
-    // hardcore enable.
-    if (Host::ContainsBaseSettingValue("Achievements", "HostOverrideSavedHardcore")) {
-        const bool saved = Host::GetBaseBoolSettingValue("Achievements", "HostOverrideSavedHardcore", false);
-        Host::RemoveBaseSettingValue("Achievements", "HostOverrideSavedHardcore");
-        Host::SetBaseBoolSettingValue("Achievements", "ChallengeMode", saved);
-    }
-
     PersistAndApplyAchievementsHostChange();
 }
 
@@ -1168,7 +1089,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setThermals(JNIEnv*, jclass, jfloat cpu, jf
 extern "C"
 JNIEXPORT jfloat JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_getVPS(JNIEnv*, jclass) {
-    return VMManager::HasValidVM() ? static_cast<jfloat>(PerformanceMetrics::GetInternalFPS()) : 0.0f;
+    return VMManager::HasValidVM() ? static_cast<jfloat>(PerformanceMetrics::GetFPS()) : 0.0f;
 }
 
 extern "C"
@@ -1353,8 +1274,13 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getPerfSnapshot(JNIEnv *env, jclass) {
     w.BeginObject();
     w.KeyBool("valid", valid);
     if (valid) {
-        w.KeyDouble("fps", PerformanceMetrics::GetFPS());
-        w.KeyDouble("vps", PerformanceMetrics::GetInternalFPS());
+        // The overlay's FPS (the game's own pictures, null where they cannot be counted) and VPS (the
+        // console's fields). Reports of 3.0.5 and older have the two the other way round.
+        if (PerformanceMetrics::IsInternalFPSValid())
+            w.KeyDouble("fps", PerformanceMetrics::GetInternalFPS());
+        else
+            w.KeyNull("fps");
+        w.KeyDouble("vps", PerformanceMetrics::GetFPS());
         w.KeyDouble("nominal_fps", VMManager::GetFrameRate());
         w.KeyDouble("speed_percent", PerformanceMetrics::GetSpeed());
         // Full speed while the panel lock runs the game at the panel's rate.
@@ -1406,71 +1332,22 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setPadVibration(JNIEnv *env, jclass clazz,
 }
 
 
-// Serializes pad input (applyPadButton, on the Android input thread) against the
-// co-op hot-plug rebuild (enablePad2's Pad::LoadConfig, on a background thread),
-// which reassigns s_controllers[] (make_unique). ScopedVMPause only parks the
-// CPU/MTGS/MTVU threads, NOT the input thread, so without this a P2-join could
-// use-after-free the controller being replaced. Uncontended on the input thread
-// (all input is serial on the UI thread) except for the brief enablePad2 window.
+// Guards the arcade board's controls (s_arcade_pad, s_arcade_remap and what they send to the board), which the
+// UI, a settings change and a game's start all work. The emulated pads and USB devices have a lock of their own
+// in the core.
 static std::mutex s_pad_mutex;
-
-// ---- USB device <- pad bridge -----------------------------------------------------------------
-//
-// Every emulated USB device (Buzz, Rock Band kit, Keyboardmania, BeatMania, GunCon 2, ...) takes its
-// buttons through InputManager BINDINGS, which on desktop are mapped to a keyboard or pad in the
-// bindings UI. Android has no such UI and no InputManager sources, so an attached device would sit
-// there inert.
-//
-// Bridge it instead of building a second binding editor: every InputBindingInfo carries a
-// generic_mapping (Cross, DPadUp, L1, ...), so on attach we build GenericInputBinding -> bind_index
-// for the device and forward each pad press to the matching bind. The player's existing controls —
-// physical pad, on-screen buttons, macros, everything that funnels through applyPadButton — drive
-// the USB device with no extra setup. A device whose binding has no generic mapping (Gametrak axes,
-// the printer) simply gets nothing, which is correct: there is no sensible pad button for it.
-static s32 s_usb_generic_binds[2][static_cast<size_t>(GenericInputBinding::Count)];
-
-static void RebuildUsbGenericBinds(u32 port) {
-    if (port > 1)
-        return;
-    for (size_t i = 0; i < static_cast<size_t>(GenericInputBinding::Count); i++)
-        s_usb_generic_binds[port][i] = -1;
-
-    auto lock = Host::GetSettingsLock();
-    SettingsInterface* si = Host::Internal::GetBaseSettingsLayer();
-    if (!si)
-        return;
-    const std::string dev = USB::GetConfigDevice(*si, port);
-    if (dev.empty() || dev == "None")
-        return;
-    const u32 subtype = USB::GetConfigSubType(*si, port, dev);
-    for (const InputBindingInfo& bi : USB::GetDeviceBindings(dev, subtype))
-    {
-        if (bi.generic_mapping == GenericInputBinding::Unknown)
-            continue;
-        // Buttons and half-axes only: a Pointer/Motor bind is not a pad button press.
-        if (bi.bind_type != InputBindingInfo::Type::Button &&
-            bi.bind_type != InputBindingInfo::Type::HalfAxis)
-        {
-            continue;
-        }
-        s_usb_generic_binds[port][static_cast<size_t>(bi.generic_mapping)] = static_cast<s32>(bi.bind_index);
-    }
-    Console.WriteLnFmt("@@ANDROID_USB@@ bridged '{}' subtype={} on port {}", dev, subtype, port + 1);
-}
 
 // Plug the devices the settings name for both ports into a running game, and unplug what they no
 // longer name, the way desktop's ApplySettings does when a port changes (USB::CheckForConfigChanges).
 //
-// On the CPU thread, where the IOP polls these devices. s_pad_mutex keeps the input thread from
-// pressing a button on a device while it is being swapped out: every SetDeviceBindValue caller
-// takes it. EmuConfig.USB is reloaded HERE and nowhere earlier, because CheckForConfigChanges only
-// swaps a port whose config differs from the running one. Writing the new type into EmuConfig
-// ahead of this, as the picker used to, left nothing to compare, so the device never came up.
+// On the CPU thread, with the IOP thread stopped, which runs these devices. The core keeps the input
+// thread out of a device while it is swapped out. EmuConfig.USB is reloaded HERE and nowhere earlier,
+// because CheckForConfigChanges only swaps a port whose config differs from the running one: with the
+// new type already in EmuConfig there is nothing to compare, and the device never comes up.
 static void ApplyUsbPortsToRunningVM() {
     Host::RunOnCPUThread([]() {
         if (!VMManager::HasValidVM())
             return;
-        std::lock_guard<std::mutex> lk(s_pad_mutex);
         const Pcsx2Config old_config(EmuConfig);
         {
             auto lock = Host::GetSettingsLock();
@@ -1481,6 +1358,7 @@ static void ApplyUsbPortsToRunningVM() {
         // change; the commit that follows it refreshes the unchanged devices already.
         if (EmuConfig.USB == old_config.USB)
             return;
+        IopThread::VmHold iop_hold;
         USB::CheckForConfigChanges(old_config);
         for (u32 port = 0; port < USB::NUM_PORTS; port++)
         {
@@ -1937,20 +1815,15 @@ static void applyPadButton(u32 port, jint p_key, jint p_range, jboolean p_keyPre
     // release when it first composes in the library) — the pads don't exist yet, so drop it.
     if (!VMManager::HasValidVM())
         return;
-    // Held for the USB mirror too, not only the pad: a settings change can swap the USB device
-    // out from under it (ApplyUsbPortsToRunningVM).
-    std::lock_guard<std::mutex> lk(s_pad_mutex);
-    // Mirror to an attached USB device when this button has a generic equivalent (see
-    // RebuildUsbGenericBinds). Harmless when nothing is attached — the table is all -1.
+    // Work an attached USB device (Buzz, Rock Band kit, GunCon 2, ...) with the button too. Desktop maps the
+    // device's own controls to a keyboard or pad in its bindings UI. Android has no such UI, but the core knows
+    // which controller button each control stands for, so the player's pad, touch buttons and macros drive the
+    // device with no extra setup.
     if (port <= 1)
     {
         const GenericInputBinding generic = PadKeyToGeneric(p_key);
         if (generic != GenericInputBinding::Unknown)
-        {
-            const s32 bind = s_usb_generic_binds[port][static_cast<size_t>(generic)];
-            if (bind >= 0)
-                USB::SetDeviceBindValue(port, static_cast<u32>(bind), state);
-        }
+            USB::SetDeviceButtonValue(port, generic, state);
     }
 
     // An arcade board's controls (see ArcadePadEvent). A cabinet's players are on its JVS board and
@@ -1958,6 +1831,7 @@ static void applyPadButton(u32 port, jint p_key, jint p_range, jboolean p_keyPre
     // sending it to the emulated DualShock 2 gave the game a second input the real board never has.
     if (Arcade::IsActive())
     {
+        std::lock_guard<std::mutex> lk(s_pad_mutex);
         ArcadePadEvent(port, p_key, state);
         return;
     }
@@ -2302,6 +2176,8 @@ struct AndroidPauseState {
     bool user = false;
     bool owns_pause = false;
     bool suppress_audio = false;
+    // The player stays in the game while a scope holds it: what is tapped then is for the game.
+    bool keep_taps = false;
 
     constexpr bool Held(bool backgrounded) const { return user || backgrounded || scopes != 0; }
     constexpr bool CanResume(bool backgrounded, bool debugger) const
@@ -2353,11 +2229,11 @@ static void RequestUserPause()
 
 }
 
-static void ResumeAndroidVMIfFree()
+static void ResumeAndroidVMIfFree(bool keep_taps = false)
 {
     if (!s_stop_requested.load() && VMManager::GetState() == VMState::Paused &&
         s_android_pause.CanResume(s_app_backgrounded.load(), PineDebug::OwnsPause()))
-        VMManager::SetPaused(false);
+        VMManager::SetPaused(false, keep_taps);
 }
 
 static void ReleaseScopedPause(bool leave_paused)
@@ -2367,7 +2243,7 @@ static void ReleaseScopedPause(bool leave_paused)
         s_android_pause.user = true;
     if (--s_android_pause.scopes != 0)
         return;
-    ResumeAndroidVMIfFree();
+    ResumeAndroidVMIfFree(std::exchange(s_android_pause.keep_taps, false));
     if (s_android_pause.suppress_audio)
     {
         s_android_pause.suppress_audio = false;
@@ -2632,12 +2508,10 @@ Java_kr_co_iefriends_pcsx2_NativeApp_enablePad2(JNIEnv *env, jclass clazz) {
     // Pad::LoadConfig rebuilds the pads (with eject ticks so the running game detects
     // the insertion).
     //
-    // Threading: Pad::LoadConfig reassigns s_controllers[] (make_unique) and is read
-    // by BOTH the EE/SIO (CPU) thread AND the Android input thread. ScopedVMPause
-    // parks the CPU/MTGS/MTVU side; s_pad_mutex serializes the input side (applyPadButton).
-    // Both are required to avoid a use-after-free on the replaced controller. Runs on a
-    // background thread (see Main.onPlayer2Joined) so the input thread isn't blocked by
-    // the up-to-3s park wait.
+    // Threading: Pad::LoadConfig replaces pads that the CPU and IOP threads use, which
+    // ScopedVMPause parks. The core keeps the input thread out of a pad while it is replaced.
+    // Runs on a background thread (see Main.onPlayer2Joined) so the input thread isn't
+    // blocked by the up-to-3s park wait.
     if (!VMManager::HasValidVM())
         return;
     if (EmuConfig.Pad.Ports[1].Type == Pad::ControllerType::DualShock2)
@@ -2653,9 +2527,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_enablePad2(JNIEnv *env, jclass clazz) {
     Host::SetBaseFloatSettingValue("Pad2", "AxisScale", 1.33f);      // PCSX2 default
     Host::SetBaseFloatSettingValue("Pad2", "ButtonDeadzone", 0.0f);
     {
-        std::lock_guard<std::mutex> lk(s_pad_mutex);
-        // Held across the reload, as setMultitap does: pad mutex first, then the settings lock, the
-        // order ApplyUsbPortsToRunningVM takes them in.
+        // Held across the reload, as setMultitap does.
         auto settings_lock = Host::GetSettingsLock();
         EmuConfig.Pad.Ports[1].Type = Pad::ControllerType::DualShock2;
         Pad::LoadConfig(*Host::GetSettingsInterface());
@@ -2671,9 +2543,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_enablePad2(JNIEnv *env, jclass clazz) {
 // live when BOTH the flag is set AND Ports[slot].Type == DualShock2 (Pad::LoadConfig
 // forces NotConnected otherwise). Sio2 reads the multitap flag + Pad::GetPad(port,slot)
 // live every poll, so no SIO re-init is needed — Pad::LoadConfig sends eject ticks and
-// the running game re-detects. Threading: ScopedVMPause parks the CPU/MTGS/MTVU side and
-// s_pad_mutex serializes the input thread against the s_controllers[] rebuild. MUST be
-// called off the UI thread (the park can take up to 3s).
+// the running game re-detects. Threading: as in enablePad2. MUST be called off the UI thread
+// (the park can take up to 3s).
 extern "C" JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_setMultitap(JNIEnv *env, jclass clazz, jint p_port, jboolean p_enabled) {
     if (!VMManager::HasValidVM())
@@ -2700,10 +2571,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setMultitap(JNIEnv *env, jclass clazz, jint
         Host::SetBaseFloatSettingValue(section.c_str(), "ButtonDeadzone", 0.0f);
     }
     {
-        std::lock_guard<std::mutex> lk(s_pad_mutex);
         // Held across the reload, as VMManager::LoadSettings holds it, so a setting written from
-        // the UI meanwhile can't change the file under the read. Pad mutex first, then this: the
-        // order ApplyUsbPortsToRunningVM takes them in.
+        // the UI meanwhile can't change the file under the read.
         auto settings_lock = Host::GetSettingsLock();
         if (port == 0)
             EmuConfig.Pad.MultitapPort0_Enabled = enabled;
@@ -2748,6 +2617,11 @@ static std::vector<std::string> jStringArrayToVector(JNIEnv* env, jobjectArray a
 static std::string AndroidGameSettingsPathForSerial(const std::string& serial) {
     if (serial.empty())
         return {};
+    // An arcade game reads the file with CRC 0. One with another CRC may lie beside it, which nothing reads.
+    if (Arcade::IsGameId(serial)) {
+        const std::string path = VMManager::GetGameSettingsPath(serial, 0);
+        return FileSystem::FileExists(path.c_str()) ? path : std::string();
+    }
     FileSystem::FindResultsArray results;
     FileSystem::FindFiles(EmuFolders::GameSettings.c_str(),
         fmt::format("{}_*.ini", Path::SanitizeFileName(serial)).c_str(),
@@ -2955,7 +2829,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbSetDeviceType(JNIEnv* env, jclass, jint 
     Console.WriteLnFmt("@@ANDROID_USB@@ port={} type={} index={}", port + 1, type,
         USB::DeviceTypeNameToIndex(type));
     lock.unlock();
-    RebuildUsbGenericBinds(static_cast<u32>(port));
     // Into a running game now. Restart is still recommended, since many games only look for USB
     // devices at boot, but a game that watches the port sees the plug go in.
     ApplyUsbPortsToRunningVM();
@@ -3006,7 +2879,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbSetDeviceSubtype(JNIEnv* env, jclass, ji
     USB::SetConfigSubType(*si, static_cast<u32>(port), dev, static_cast<u32>(subtype));
     si->Save();
     lock.unlock();
-    RebuildUsbGenericBinds(static_cast<u32>(port));
     ApplyUsbPortsToRunningVM();
 }
 
@@ -3060,7 +2932,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbSetEyeToyCamera(JNIEnv* env, jclass, jin
     Host::RunOnCPUThread([]() {
         if (!VMManager::HasValidVM())
             return;
-        // No port changes device, so each device only reads its settings again.
+        // No port changes device, so each device only reads its settings again. The IOP thread runs
+        // the devices, so it is stopped meanwhile.
+        IopThread::VmHold iop_hold;
         const Pcsx2Config old_config(EmuConfig);
         USB::CheckForConfigChanges(old_config);
     });
@@ -3249,11 +3123,10 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbLightgunButton(JNIEnv*, jclass, jint por
                                                        jboolean pressed) {
     if (!VMManager::HasValidVM() || port < 0 || port > 1)
         return;
-    // Against a settings change swapping the device out (ApplyUsbPortsToRunningVM).
-    std::lock_guard<std::mutex> lk(s_pad_mutex);
     // An arcade board has no GunCon 2: the gun layer works its gun or touch panel (ArcadeGunButton).
     if (Arcade::IsActive())
     {
+        std::lock_guard<std::mutex> lk(s_pad_mutex);
         ArcadeGunButton(static_cast<u32>(port), bind, pressed == JNI_TRUE);
         return;
     }
@@ -4775,9 +4648,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_lsfgAvailability(JNIEnv *env, jclass clazz,
     // Lossless.dll yet" are the same greyed-out row otherwise, and only one of them is
     // something the user can do anything about.
     //
-    // The path is passed in rather than read from GSConfig because this is asked from the
-    // settings screen, where the pick may not have been committed yet — and on a device with
-    // no game running, where GSConfig holds whatever the last boot left behind.
+    // The path is passed in rather than read from GSConfig because the settings screen asks
+    // before the pick may have been committed, and with no game running, where GSConfig holds
+    // whatever the last boot left behind. RefreshRateVote.kt asks as well, during a game.
     const char *path = dll_path ? env->GetStringUTFChars(dll_path, nullptr) : nullptr;
     GSLsfg::SetDllPath(path ? std::string(path) : std::string());
     if (path)
@@ -4819,6 +4692,12 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_lsfgRetry(JNIEnv *env, jclass clazz) {
     GSLsfg::ForgetDeviceLost();
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_clearShaderCache(JNIEnv *env, jclass clazz) {
+    return EmuFolders::Cache.empty() ? 0 : static_cast<jint>(GSCacheFile::DeleteAll(EmuFolders::Cache));
 }
 
 extern "C"
@@ -5365,9 +5244,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getBundledPnachFiles(JNIEnv *env, jclass, j
 //
 // That file is always the NEWEST autosave. Up to five are kept ("Autosaves to keep"), so an autosave
 // written just before a death is not the only one: each new autosave moves the older ones a place
-// back, as `{serial} (CRC).autosave.N.p2s`, N = 2 to 5, oldest last.
-
-static constexpr int kAutosaveKeepMax = 5;
+// back, as `{serial} (CRC).autosave.N.p2s`, N = 2 to 5, oldest last (pcsx2/Autosave.h).
 
 // The running game's newest autosave file, "" when save states have no name.
 static std::string NewestAutosaveFileName()
@@ -5376,64 +5253,19 @@ static std::string NewestAutosaveFileName()
         VMManager::SAVESTATE_SLOT_AUTOSAVE);
 }
 
-// The [n]th newest autosave beside [newest]: 1 is the newest itself, 2 the one before it, and so on.
-static std::string AutosaveFileName(const std::string& newest, int n)
+// Whether the running game has a newest autosave. One that a run which was cut short left under another
+// name is put back by the listing.
+static bool HasNewestAutosave()
 {
-    if (n <= 1 || !newest.ends_with(".p2s"))
-        return newest;
-    return fmt::format("{}.{}.p2s", std::string_view(newest).substr(0, newest.size() - 4), n);
+    const std::vector<Autosave::Entry> autosaves = Autosave::ListForRunningGame();
+    return !autosaves.empty() && autosaves.front().index == 1;
 }
 
-// Makes room for a new autosave: every autosave moves a place older, so that [keep] remain once it
-// is written. The oldest is only set aside, as .drop, until then: FinishAutosaveRotation deletes it
-// after a save, or puts everything back after a failed one, so a failed autosave loses nothing.
-// Autosaves past [keep] (the setting lowered since) are deleted. True when anything moved.
-static bool RotateAutosaves(const std::string& newest, int keep)
-{
-    for (int n = keep + 1; n <= kAutosaveKeepMax; n++)
-    {
-        const std::string extra = AutosaveFileName(newest, n);
-        if (FileSystem::FileExists(extra.c_str()))
-            FileSystem::DeleteFilePath(extra.c_str());
-    }
-    if (keep <= 1 || !FileSystem::FileExists(newest.c_str()))
-        return false;
-    const std::string oldest = AutosaveFileName(newest, keep);
-    const std::string drop = oldest + ".drop";
-    if (FileSystem::FileExists(drop.c_str()))
-        FileSystem::DeleteFilePath(drop.c_str());
-    if (FileSystem::FileExists(oldest.c_str()))
-        FileSystem::RenamePath(oldest.c_str(), drop.c_str());
-    for (int n = keep - 1; n >= 2; n--)
-    {
-        const std::string from = AutosaveFileName(newest, n);
-        if (FileSystem::FileExists(from.c_str()))
-            FileSystem::RenamePath(from.c_str(), AutosaveFileName(newest, n + 1).c_str());
-    }
-    return FileSystem::RenamePath(newest.c_str(), AutosaveFileName(newest, 2).c_str());
-}
-
-static void FinishAutosaveRotation(const std::string& newest, int keep, bool saved)
-{
-    const std::string drop = AutosaveFileName(newest, keep) + ".drop";
-    if (saved)
-    {
-        if (FileSystem::FileExists(drop.c_str()))
-            FileSystem::DeleteFilePath(drop.c_str());
-        return;
-    }
-    // The save failed: everything back where it was, over whatever half-written file it left.
-    const std::string second = AutosaveFileName(newest, 2);
-    if (FileSystem::FileExists(second.c_str()))
-        FileSystem::RenamePath(second.c_str(), newest.c_str());
-    for (int n = 3; n <= keep; n++)
-    {
-        const std::string from = AutosaveFileName(newest, n);
-        if (FileSystem::FileExists(from.c_str()))
-            FileSystem::RenamePath(from.c_str(), AutosaveFileName(newest, n - 1).c_str());
-    }
-    if (FileSystem::FileExists(drop.c_str()))
-        FileSystem::RenamePath(drop.c_str(), AutosaveFileName(newest, keep).c_str());
+// Puts such autosaves back for every game in [p_folder]. The Save Manager reads the folder itself.
+extern "C"
+JNIEXPORT void JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_recoverAutosaves(JNIEnv *env, jclass clazz, jstring p_folder) {
+    Autosave::RecoverFolder(GetJavaString(env, p_folder));
 }
 
 extern "C"
@@ -5443,8 +5275,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_saveAutosaveState(JNIEnv *env, jclass clazz
         return false;
     if (!SaveStatesHaveName())
         return false;
-    // The core refuses a save while the game writes its memory card (VMManager rechecks); refused
-    // here first, so the older autosaves are not moved for a save that cannot happen.
+    // The core refuses a save while the game writes its memory card (Autosave rechecks); refused
+    // here first, so the game is not held for a save that cannot happen.
     if (MemcardBusy::IsBusy()) {
         Console.Error("saveAutosaveState: the memory card is busy, refusing to save");
         return false;
@@ -5454,29 +5286,19 @@ Java_kr_co_iefriends_pcsx2_NativeApp_saveAutosaveState(JNIEnv *env, jclass clazz
         Console.Error("saveAutosaveState: CPU thread failed to park, refusing to save");
         return false;
     }
-    const std::string newest = NewestAutosaveFileName();
-    if (newest.empty())
-        return false;
-    const int keep = std::clamp<int>(p_keep, 1, kAutosaveKeepMax);
-    const bool rotated = RotateAutosaves(newest, keep);
     // Marshalled for the same reason as saveStateToSlot: the park stops the EE, but the freeze
     // pushes to the single-producer MTGS ring, whose write position is owned by the CPU thread.
-    std::string save_error;
-    Host::RunOnCPUThread([&save_error]() {
-        // The VM can end while this waits in the queue (CloseCPUThreadQueue runs it then).
-        if (!VMManager::HasValidVM()) {
-            save_error = "VM shut down";
-            return;
-        }
-        VMManager::SaveStateToSlot(VMManager::SAVESTATE_SLOT_AUTOSAVE, /*zip_on_thread=*/false,
-            [&save_error](const std::string& error) { save_error = error; });
+    // The VM can end while this waits in the queue (CloseCPUThreadQueue runs it then), which is NoGame.
+    Autosave::SaveResult result = Autosave::SaveResult::NoGame;
+    std::string error;
+    Host::RunOnCPUThread([&result, &error, p_keep]() {
+        result = Autosave::SaveNow(p_keep, &error);
+        // To the player the game goes on during an autosave (isAutosaveHoldingGame).
+        s_android_pause.keep_taps = true;
     }, /*block=*/true);
-    if (!save_error.empty())
-        Console.Error("saveAutosaveState: %s", save_error.c_str());
-    const bool saved = save_error.empty() && FileSystem::FileExists(newest.c_str());
-    if (rotated)
-        FinishAutosaveRotation(newest, keep, saved);
-    return saved;
+    if (result != Autosave::SaveResult::Saved)
+        Console.Error("saveAutosaveState: result=%d %s", static_cast<int>(result), error.c_str());
+    return result == Autosave::SaveResult::Saved;
 }
 
 extern "C"
@@ -5491,11 +5313,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loadAutosaveState(JNIEnv *env, jclass clazz
     SetStateLoadError({});
     if (!VMManager::HasValidVM())
         return false;
-    const u32 _crc = VMManager::GetDiscCRC();
-    if (!SaveStatesHaveName())
-        return false;
-    if (!VMManager::HasSaveStateInSlot(VMManager::GetDiscSerial().c_str(), _crc,
-                                       VMManager::SAVESTATE_SLOT_AUTOSAVE))
+    if (!SaveStatesHaveName() || !HasNewestAutosave())
         return false;
     const ScopedVMPause pause_guard;
     if (!pause_guard.parked()) {
@@ -5539,13 +5357,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getPresentedFrameCount(JNIEnv *env, jclass 
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_hasAutosaveState(JNIEnv *env, jclass clazz) {
-    if (!VMManager::HasValidVM())
-        return false;
-    const u32 _crc = VMManager::GetDiscCRC();
-    if (!SaveStatesHaveName())
-        return false;
-    return VMManager::HasSaveStateInSlot(VMManager::GetDiscSerial().c_str(), _crc,
-                                         VMManager::SAVESTATE_SLOT_AUTOSAVE);
+    return VMManager::HasValidVM() && SaveStatesHaveName() && HasNewestAutosave();
 }
 
 extern "C"
@@ -5594,9 +5406,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getAutosaveImage(JNIEnv *env, jclass clazz)
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_getAutosavePathAt(JNIEnv *env, jclass clazz, jint p_n) {
-    if (p_n < 1 || p_n > kAutosaveKeepMax)
+    if (p_n < 1 || p_n > Autosave::KEEP_MAX)
         return nullptr;
-    const std::string filename = AutosaveFileName(NewestAutosaveFileName(), p_n);
+    const std::string filename = Autosave::FileNameAt(NewestAutosaveFileName(), p_n);
     if (filename.empty() || !FileSystem::FileExists(filename.c_str()))
         return nullptr;
     return env->NewStringUTF(filename.c_str());
@@ -5605,18 +5417,18 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getAutosavePathAt(JNIEnv *env, jclass clazz
 extern "C"
 JNIEXPORT jbyteArray JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_getAutosaveImageAt(JNIEnv *env, jclass clazz, jint p_n) {
-    if (p_n < 1 || p_n > kAutosaveKeepMax)
+    if (p_n < 1 || p_n > Autosave::KEEP_MAX)
         return nullptr;
-    return SaveStateScreenshotPng(env, AutosaveFileName(NewestAutosaveFileName(), p_n));
+    return SaveStateScreenshotPng(env, Autosave::FileNameAt(NewestAutosaveFileName(), p_n));
 }
 
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_loadAutosaveStateAt(JNIEnv *env, jclass clazz, jint p_n) {
     SetStateLoadError({});
-    if (!VMManager::HasValidVM() || !SaveStatesHaveName() || p_n < 1 || p_n > kAutosaveKeepMax)
+    if (!VMManager::HasValidVM() || !SaveStatesHaveName() || p_n < 1 || p_n > Autosave::KEEP_MAX)
         return false;
-    const std::string filename = AutosaveFileName(NewestAutosaveFileName(), p_n);
+    const std::string filename = Autosave::FileNameAt(NewestAutosaveFileName(), p_n);
     if (filename.empty() || !FileSystem::FileExists(filename.c_str()))
         return false;
     const ScopedVMPause pause_guard;
@@ -5646,7 +5458,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loadAutosaveStateAt(JNIEnv *env, jclass cla
 
 void Host::CommitBaseSettingChanges()
 {
-    // nothing to save, we're all in memory
+    SaveBaseSettingsIfDirty();
 }
 
 void Host::LoadSettings(SettingsInterface& si, std::unique_lock<std::mutex>& lock)
@@ -5925,8 +5737,11 @@ void Host::OnAchievementsLoginSuccess(const char* username, u32 points, u32 sc_p
     // normally reads the score) is null until a game WITH achievements loads — so before that the
     // library / in-game RA menu had no score to show and hid the points chip. Persist it beside
     // the token in secrets so it survives a restart; GetAchievementsAsJSON falls back to it.
+    // Runs on the thread that logs in and again on the CPU thread, when the running game's client has logged in.
     if (s_secrets_settings_interface)
     {
+        const auto secrets_lock = Host::GetSecretsSettingsLock();
+        const auto settings_lock = Host::GetSettingsLock();
         s_secrets_settings_interface->SetIntValue("Achievements", "LastScore", static_cast<int>(points));
         s_secrets_settings_interface->SetIntValue("Achievements", "LastScoreSoftcore", static_cast<int>(sc_points));
         s_secrets_settings_interface->Save();
@@ -6202,9 +6017,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbApplyPorts(JNIEnv*, jclass) {
 // Maps to a QKeyCode and drives USB::SetDeviceBindValue, which (via
 // HIDKbdDevice::SetBindingValue) queues the HID key report. No-op when no USB
 // keyboard is attached to that port or the key isn't mappable. Called on the
-// Android input thread — SetDeviceBindValue mutates the HID event queue that
-// the USB/OHCI poll (CPU thread) reads, so serialize with s_pad_mutex (shared
-// with pad input; the emulated USB keyboard is a low-rate event source).
+// Android input thread. The core keeps the keyboard from being unplugged
+// meanwhile, but nothing keeps the IOP's poll out of the HID event queue.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_usbKeyboardKey(JNIEnv*, jclass, jint p_port, jint p_androidKeyCode, jboolean p_pressed) {
     if (p_port < 0 || static_cast<u32>(p_port) >= USB::NUM_PORTS)
@@ -6218,7 +6032,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbKeyboardKey(JNIEnv*, jclass, jint p_port
     if (qcode == Q_KEY_CODE_UNMAPPED)
         return JNI_FALSE;
 
-    std::lock_guard<std::mutex> lk(s_pad_mutex);
     USB::SetDeviceBindValue(static_cast<u32>(p_port), static_cast<u32>(qcode), p_pressed ? 1.0f : 0.0f);
     return JNI_TRUE;
 }
@@ -6237,19 +6050,7 @@ s32 Host::Internal::GetTranslatedStringImpl(
 
 std::string Host::TranslatePluralToString(const char* context, const char* msg, const char* disambiguation, int count)
 {
-    TinyString count_str = TinyString::from_format("{}", count);
-
-    std::string ret(msg);
-    for (;;)
-    {
-        std::string::size_type pos = ret.find("%n");
-        if (pos == std::string::npos)
-            break;
-
-        ret.replace(pos, pos + 2, count_str.view());
-    }
-
-    return ret;
+    return Host::Internal::FormatPluralString(msg, count);
 }
 
 void Host::ReportInfoAsync(const std::string_view title, const std::string_view message)
@@ -6696,10 +6497,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_gameIniBeginWrite(JNIEnv*, jclass) {
     // Disc games key per-game settings on the disc CRC; standalone ELF boots (no
     // disc) have no disc CRC, so fall back to the ELF's own CRC — matches the
     // load side in UpdateGameSettingsLayer so ELF overrides round-trip (#253).
-    u32 crc = VMManager::GetDiscCRC();
-    if (crc == 0)
-        crc = VMManager::GetCurrentCRC();
-    if (crc == 0)
+    // An arcade game's is 0.
+    const u32 crc = AutoTune::RunningGameFileCRC();
+    if (crc == 0 && !Arcade::IsActive())
         return JNI_FALSE;
     BeginGameIniExport(VMManager::GetGameSettingsPath(VMManager::GetDiscSerial(), crc));
     return s_export_game_ini ? JNI_TRUE : JNI_FALSE;
@@ -6965,16 +6765,10 @@ Java_kr_co_iefriends_pcsx2_NativeApp_gameIniBeginWriteForSerial(JNIEnv* env, jcl
     const char* serial_c = env->GetStringUTFChars(p_serial, nullptr);
     const std::string serial = serial_c ? serial_c : "";
     if (serial_c) env->ReleaseStringUTFChars(p_serial, serial_c);
-    if (serial.empty())
+    const std::string path = AndroidGameSettingsPathForSerial(serial);
+    if (path.empty())
         return JNI_FALSE;
-    FileSystem::FindResultsArray results;
-    FileSystem::FindFiles(EmuFolders::GameSettings.c_str(),
-        fmt::format("{}_*.ini", Path::SanitizeFileName(serial)).c_str(),
-        FILESYSTEM_FIND_FILES, &results);
-    if (results.empty())
-        return JNI_FALSE;
-    // A serial normally has exactly one CRC-keyed file; rewrite that one.
-    BeginGameIniExport(results.front().FileName);
+    BeginGameIniExport(path);
     return s_export_game_ini ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -7030,10 +6824,8 @@ static bool AutoTuneResolveGame(const std::string& serial, std::string* out_seri
     if (VMManager::HasValidVM()) {
         const std::string disc_serial = VMManager::GetDiscSerial();
         if (serial.empty() || StringUtil::compareNoCase(serial, disc_serial)) {
-            u32 crc = VMManager::GetDiscCRC();
-            if (crc == 0)
-                crc = VMManager::GetCurrentCRC();
-            if (crc != 0) {
+            const u32 crc = AutoTune::RunningGameFileCRC();
+            if (crc != 0 || Arcade::IsActive()) {
                 *out_serial = disc_serial;
                 *out_crc = crc;
                 return true;
@@ -7042,6 +6834,12 @@ static bool AutoTuneResolveGame(const std::string& serial, std::string* out_seri
     }
     if (serial.empty())
         return false;
+    // An arcade game's files have CRC 0.
+    if (Arcade::IsGameId(serial)) {
+        *out_serial = serial;
+        *out_crc = 0;
+        return true;
+    }
     // <serial>_<CRC>.ini: the CRC is the hex after the last underscore.
     const std::string path = AndroidGameSettingsPathForSerial(serial);
     if (path.empty())
@@ -7088,8 +6886,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_autoTuneDescribe(JNIEnv* env, jclass, jstri
 }
 
 // Puts back what auto-tune changed in the game's file, forgets what it learned, and (for the running game) applies
-// that on the CPU thread. Null when the game has no file. Otherwise {had_record "1"/"0"}, then four strings for each
-// key the record named, so the app can do the same to its own copy: kind, section, key, value.
+// that on the CPU thread. Null when the name of the game's file is not known: the game does not run and has no file on
+// disk (that of an arcade game is always known). Otherwise {had_record "1"/"0"}, then four strings for each key the
+// record named, so the app can do the same to its own copy: kind, section, key, value.
 //   "restored": put back. The value is the text the file holds again, null where the key was deleted.
 //   "absent":   left alone because the key is not in the file. The value is the text auto-tune wrote. The app's writer
 //               leaves some keys out of the file, so the app decides from its own copy whether the player removed it.
@@ -8196,8 +7995,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_zstdDecoderDecode(
 // The card's file system is only ever written by the core's FolderMemoryCard, never by hand.
 
 // The 8 MB file memory card [p_file] as a folder card at [p_folder] (which must not exist yet).
-// False when the card is not an 8 MB card with ECC or could not be read. As the conversion does,
-// a dry run first, so a damaged card fails before anything is written.
+// False when the card is not an 8 MB card with ECC, could not be read or was not converted. As the
+// desktop's conversion does, a dry run first, so a damaged card fails before anything is written.
+// Not every file the storage had no room for shows here: the caller compares the card it makes.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_memcardFileToFolder(JNIEnv* env, jclass, jstring p_file, jstring p_folder) {
     const std::string file = GetJavaString(env, p_file);
@@ -8211,11 +8011,12 @@ Java_kr_co_iefriends_pcsx2_NativeApp_memcardFileToFolder(JNIEnv* env, jclass, js
     config.Enabled = true;
     config.Type = MemoryCardType::Folder;
     FolderMemoryCard card;
-    for (int pass = 0; pass < 2; pass++) {
-        card.Open(folder, config, 0, false, "", pass == 0);
-        for (size_t a = 0; a < src->size(); a += FolderMemoryCard::PageSizeRaw)
-            card.Save(src->data() + a, static_cast<u32>(a), FolderMemoryCard::PageSizeRaw);
-        card.Close();
+    for (const bool simulate : {true, false}) {
+        card.Open(folder, config, 0, false, "", simulate);
+        const bool copied = FileMcd_CopyToFolder(card, *src, [](u32) {});
+        card.Close(false);
+        if (!copied)
+            return JNI_FALSE;
     }
     return JNI_TRUE;
 }
@@ -8232,6 +8033,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_memcardFolderToFile(JNIEnv* env, jclass, js
     config.Type = MemoryCardType::Folder;
     FolderMemoryCard card;
     card.Open(folder, config, (8 * 1024 * 1024) / FolderMemoryCard::ClusterSize, false, "");
+    if (!card.IsPresent())
+        return JNI_FALSE;
     const size_t capacity = static_cast<size_t>(card.GetSizeInClusters()) * FolderMemoryCard::ClusterSizeRaw;
     std::vector<u8> out(capacity);
     for (size_t a = 0; a < capacity; a += FolderMemoryCard::PageSizeRaw)

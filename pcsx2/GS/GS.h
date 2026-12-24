@@ -143,8 +143,8 @@ struct GSDumpStatus
 GSDumpStatus GSGetDumpStatus();
 
 // True when the two-object split is live: a pipelined back thread with its own front parser.
-// Not the same question as the BackThreadMode setting, which downgrades to lockstep when the
-// split is unsupported, so this is the only way to tell whether the mode really engaged.
+// Not the same question as the BackThread setting: the split stays off where it is not supported,
+// whatever the setting says.
 bool GSHasFrontParser();
 // Waits until the GS back thread has executed every queued record. MTGS thread only. No-op with
 // GS multi-threading off.
@@ -176,6 +176,9 @@ bool GSIsHardwareRenderer();
 /// configured renderer and reads Auto after a reopen that was given the unresolved setting, this is what the
 /// device actually is. Safe to read from any thread.
 RenderAPI GSGetCurrentRenderAPI();
+#ifdef PCSX2_RECOMPILER_TESTS
+void GSSetCurrentRenderAPIForTest(RenderAPI api);
+#endif
 
 /// Whether this renderer's GetOutput() reads the framebuffer at the display's own offset,
 /// block-aligning as it goes, rather than reading the whole buffer and leaving the offset

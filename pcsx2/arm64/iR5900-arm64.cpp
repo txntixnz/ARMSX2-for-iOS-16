@@ -216,6 +216,8 @@ static u8* recPtrEnd = nullptr;
 // measured as +5.4% EErec icache-miss density. The arena stays inside the EE
 // rec region, so fastmem fault range checks and perf bucketing are unaffected.
 // Bump-allocated; recycled only by the full cache reset, like block memory.
+// It also holds the source words that manual blocks compare themselves with
+// (recKeepSourceWords).
 static u8* s_coldBase = nullptr;
 // Where blocks start: the dispatchers and stubs recResetRaw generates come
 // first. For the crash post-mortem.
@@ -799,8 +801,8 @@ static const void* _DynGen_EnterRecompiledCode()
 	// calls that touch cycle/nextEventCycle.
 	armReloadCycleDelta();
 
-	// Load the write-through pin mirrors for every kEEPinTable entry
-	// (see the REEPIN_* doc in iR5900-arm64.h).
+	// Load the pin of every kEEPinTable entry from memory (see the REEPIN_*
+	// doc in iR5900-arm64.h).
 	armReloadEEGPRPins();
 
 	// Load &VU0 into RVU0. Same idea as RSTATE: VU0 is a static reference
@@ -1040,7 +1042,7 @@ void iFlushCall(int flushtype)
 		g_cpuFlushedCode = true;
 	}
 
-	// Lazy-dirty pin seam (EE-SRA 2 WS-B; no-op in write-through mode).
+	// Lazy-dirty pin seam.
 	// Flush ALL pins only before GPR-READING callees — the exact
 	// FLUSH_INTERPRETER mode (recCall/recBranchCall interpreter fallbacks).
 	// FLUSH_KEEP_PINS opts out for callees with a known read set and no GPR
@@ -1071,7 +1073,7 @@ static u32 interpCallFlushPcBias()
 
 // Bridges for mVU macro-mode emit bodies (can't see kEEPinTable): emit the
 // caller-saved pin flush-before / reload-after around a C call emitted inline
-// into an EE block. The flush is a lazy-dirty-mode no-op in write-through.
+// into an EE block. The flush is needed because a pin can be newer than memory.
 void armEmitEEClobberedPinFlushForCOP2()
 {
 	armFlushEEClobberedPins();
@@ -3996,8 +3998,8 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 				case 58: // DSRL
 				case 59: // DSRA
 				case 60: // DSLL32
-				case 62: // DSRL31
-				case 64: // DSRA32
+				case 62: // DSRL32
+				case 63: // DSRA32
 				{
 					if ((rs != 0 && rs == opcode_rd) || (rt != 0 && rt == opcode_rd) ||
 						(rd != 0 && (rd == opcode_rs || rd == opcode_rt || rd == opcode_rd)))
@@ -4318,6 +4320,21 @@ static void dyna_page_reset(u32 start, u32 sz)
 	mmap_MarkCountedRamPage(start);
 }
 
+// Copies a block's source words into the cold arena, for the check at its entry.
+// The copy lives as long as the block: the reset that drops the blocks empties the
+// arena, and a full arena brings that reset about before the next compile
+// (recRecompile). The slop behind s_coldPtrEnd holds the last one, a page and a
+// delay slot at most.
+static const u8* recKeepSourceWords(const void* words, u32 bytes)
+{
+	u8* const copy = reinterpret_cast<u8*>(Common::AlignUpPow2(reinterpret_cast<uptr>(s_coldPtr), 8));
+	HostSys::BeginCodeWriteRange(copy, bytes);
+	std::memcpy(armGetWritableCodePtr(copy), words, bytes);
+	HostSys::EndCodeWriteRange(copy, bytes);
+	s_coldPtr = copy + bytes;
+	return copy;
+}
+
 // Self-modifying code detection — generates inline memory comparison checks
 // for blocks in manually-protected pages, and sets up page protection for new pages.
 // Port of x86 memory_protect_recompiled_code(). Returns true when the block
@@ -4359,80 +4376,53 @@ static bool memory_protect_recompiled_code(u32 startpc, u32 size)
 			armAsm->Mov(a64::w1, inpage_sz / 4);
 
 			// FX-03a fast compare (a hoisted-base wide compare, 16 bytes a
-			// step): snapshot the source words into the constant pool,
-			// hoist both base addresses once, then Ldp 16-byte pairs through
-			// a single Cmp/Ccmp flag chain with ONE exit branch. ~1.3
-			// insns/word vs ~8 for the per-word fallback below. Post-index
-			// addressing dodges the Ldp imm7 range limit on page-size blocks.
-			// The snapshot must be OUR frozen copy — comparing against
-			// recRAMCopy would alias later recompiles of overlapping blocks.
-			const u8* expected_blob = armConstantPool ?
-				armConstantPool->GetBlob((const u8*)PSM(inpage_ptr), inpage_sz) : nullptr;
-			if (expected_blob)
+			// step): keep a copy of the source words, hoist both base addresses
+			// once, then Ldp 16-byte pairs through a single Cmp/Ccmp flag chain
+			// with ONE exit branch, ~1.3 insns/word. Post-index addressing
+			// dodges the Ldp imm7 range limit on page-size blocks. The copy
+			// must be OUR frozen one — comparing against recRAMCopy would alias
+			// later recompiles of overlapping blocks.
+			const u8* const expected_words = recKeepSourceWords(PSM(inpage_ptr), inpage_sz);
+
+			// Clobbers x2/x3/x8/x9/x10/x17 — all dead at block head
+			// (w0/w1 hold the discard args and are untouched).
+			armMoveAddressToReg(RSCRATCHADDR, (void*)PSM(inpage_ptr));
+			armMoveAddressToReg(RXSCRATCH, expected_words);
+			u32 rem = inpage_sz;
+			bool first = true;
+			while (rem >= 16)
 			{
-				// Clobbers x2/x3/x8/x9/x10/x17 — all dead at block head
-				// (w0/w1 hold the discard args and are untouched).
-				armMoveAddressToReg(RSCRATCHADDR, (void*)PSM(inpage_ptr));
-				armMoveAddressToReg(RXSCRATCH, expected_blob);
-				u32 rem = inpage_sz;
-				bool first = true;
-				while (rem >= 16)
-				{
-					armAsm->Ldp(a64::x9, a64::x10, a64::MemOperand(RSCRATCHADDR, 16, a64::PostIndex));
-					armAsm->Ldp(a64::x2, a64::x3, a64::MemOperand(RXSCRATCH, 16, a64::PostIndex));
-					if (first)
-						armAsm->Cmp(a64::x9, a64::x2);
-					else
-						armAsm->Ccmp(a64::x9, a64::x2, a64::NoFlag, a64::eq);
-					armAsm->Ccmp(a64::x10, a64::x3, a64::NoFlag, a64::eq);
-					first = false;
-					rem -= 16;
-				}
-				if (rem >= 8)
-				{
-					armAsm->Ldr(a64::x9, a64::MemOperand(RSCRATCHADDR, 8, a64::PostIndex));
-					armAsm->Ldr(a64::x2, a64::MemOperand(RXSCRATCH, 8, a64::PostIndex));
-					if (first)
-						armAsm->Cmp(a64::x9, a64::x2);
-					else
-						armAsm->Ccmp(a64::x9, a64::x2, a64::NoFlag, a64::eq);
-					first = false;
-					rem -= 8;
-				}
-				if (rem)
-				{
-					armAsm->Ldr(a64::w9, a64::MemOperand(RSCRATCHADDR));
-					armAsm->Ldr(a64::w2, a64::MemOperand(RXSCRATCH));
-					if (first)
-						armAsm->Cmp(a64::w9, a64::w2);
-					else
-						armAsm->Ccmp(a64::w9, a64::w2, a64::NoFlag, a64::eq);
-				}
-				armEmitCondBranch(a64::ne, DispatchBlockDiscard);
+				armAsm->Ldp(a64::x9, a64::x10, a64::MemOperand(RSCRATCHADDR, 16, a64::PostIndex));
+				armAsm->Ldp(a64::x2, a64::x3, a64::MemOperand(RXSCRATCH, 16, a64::PostIndex));
+				if (first)
+					armAsm->Cmp(a64::x9, a64::x2);
+				else
+					armAsm->Ccmp(a64::x9, a64::x2, a64::NoFlag, a64::eq);
+				armAsm->Ccmp(a64::x10, a64::x3, a64::NoFlag, a64::eq);
+				first = false;
+				rem -= 16;
 			}
-			else
+			if (rem >= 8)
 			{
-				// Pool full — per-word fallback (the original emission).
-				u32 lpc = inpage_ptr;
-				u32 stg = inpage_sz;
-
-				while (stg > 0)
-				{
-					const u32 expected = *(u32*)PSM(lpc);
-
-					// Load current memory word
-					armMoveAddressToReg(RSCRATCHADDR, (void*)PSM(lpc));
-					armAsm->Ldr(RWSCRATCH, a64::MemOperand(RSCRATCHADDR));
-
-					// Compare with compile-time snapshot
-					armAsm->Mov(a64::w9, expected);
-					armAsm->Cmp(RWSCRATCH, a64::w9);
-					armEmitCondBranch(a64::ne, DispatchBlockDiscard);
-
-					stg -= 4;
-					lpc += 4;
-				}
+				armAsm->Ldr(a64::x9, a64::MemOperand(RSCRATCHADDR, 8, a64::PostIndex));
+				armAsm->Ldr(a64::x2, a64::MemOperand(RXSCRATCH, 8, a64::PostIndex));
+				if (first)
+					armAsm->Cmp(a64::x9, a64::x2);
+				else
+					armAsm->Ccmp(a64::x9, a64::x2, a64::NoFlag, a64::eq);
+				first = false;
+				rem -= 8;
 			}
+			if (rem)
+			{
+				armAsm->Ldr(a64::w9, a64::MemOperand(RSCRATCHADDR));
+				armAsm->Ldr(a64::w2, a64::MemOperand(RXSCRATCH));
+				if (first)
+					armAsm->Cmp(a64::w9, a64::w2);
+				else
+					armAsm->Ccmp(a64::w9, a64::w2, a64::NoFlag, a64::eq);
+			}
+			armEmitCondBranch(a64::ne, DispatchBlockDiscard);
 
 			// Counted blocks: track how often this block runs. If the counter overflows,
 			// reset the page to write-protected mode (faster than manual checks).
@@ -4493,11 +4483,9 @@ static void recReserve()
 {
 	Console.WriteLn(Color_Green, "EE: ARM64 Recompiler reserved.");
 
-	// 256KB: the FX-03a manual-check snapshots are blobs, not dedup'd
-	// literals — a manual-heavy title banks ~70-80KB of them per rec
-	// generation (SotC 17k words, UYA 19k). Overflow falls back to the
-	// per-word check emission, so this is a soft ceiling.
-	const u32 poolSize = 262144;
+	// The pool holds one trampoline for each C function that is out of a
+	// direct call's reach.
+	const u32 poolSize = _64kb;
 	u8* poolBase = SysMemory::GetEERecEnd() - poolSize;
 	s_eeConstantPool.Init(poolBase, poolSize);
 
@@ -4578,9 +4566,7 @@ static void recResetRaw()
 		_cpuRegistersPack.byteRamp[i] = i;
 
 	// Full reset regenerates every block and dispatcher, so nothing can
-	// reference old pool content — drop it. Required since FX-03a: the
-	// manual-check snapshot blobs are not dedup'd, so without this the pool
-	// grows monotonically across resets into permanent per-word fallback.
+	// reference old pool content — drop it.
 	s_eeConstantPool.Reset();
 
 	armSetAsmPtr(SysMemory::GetEERec(), SysMemory::GetEERecEnd() - SysMemory::GetEERec(), &s_eeConstantPool);
@@ -5386,15 +5372,30 @@ static bool eeScanContinuable(u32 startpc, u32 i, u32 target, bool di_successor)
 		   !eeScanInsnIsBranchClass(memRead32(i + 4));
 }
 
-// A backward-split target that lands exactly on a continuation site's delay
-// slot would leave that branch as the last insn of the range with its delay
-// slot outside the analyzed block (instinfo overrun, split-pair emission).
-// End the block before the branch instead; the split's purpose — making the
+// True for an instruction that is compiled together with the one before it: a
+// continuation site's delay slot, or what follows a DI. A DI that is itself in
+// a delay slot is compiled alone.
+static bool eeCompiledWithPrevious(u32 addr)
+{
+	for (int k = 0; k < s_numContSites; k++)
+	{
+		if (addr == s_contSitePcs[k] + 4)
+			return true;
+		if (addr == s_contSitePcs[k] + 8)
+			return false;
+	}
+	return memRead32(addr - 4) == 0x42000039;
+}
+
+// A backward-split target that is compiled together with the instruction
+// before it would leave that one as the last insn of the range with its
+// partner outside the analyzed block (instinfo overrun, split-pair emission).
+// End the block before the pair instead; the split's purpose — making the
 // target a block start — is preserved (a block starting at the delay-slot
 // address compiles it as a plain instruction, which is the architectural
 // meaning of branching into a delay slot).
 //
-// Degenerate case: the site is the block's FIRST instruction (guest loops
+// Degenerate case: the pair is at the block's FIRST instruction (guest loops
 // that re-enter at the head branch's delay slot — e.g. UYA's dcache flush
 // routine: `beqz exit; addiu t2,-1; ...; bgtz t2, <the addiu>`). Clamping
 // there would yield s_nEndBlock == startpc — a zero-length block whose
@@ -5403,16 +5404,10 @@ static bool eeScanContinuable(u32 startpc, u32 i, u32 target, bool di_successor)
 // its own block when branched to), so fall back to ending at the branch.
 static u32 eeSuperblockClampSplit(u32 startpc, u32 branch_i, u32 target)
 {
-	for (int k = 0; k < s_numContSites; k++)
-	{
-		if (target == s_contSitePcs[k] + 4)
-		{
-			if (s_contSitePcs[k] > startpc)
-				return s_contSitePcs[k];
-			return branch_i + 8; // degenerate: no split, end at the branch
-		}
-	}
-	return target;
+	u32 end = target;
+	while (end > startpc && eeCompiledWithPrevious(end))
+		end -= 4;
+	return end > startpc ? end : branch_i + 8; // degenerate: no split, end at the branch
 }
 
 #if defined(ENABLE_PINE_DEBUGGER) || defined(ENABLE_QT_DEBUGGER)
@@ -5700,11 +5695,7 @@ static void recRecompile(const u32 startpc)
 	s32 timeout_reg = -1;
 	bool is_timeout_loop = !has_probe && !s_observing;
 	bool timeout_has_bne = false;
-#if defined(ENABLE_PINE_DEBUGGER) || defined(ENABLE_QT_DEBUGGER)
 	bool follows_di = false;
-#else
-	constexpr bool follows_di = false;
-#endif
 
 #ifdef ENABLE_PINE_DEBUGGER
 	if (s_resumingSlot)
@@ -5722,13 +5713,16 @@ static void recRecompile(const u32 startpc)
 			break;
 		}
 		BASEBLOCK* pblock = GETBLOCK(i);
-		// A branch must stay with its slot, and DI with its successor.
+		// A branch must stay with its slot, and DI with its successor, which recDI compiles.
 		if (i != startpc && !follows_di && (guarded || pblock->GetFnptr() != (uptr)JITCompile))
 		{
 			s_nEndBlock = i;
 			break;
 		}
-		if (i != startpc && !follows_di && (i & 0xffc) == 0)
+		// Only the page a block starts on is watched for new code
+		// (memory_protect_recompiled_code). A delay slot or DI's successor can
+		// lie on the next one. The block ends behind it.
+		if (!follows_di && ((i ^ startpc) & ~0xfffu) != 0)
 		{
 			s_nEndBlock = i;
 			break;
@@ -5752,9 +5746,7 @@ static void recRecompile(const u32 startpc)
 		}
 #endif
 		const bool di_successor = follows_di;
-#if defined(ENABLE_PINE_DEBUGGER) || defined(ENABLE_QT_DEBUGGER)
 		follows_di = cpuRegs.code == 0x42000039;
-#endif
 
 		// Timeout loop pattern matching
 		if (is_timeout_loop)
@@ -6248,6 +6240,9 @@ StartRecomp:
 			if (memcmp(&recRAMCopy[oldBlock->startpc], PSM(oldBlock->startpc), cmplen))
 			{
 				recClear(startpc, (pc - startpc) / 4);
+				// Clearing a block that starts below this one and reaches into it resets this
+				// block's LUT entry too.
+				s_pCurBlock->SetFnptr(block_fnptr);
 				s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
 				pxAssert(s_pCurBlockEx && s_pCurBlockEx->startpc == HWADDR(startpc));
 				break;

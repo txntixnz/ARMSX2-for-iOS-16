@@ -1683,13 +1683,25 @@ void FullscreenUI::SwitchToSettings()
 	s_settings_page = SettingsPage::Interface;
 }
 
+// What the game's file held when s_game_settings_interface was last brought level with it.
+static INISettingsInterface s_unedited_game_settings{std::string()};
+
+static void CopySettings(INISettingsInterface& to, const INISettingsInterface& from)
+{
+	to.Clear();
+	to.ApplyChanges(INISettingsInterface(std::string()), from);
+}
+
 void FullscreenUI::SwitchToGameSettings(const std::string_view serial, u32 crc)
 {
 	s_game_settings_entry.reset();
 	s_game_settings_serial = serial;
 	s_game_settings_crc = crc;
 	s_game_settings_interface = std::make_unique<INISettingsInterface>(VMManager::FindGameSettingsPath(serial, crc));
-	s_game_settings_interface->Load();
+	s_game_settings_interface->Reload(); // from here on its destructor does not write the file
+	CopySettings(s_unedited_game_settings, *s_game_settings_interface);
+	if (VMManager::Internal::MigrateGameSettings(*s_game_settings_interface))
+		SaveGameSettings();
 	RefreshGameAutoTuneLines();
 	PopulatePatchesAndCheatsList(serial, crc);
 	s_current_main_window = MainWindowType::Settings;
@@ -1734,6 +1746,7 @@ void FullscreenUI::SwitchToGameSettings(const GameList::Entry* entry)
 void FullscreenUI::PopulateGraphicsAdapterList()
 {
 	s_graphics_adapter_list_cache = GSGetAdapterInfo(GSConfig.Renderer);
+	s_graphics_adapter_list_renderer = GSConfig.Renderer;
 }
 
 void FullscreenUI::PopulateGameListDirectoryCache(SettingsInterface* si)
@@ -1765,11 +1778,69 @@ void FullscreenUI::PopulatePatchesAndCheatsList(const std::string_view serial, u
 	s_enabled_game_cheat_cache = s_game_settings_interface->GetStringList(Patch::CHEATS_CONFIG_SECTION, Patch::PATCH_ENABLE_CONFIG_KEY);
 }
 
+void FullscreenUI::ReloadGameSettings()
+{
+	INISettingsInterface file(s_game_settings_interface->GetFileName());
+	if (!file.Reload())
+		return;
+
+	CopySettings(*s_game_settings_interface, file);
+	CopySettings(s_unedited_game_settings, file);
+}
+
+void FullscreenUI::SaveGameSettings()
+{
+	if (!s_game_settings_interface)
+		return;
+
+	Error error;
+	INISettingsInterface file(s_game_settings_interface->GetFileName());
+	bool saved = file.Reload();
+	if (saved)
+	{
+		file.ApplyChanges(s_unedited_game_settings, *s_game_settings_interface);
+		file.RemoveEmptySections();
+		if (file.IsEmpty())
+		{
+			if (FileSystem::FileExists(file.GetFileName().c_str()) && !FileSystem::DeleteFilePath(file.GetFileName().c_str(), &error))
+			{
+				ImGuiFullscreen::OpenInfoMessageDialog(
+					FSUI_STR("Error"), fmt::format(FSUI_FSTR("An error occurred while deleting empty game settings:\n{}"),
+										   error.GetDescription()));
+				return;
+			}
+		}
+		else
+		{
+			saved = file.Save(&error);
+		}
+	}
+	else
+	{
+		Error::SetStringView(&error, "The file cannot be read.");
+	}
+
+	if (!saved)
+	{
+		ImGuiFullscreen::OpenInfoMessageDialog(
+			FSUI_STR("Error"),
+			fmt::format(FSUI_FSTR("An error occurred while saving game settings:\n{}"), error.GetDescription()));
+		return;
+	}
+
+	CopySettings(*s_game_settings_interface, file);
+	CopySettings(s_unedited_game_settings, file);
+
+	if (VMManager::HasValidVM())
+		Host::RunOnCPUThread([]() { VMManager::ReloadGameSettings(); });
+}
+
 void FullscreenUI::DoCopyGameSettings()
 {
 	if (!s_game_settings_interface)
 		return;
 
+	ReloadGameSettings(); // so that what others stored since the page opened is replaced too
 	Pcsx2Config::CopyConfiguration(s_game_settings_interface.get(), *GetEditingSettingsInterface(false), s_game_settings_serial);
 	Pcsx2Config::ClearInvalidPerGameConfiguration(s_game_settings_interface.get());
 
@@ -1784,6 +1855,7 @@ void FullscreenUI::DoClearGameSettings()
 	if (!s_game_settings_interface)
 		return;
 
+	ReloadGameSettings(); // so that what others stored since the page opened is cleared too
 	Pcsx2Config::ClearConfiguration(s_game_settings_interface.get());
 	// The record of what auto-tune changed goes with the settings it describes.
 	s_game_settings_interface->RemoveSection(AutoTune::kStoreSection);
@@ -1805,13 +1877,11 @@ void FullscreenUI::DoResetGameAutoTune()
 	if (!s_game_settings_interface)
 		return;
 
-	// ResetForGame edits the game's file (and applies the change on the CPU thread when this game is running). This
-	// page holds its own copy of that file and would write the old values back on its next change, so read it again.
+	// ResetForGame edits the game's file (and applies the change on the CPU thread when this game is running).
 	const AutoTune::ResetResult result = AutoTune::ResetForGame(s_game_settings_serial, s_game_settings_crc);
 	{
 		auto lock = Host::GetSettingsLock();
-		s_game_settings_interface->Clear();
-		s_game_settings_interface->Load();
+		ReloadGameSettings();
 	}
 	RefreshGameAutoTuneLines();
 
@@ -2175,13 +2245,11 @@ void FullscreenUI::DrawSummarySettingsPage()
 				auto callback = [](const std::string& path) {
 					if (!path.empty())
 					{
+						if (s_game_settings_interface)
 						{
 							auto lock = Host::GetSettingsLock();
-							if (s_game_settings_interface)
-							{
-								s_game_settings_interface->SetStringValue("EmuCore", "DiscPath", path.c_str());
-								s_game_settings_interface->Save();
-							}
+							s_game_settings_interface->SetStringValue("EmuCore", "DiscPath", path.c_str());
+							SaveGameSettings(); // now, because the scan below reads the file
 						}
 
 						if (s_game_settings_entry)
@@ -3114,11 +3182,10 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 							  renderer == GSRendererType::OGL || renderer == GSRendererType::VK || renderer == GSRendererType::Metal);
 	//const bool is_software = (renderer == GSRendererType::SW);
 
-	static std::optional<GSRendererType> s_last_adapter_list_renderer;
-	if (!s_last_adapter_list_renderer.has_value() || s_last_adapter_list_renderer.value() != effective_renderer)
+	if (s_graphics_adapter_list_renderer != effective_renderer)
 	{
 		s_graphics_adapter_list_cache = GSGetAdapterInfo(effective_renderer);
-		s_last_adapter_list_renderer = effective_renderer;
+		s_graphics_adapter_list_renderer = effective_renderer;
 	}
 
 	u32 max_upscale_multiplier = 12;
@@ -4656,6 +4723,12 @@ void FullscreenUI::DoCreateMemoryCard(std::string name, MemoryCardType type, Mem
 	ShowToast(ICON_FA_CIRCLE_CHECK, fmt::format(FSUI_FSTR("Memory Card '{}' created."), name));
 }
 
+void FullscreenUI::ShutdownAchievementsLogin()
+{
+	if (s_achievements_login_thread.joinable())
+		s_achievements_login_thread.join();
+}
+
 void FullscreenUI::DrawAchievementsLoginWindow()
 {
 	// The keyboard dialog for a field takes this popup's place until it closes. Beginning the popup in the
@@ -4890,22 +4963,27 @@ void FullscreenUI::DrawAchievementsLoginWindow()
 			s_achievements_login_logging_in = true;
 			s_achievements_login_show_dismiss = false;
 
-			Host::RunOnCPUThread([username = std::string(s_achievements_login_username),
-									 password = std::string(s_achievements_login_password)]() {
+			// Not on the CPU thread: the game would stop until the server answers. The last login has handed in its
+			// result (the button was enabled), so joining it returns at once.
+			ShutdownAchievementsLogin();
+			s_achievements_login_thread = std::thread([username = std::string(s_achievements_login_username),
+														  password = std::string(s_achievements_login_password)]() {
 				Error error;
 				const bool result = Achievements::Login(username.c_str(), password.c_str(), &error);
 
-				s_achievements_login_logging_in = false;
+				Host::RunOnCPUThread([result, message = error.GetDescription()]() {
+					s_achievements_login_logging_in = false;
 
-				if (!result)
-				{
-					ShowToast(ICON_FA_TRIANGLE_EXCLAMATION, fmt::format(FSUI_FSTR("Login failed.\nError: {}\n\nPlease check your username and password, and try again."),
-												 error.GetDescription()));
-					return;
-				}
+					if (!result)
+					{
+						ShowToast(ICON_FA_TRIANGLE_EXCLAMATION, fmt::format(FSUI_FSTR("Login failed.\nError: {}\n\nPlease check your username and password, and try again."),
+													 message));
+						return;
+					}
 
-				s_achievements_login_password[0] = '\0';
-				s_achievements_login_show_dismiss = true;
+					s_achievements_login_password[0] = '\0';
+					s_achievements_login_show_dismiss = true;
+				});
 			});
 		}
 
@@ -5199,24 +5277,30 @@ void FullscreenUI::DrawAchievementsSettingsPage()
 	EndMenuButtons();
 }
 
+// Has the host reset the settings, on the CPU thread because it may read the controllers. Shows `message` when it has.
+static void HaveHostResetSettings(bool core, bool controllers, std::string message)
+{
+	Host::RunOnCPUThread([core, controllers, message = std::move(message)]() mutable {
+		if (Host::RequestResetSettings(false, core, controllers, controllers, false))
+			MTGS::RunOnGSThread([message = std::move(message)]() mutable { ShowToast(ICON_FA_CIRCLE_CHECK, std::move(message)); });
+	});
+}
+
 void FullscreenUI::ResetControllerSettings()
 {
+	// The default hotkeys are keys of a keyboard. A host that has none keeps the player's.
+	const bool keeps_hotkeys = !InputManager::ConvertHostKeyboardStringToCode("Escape").has_value();
 	OpenConfirmMessageDialog(FSUI_ICONSTR(u8"🔥", "Reset Controller Settings"),
-		FSUI_STR("Are you sure you want to restore the default controller configuration?\n\n"
-				 "All shared bindings and configuration will be lost, but your input profiles will remain.\n\n"
-				 "You cannot undo this action."),
+		keeps_hotkeys ?
+			FSUI_STR("Are you sure you want to restore the default controller configuration?\n\n"
+					 "All shared bindings and configuration will be lost, but your hotkeys and input profiles will remain.\n\n"
+					 "You cannot undo this action.") :
+			FSUI_STR("Are you sure you want to restore the default controller configuration?\n\n"
+					 "All shared bindings and configuration will be lost, but your input profiles will remain.\n\n"
+					 "You cannot undo this action."),
 		[](bool result) {
 			if (result)
-			{
-				auto lock = Host::GetSettingsLock();
-				SettingsInterface* dsi = GetEditingSettingsInterface();
-
-				Pad::SetDefaultControllerConfig(*dsi);
-				Pad::SetDefaultHotkeyConfig(*dsi);
-				USB::SetDefaultConfiguration(dsi);
-				SetSettingsChanged(dsi);
-				ShowToast(ICON_FA_CIRCLE_CHECK, FSUI_STR("Controller settings reset to default."));
-			}
+				HaveHostResetSettings(false, true, FSUI_STR("Controller settings reset to default."));
 		});
 }
 
@@ -5310,10 +5394,7 @@ void FullscreenUI::DoResetSettings()
 	OpenConfirmMessageDialog(FSUI_ICONSTR(u8"🔥", "Reset Settings"),
 		FSUI_STR("Are you sure you want to restore the default settings? Any preferences will be lost."), [](bool result) {
 			if (result)
-			{
-				Host::RunOnCPUThread([]() { Host::RequestResetSettings(false, true, false, false, false); });
-				ShowToast(ICON_FA_CIRCLE_CHECK, FSUI_STR("Settings reset to defaults."));
-			}
+				HaveHostResetSettings(true, false, FSUI_STR("Settings reset to defaults."));
 		});
 }
 
@@ -6133,6 +6214,7 @@ TRANSLATE_NOOP("FullscreenUI", "Achievement tracking is not currently enabled. Y
 TRANSLATE_NOOP("FullscreenUI", "No file selected.");
 TRANSLATE_NOOP("FullscreenUI", "Sound reset to default.");
 TRANSLATE_NOOP("FullscreenUI", "Sound is already using default.");
+TRANSLATE_NOOP("FullscreenUI", "Are you sure you want to restore the default controller configuration?\n\nAll shared bindings and configuration will be lost, but your hotkeys and input profiles will remain.\n\nYou cannot undo this action.");
 TRANSLATE_NOOP("FullscreenUI", "Are you sure you want to restore the default controller configuration?\n\nAll shared bindings and configuration will be lost, but your input profiles will remain.\n\nYou cannot undo this action.");
 TRANSLATE_NOOP("FullscreenUI", "Controller settings reset to default.");
 TRANSLATE_NOOP("FullscreenUI", "No input profiles available.");
@@ -6527,6 +6609,9 @@ TRANSLATE_NOOP("FullscreenUI", "Use alternative method to calculate internal FPS
 TRANSLATE_NOOP("FullscreenUI", "{0}/{1}/{2}/{3}");
 TRANSLATE_NOOP("FullscreenUI", "Automatic mapping completed for {}.");
 TRANSLATE_NOOP("FullscreenUI", "Automatic mapping failed for {}.");
+TRANSLATE_NOOP("FullscreenUI", "Error");
+TRANSLATE_NOOP("FullscreenUI", "An error occurred while deleting empty game settings:\n{}");
+TRANSLATE_NOOP("FullscreenUI", "An error occurred while saving game settings:\n{}");
 TRANSLATE_NOOP("FullscreenUI", "Game settings initialized with global settings for '{}'.");
 TRANSLATE_NOOP("FullscreenUI", "Game settings have been cleared for '{}'.");
 TRANSLATE_NOOP("FullscreenUI", "Auto-tune reset: {} setting(s) put back.");

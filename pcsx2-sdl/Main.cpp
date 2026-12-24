@@ -69,6 +69,7 @@
 #include "pcsx2/PrecompiledHeader.h"
 
 #include "pcsx2/Achievements.h"
+#include "pcsx2/Arcade/ArcadeInput.h"
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/Catalog/DriverPacks.h"
 #include "pcsx2/GS.h"
@@ -84,6 +85,7 @@
 #include "pcsx2/MTGS.h"
 #include "pcsx2/PerformanceMetrics.h"
 #include "pcsx2/SIO/Pad/Pad.h"
+#include "pcsx2/SIO/Sio.h"
 #include "pcsx2/VMManager.h"
 #ifdef ENABLE_OPENGL
 #include "pcsx2/GS/Renderers/OpenGL/GLContext.h"
@@ -109,11 +111,25 @@ namespace Pcsx2SDL
 static std::unique_ptr<INISettingsInterface> s_base_settings;
 static std::unique_ptr<INISettingsInterface> s_secrets_settings;
 
+// Which buttons the first pad has when this start made the settings.
+static SDLFrontend::FirstPad s_first_pad;
+
 // Shutdown signal from SIGTERM/SIGINT or VM exit.
 static std::atomic<bool> s_shutdown_requested{false};
 
 // Whether the game that is stopping leaves a resume state.
 static SDLFrontend::StopRequest s_stop_request;
+
+// How a stop waits for a game that writes its memory card. CPU thread.
+static SDLFrontend::CardWait s_card_wait;
+
+// The program ends although the player has paused the game during that wait: the system asks for it, or the player, who
+// was told that what is not saved is lost.
+static std::atomic<bool> s_exit_while_paused{false};
+
+// The Shut Down Virtual Machine hotkey was pressed while the game wrote its memory card: the stop follows the save.
+// The value is the answer for s_stop_request. CPU thread.
+static std::optional<bool> s_hotkey_stop;
 
 // Display mode requested via --fullscreen-mode (0 = let the renderer pick the
 // display's preferred mode).
@@ -229,6 +245,7 @@ bool Pcsx2SDL::InitializeConfig()
 	{
 		Console.WriteLnFmt("Initialising fresh config at {}.", ini_path);
 		VMManager::SetDefaultSettings(*s_base_settings, true, true, true, true, true);
+		s_first_pad.SettingsMade();
 	}
 
 	// A file from before a default changed is moved to the new default once; the Save below writes it. A file just
@@ -342,8 +359,6 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 	// (the default for this frontend; see Host::SetDefaultUISettings).
 	// The decision happens in main() after settings are loaded.
 
-	if (!params.fast_boot.has_value())
-		params.fast_boot = true;
 	if (!params.fullscreen.has_value())
 		params.fullscreen = true;
 
@@ -354,6 +369,7 @@ static void HandleSignal(int)
 {
 	// The CPU thread handles the request at the next input poll or idle wakeup.
 	static_assert(std::atomic<bool>::is_always_lock_free);
+	s_exit_while_paused.store(true, std::memory_order_release);
 	s_shutdown_requested.store(true, std::memory_order_release);
 }
 
@@ -595,6 +611,7 @@ void Host::CommitBaseSettingChanges()
 {
 	if (!s_base_settings)
 		return;
+	auto lock = Host::GetSettingsLock();
 	Error err;
 	if (!s_base_settings->Save(&err))
 		Console.ErrorFmt("Failed to save settings: {}", err.GetDescription());
@@ -610,11 +627,27 @@ void Host::CheckForSettingsChanges(const Pcsx2Config& old_config)
 {
 }
 
+// The buttons of the first connected controller whose layout SDL knows, as Big Picture's Automatic Mapping finds them. Empty
+// without one. CPU thread, which reads the controllers.
+static InputManager::GenericInputBindingMapping MapFirstController()
+{
+	for (const auto& [device, name] : InputManager::EnumerateDevices())
+	{
+		if (!device.starts_with("SDL-"))
+			continue; // the keyboard and the mouse are listed too, though this frontend has neither
+		if (InputManager::GenericInputBindingMapping mapping = InputManager::GetGenericBindingMapping(device); !mapping.empty())
+			return mapping;
+	}
+	return {};
+}
+
 bool Host::RequestResetSettings(bool folders, bool core, bool controllers, bool hotkeys, bool ui)
 {
+	const InputManager::GenericInputBindingMapping controller =
+		controllers ? MapFirstController() : InputManager::GenericInputBindingMapping();
 	{
 		auto lock = Host::GetSettingsLock();
-		SDLFrontend::ResetSettings(*s_base_settings, folders, core, controllers, hotkeys, ui);
+		SDLFrontend::ResetSettings(*s_base_settings, folders, core, controllers, hotkeys, ui, controller);
 	}
 	Host::CommitBaseSettingChanges();
 
@@ -689,6 +722,15 @@ std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 void Host::OnInputDeviceConnected(const std::string_view identifier, const std::string_view device_name)
 {
 	INFO_LOG("Input device connected: {} ({})", identifier, device_name);
+
+	const InputManager::GenericInputBindingMapping buttons = InputManager::GetGenericBindingMapping(identifier);
+	{
+		auto lock = Host::GetSettingsLock();
+		if (!s_first_pad.ControllerConnected(*s_base_settings, buttons))
+			return;
+	}
+	Host::CommitBaseSettingChanges();
+	VMManager::ReloadInputBindings(true);
 }
 
 void Host::OnInputDeviceDisconnected(const InputBindingKey key, const std::string_view identifier)
@@ -793,11 +835,28 @@ void Pcsx2SDL::DrainCPUThreadQueue()
 	}
 }
 
+// Whether a stop by a signal or a hotkey, asked for now or before, waits for the game to finish its save. CPU thread.
+static bool StopWaitsForMemoryCard()
+{
+	using State = SDLFrontend::CardWait::State;
+	const State before = s_card_wait.GetState();
+	const bool running = (VMManager::GetState() == VMState::Running);
+	const State state = s_card_wait.Update(MemcardBusy::IsWriting(), running, !s_exit_while_paused.load(std::memory_order_acquire),
+		SDLFrontend::CardWait::Clock::now());
+	if (state != before && state != State::None)
+		MTGS::RunOnGSThread([state]() { SDLFrontend::ShowCardWait(state); });
+	return state != State::None;
+}
+
 void Host::PumpMessagesOnCPUThread()
 {
-	// Honour SIGTERM / SIGINT picked up by the signal handler.
-	if (s_shutdown_requested.load(std::memory_order_acquire) && VMManager::HasValidVM())
+	const bool stop = s_hotkey_stop.has_value() || s_shutdown_requested.load(std::memory_order_acquire);
+	if (stop && VMManager::HasValidVM() && !StopWaitsForMemoryCard())
+	{
+		if (s_hotkey_stop.has_value())
+			s_stop_request.Ask(s_hotkey_stop.value());
 		VMManager::SetState(VMState::Stopping);
+	}
 
 	Pcsx2SDL::DrainCPUThreadQueue();
 }
@@ -959,9 +1018,10 @@ void Host::SetFullscreen(bool enabled)
 
 void Host::RequestExitApplication(bool allow_confirm)
 {
+	// PumpMessagesOnCPUThread() stops the game.
+	if (!allow_confirm)
+		s_exit_while_paused.store(true, std::memory_order_release);
 	s_shutdown_requested.store(true, std::memory_order_release);
-	if (VMManager::HasValidVM())
-		VMManager::SetState(VMState::Stopping);
 }
 
 void Host::RequestExitBigPicture()
@@ -975,7 +1035,15 @@ void Host::RequestVMShutdown(bool allow_confirm, bool allow_save_state, bool def
 	if (!VMManager::HasValidVM())
 		return;
 
-	s_stop_request.Ask(allow_save_state && default_save_state);
+	const bool save_state = allow_save_state && default_save_state;
+	// Only the hotkey allows a question. The other callers have asked it themselves (Big Picture) or want none.
+	if (allow_confirm && StopWaitsForMemoryCard())
+	{
+		s_hotkey_stop = save_state;
+		return;
+	}
+
+	s_stop_request.Ask(save_state);
 	VMManager::SetState(VMState::Stopping);
 }
 
@@ -1052,17 +1120,7 @@ s32 Host::Internal::GetTranslatedStringImpl(
 
 std::string Host::TranslatePluralToString(const char* context, const char* msg, const char* disambiguation, int count)
 {
-	TinyString count_str = TinyString::from_format("{}", count);
-
-	std::string ret(msg);
-	for (;;)
-	{
-		std::string::size_type pos = ret.find("%n");
-		if (pos == std::string::npos)
-			break;
-		ret.replace(pos, 2, count_str.view());
-	}
-	return ret;
+	return Host::Internal::FormatPluralString(msg, count);
 }
 
 std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::string_view str)
@@ -1095,7 +1153,11 @@ void Pcsx2SDL::ShutdownVM()
 	if (program_ends)
 		MTGS::SetRunIdle(false);
 
-	VMManager::Shutdown(s_stop_request.Take(EmuConfig.SaveStateOnShutdown));
+	s_hotkey_stop.reset();
+	s_card_wait = {};
+	MTGS::RunOnGSThread([]() { SDLFrontend::ShowCardWait(SDLFrontend::CardWait::State::None); });
+	const bool has_game = VMManager::GetDiscCRC() != 0 || ArcadeInput::IsActive(); // an arcade game has no CRC
+	VMManager::Shutdown(s_stop_request.Take(EmuConfig.SaveStateOnShutdown, has_game));
 
 	if (program_ends)
 		MTGS::WaitForClose();
@@ -1197,13 +1259,13 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 
 	bool clean_shutdown = true;
 
-	// Main CPU thread state-machine loop. Exits on shutdown_requested.
-	while (!s_shutdown_requested.load(std::memory_order_acquire))
+	// Main CPU thread state-machine loop. Exits on shutdown_requested, once the game has stopped.
+	while (!s_shutdown_requested.load(std::memory_order_acquire) || VMManager::HasValidVM())
 	{
-		// Drain RunOnCPUThread callbacks (also done inside Execute via
-		// PumpMessagesOnCPUThread, but must be drained in the no-VM idle
-		// state too).
-		Pcsx2SDL::DrainCPUThreadQueue();
+		// Stop the game if that was asked for, and drain RunOnCPUThread
+		// callbacks. Execute does this too, but it is not running in the
+		// no-VM idle state or while the game is paused.
+		Host::PumpMessagesOnCPUThread();
 
 		const VMState state = VMManager::GetState();
 		switch (state)
@@ -1311,6 +1373,11 @@ int main(int argc, char* argv[])
 		}
 	}
 
+	// Before the settings are loaded, which also writes them: a mistyped option changes nothing.
+	VMBootParameters params;
+	if (!Pcsx2SDL::ParseCommandLineArgs(argc, argv, params))
+		return EXIT_FAILURE;
+
 	CrashHandler::Install();
 	Log::SetConsoleOutputLevel(LOGLEVEL_INFO);
 
@@ -1322,10 +1389,6 @@ int main(int argc, char* argv[])
 
 	// Selected GPU driver pack (Linux): must be in the environment before anything loads libvulkan.
 	DriverPacks::ApplyEnvironment();
-
-	VMBootParameters params;
-	if (!Pcsx2SDL::ParseCommandLineArgs(argc, argv, params))
-		return EXIT_FAILURE;
 
 	const SDLFrontend::StartMode start = SDLFrontend::ChooseStart(
 		params, s_force_bigpicture || Host::GetBaseBoolSettingValue("UI", "StartBigPictureMode", true));

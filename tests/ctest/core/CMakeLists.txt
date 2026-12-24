@@ -1,4 +1,5 @@
 add_pcsx2_test(core_test
+	achievements_client_tests.cpp
 	cdvd_late_read_tests.cpp
 	cdvd_lock_tests.cpp
 	cdvd_precache_tests.cpp
@@ -52,9 +53,13 @@ add_pcsx2_test(core_test
 	iop_thread_fpcr_tests.cpp
 	iop_thread_threaded_tests.cpp
 	iop_thread_seccomp_tests.cpp
+	achievements_hardcore_tests.cpp
+	host_plural_tests.cpp
+	input_device_swap_tests.cpp
 	pad_input_tests.cpp
 	pad_press_tests.cpp
 	pad_script_tests.cpp
+	rumble_relay_tests.cpp
 	pine_wire_tests.cpp
 	placement_host_view_tests.cpp
 	placement_wait_policy_tests.cpp
@@ -86,6 +91,11 @@ add_pcsx2_test(core_test
 	namco_ic_card_tests.cpp
 	sanwa_crp_tests.cpp
 	card_file_tests.cpp
+	hard_disk_tests.cpp
+	HardDiskTestSupport.h
+	DiscImageTestSupport.h
+	usb_microphone_tests.cpp
+	usb_transfer_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )
@@ -150,6 +160,47 @@ if(USE_VULKAN)
 	target_sources(core_test PRIVATE vk_device_features_tests.cpp vk_device_state_tests.cpp)
 	set_source_files_properties(vk_device_features_tests.cpp vk_device_state_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 		"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
+
+	# Frame generation is only in the Android builds of the core. This program compiles GSLsfg.cpp itself with frame
+	# generation in, and the linker takes that one instead of the core's, which works while the core is a static
+	# library. The test file has a stand-in for the interpolator (FrameGen.cpp), whose shaders are in the player's own
+	# Lossless.dll.
+	get_target_property(core_library_type PCSX2 TYPE)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WAYLAND_API AND core_library_type STREQUAL "STATIC_LIBRARY")
+		set(vulkan_dir ${CMAKE_SOURCE_DIR}/pcsx2/GS/Renderers/Vulkan)
+		add_pcsx2_test(vk_frame_generation_tests
+			StubHost.cpp
+			vk_frame_generation_tests.cpp
+			${vulkan_dir}/GSLsfg.cpp
+			${vulkan_dir}/FrameGen/LsfgUtil.cpp
+			${vulkan_dir}/FrameGen/LsfgVkCompat.cpp
+		)
+		target_compile_definitions(vk_frame_generation_tests PRIVATE
+			ARMSX2_HAS_LSFG=1
+			ARMSX2_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/bin/resources"
+		)
+		target_include_directories(vk_frame_generation_tests PRIVATE ${vulkan_dir}/FrameGen)
+		target_link_libraries(vk_frame_generation_tests PRIVATE PCSX2_FLAGS PCSX2 common)
+
+		# The same with the interpolator itself, for the parts of it that need no real shaders. The test writes a
+		# Lossless.dll with empty ones and stands in for the translator of its D3D11 shaders (3rdparty/dxbc).
+		file(GLOB frame_generation_sources CONFIGURE_DEPENDS ${vulkan_dir}/FrameGen/*.cpp)
+		add_pcsx2_test(vk_frame_generation_passes_tests
+			StubHost.cpp
+			vk_frame_generation_passes_tests.cpp
+			${vulkan_dir}/GSLsfg.cpp
+			${frame_generation_sources}
+		)
+		target_compile_definitions(vk_frame_generation_passes_tests PRIVATE
+			ARMSX2_HAS_LSFG=1
+			ARMSX2_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/bin/resources"
+		)
+		target_include_directories(vk_frame_generation_passes_tests PRIVATE
+			${vulkan_dir}/FrameGen
+			${CMAKE_SOURCE_DIR}/platforms/android/app/src/main/cpp/3rdparty/dxbc/armsx2
+		)
+		target_link_libraries(vk_frame_generation_passes_tests PRIVATE PCSX2_FLAGS PCSX2 common)
+	endif()
 endif()
 
 # The recompiler differential-test harness drives the arm64 JIT through

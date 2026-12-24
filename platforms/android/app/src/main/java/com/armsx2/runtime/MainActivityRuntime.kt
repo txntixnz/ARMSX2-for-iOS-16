@@ -882,7 +882,7 @@ open class MainActivityRuntime : ComponentActivity() {
             if (!memoryCardRecoveryBypass && MemoryCardBackup.isEnabled()) {
                 val broken = instance?.applicationContext?.let { ctx ->
                     runCatching {
-                        MemoryCardBackup.unreadableActiveCards(ctx, currentGame.value?.settingsKey)
+                        MemoryCardBackup.unreadableActiveCards(ctx, currentGame.value)
                     }.getOrDefault(emptyList())
                 }.orEmpty()
                 if (broken.isNotEmpty()) {
@@ -939,11 +939,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     runCatching {
                         instance?.applicationContext?.let { ctx ->
                             println("@@ANDROID_MCDBAK@@ " + MemoryCardBackup.snapshotActiveCards(
-                                ctx,
-                                currentGame.value?.settingsKey,
-                                MemoryCardBackup.Reason.SESSION,
-                                currentGame.value?.title,
-                            ))
+                                ctx, currentGame.value, MemoryCardBackup.Reason.SESSION))
                         }
                     }
                     stagePerGameSettingsFile(currentGame.value?.settingsKey)
@@ -1322,6 +1318,9 @@ open class MainActivityRuntime : ComponentActivity() {
                 }
                 return
             }
+            // A question still up was asked before this launch. Its answer, such as closing the game with its state
+            // not saved, must not reach the game that starts.
+            com.armsx2.ui.common.GlobalConfirm.dismiss()
             currentGame.value = game
             launchedExternally = external
             // Counted in the console's play history, as the console counts each disc it boots
@@ -1489,7 +1488,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     runCatching {
                         instance?.applicationContext?.let { ctx ->
                             println("@@ANDROID_MCDBAK@@ bios " + MemoryCardBackup.snapshotActiveCards(
-                                ctx, null, MemoryCardBackup.Reason.SESSION, null))
+                                ctx, null, MemoryCardBackup.Reason.SESSION))
                         }
                     }
                     // No game of its own, so nothing staged by an earlier launch may be written.
@@ -1535,6 +1534,7 @@ open class MainActivityRuntime : ComponentActivity() {
         private val vmStopControl = Executors.newSingleThreadExecutor { r ->
             Thread(r, "VMStop")
         }
+        private val vmStopDispatcher = vmStopControl.asCoroutineDispatcher()
 
         fun pause() {
             cancelFastForwardHold()
@@ -1659,9 +1659,7 @@ open class MainActivityRuntime : ComponentActivity() {
             // autosave state when the user has the toggle on, so the next boot can
             // auto-load it. An explicit Save-and-Exit still forces it via saveAutosave.
             // A stop tried again never saves: its first try did, from the game as it was.
-            val doAutosave = !repeat && !closeUnsaved && (saveAutosave ||
-                (!restartAfterStop &&
-                    runCatching { prefs.getBoolean("autoSaveOnExit", false) }.getOrDefault(false)))
+            val doAutosave = !repeat && !closeUnsaved && (saveAutosave || (!restartAfterStop && autoSaveOnExit()))
             // The game can run on for its autosave, and stay open if there is none.
             if (doAutosave && speedChanged) applySpeed()
             vmStopControl.execute {
@@ -1723,8 +1721,8 @@ open class MainActivityRuntime : ComponentActivity() {
                         com.armsx2.i18n.I18n.get("exitsave.failed.card") + "\n\n" + lost else lost,
                     confirmLabel = com.armsx2.i18n.I18n.get(if (quit) "games.toolbar.exit" else "action.close"),
                     destructive = true,
-                    // The stop closed the menu, so the game goes on, unless the menu was opened again.
-                    onDismiss = { if (!WindowImpl.overlayVisible.value) resume() },
+                    // The stop closed the menu, so the game goes on, unless a menu or a screen of it was opened again.
+                    onDismiss = { if (!WindowImpl.screenCovers && !com.armsx2.ui.touch.TouchControls.editMode.value) resume() },
                 ) {
                     quitAfterStop = quit
                     stop(closeUnsaved = true)
@@ -1733,12 +1731,34 @@ open class MainActivityRuntime : ComponentActivity() {
             return true
         }
 
+        private fun autoSaveOnExit() = runCatching { prefs.getBoolean("autoSaveOnExit", false) }.getOrDefault(false)
+
+        /**
+         * Auto-save on exit for a game that is still open when the app itself ends, for example because it was
+         * swiped away. It runs behind whatever the stop thread is doing, a stop or an autosave, and this waits
+         * for it up to [FINISH_AUTOSAVE_WAIT_MS]. One try only: the game is held by now, so a memory card that is
+         * busy would stay busy. The game wrote it within the last seconds, so little is lost.
+         */
+        private fun autosaveBeforeFinish() {
+            if (!autoSaveOnExit() || !coreState().hasGame) return
+            val save = vmStopControl.submit {
+                // A stop that was under way can have closed the game.
+                if (coreState().hasGame && canAutosave())
+                    println("@@ANDROID_STOP_JAVA@@ finish autosave=${NativeApp.saveAutosaveState(autosaveKeep())}")
+            }
+            runCatching { save.get(FINISH_AUTOSAVE_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                .onFailure { println("@@ANDROID_STOP_JAVA@@ finish autosave not done: $it") }
+        }
+
+        /** Whether what the core runs can have an autosave. */
+        private fun canAutosave(): Boolean = ExitAutosave.canSave(
+            NativeApp.getPauseGameSerial(), NativeApp.isArcadeSession(), NativeApp.isReplayingDump())
+
         private fun stopOnStopThread(doAutosave: Boolean, saveAutosave: Boolean, restartAfterStop: Boolean) {
             println("@@ANDROID_STOP_JAVA@@ begin saveAutosave=$doAutosave forced=$saveAutosave restart=$restartAfterStop")
             // Auto-save on exit has nothing to do in the BIOS, which has no save states. Save State &
             // Exit still says that it could not save.
-            if (doAutosave && (saveAutosave || ExitAutosave.canSave(
-                    NativeApp.getPauseGameSerial(), NativeApp.isArcadeSession(), NativeApp.isReplayingDump()))) {
+            if (doAutosave && (saveAutosave || canAutosave())) {
                 waitsForCard = NativeApp.isMemcardBusy()
                 if (waitsForCard) showExitWait()
                 val outcome = ExitAutosave.run(
@@ -2067,7 +2087,19 @@ open class MainActivityRuntime : ComponentActivity() {
          *  spinning. */
         private const val AUTOSAVE_POLL_MS = 15_000L
 
+        /** How long the end of the app waits for its autosave. The shutdown after it waits up to five seconds more. */
+        private const val FINISH_AUTOSAVE_WAIT_MS = 5_000L
+
         private var autosaveIntervalJob: kotlinx.coroutines.Job? = null
+
+        /**
+         * The game is held for an interval autosave. [eState] goes on saying RUNNING for that second or two
+         * (NativeApp.vmSetPaused), so the controller stays with the game and does not work the menus behind it.
+         */
+        @Volatile private var autosaveHoldsGame = false
+
+        @JvmStatic
+        fun isAutosaveHoldingGame(): Boolean = autosaveHoldsGame
 
         /**
          * Interval autosave: while a game is actually RUNNING, write the autosave slot
@@ -2087,26 +2119,33 @@ open class MainActivityRuntime : ComponentActivity() {
         private fun startAutosaveIntervalJob() {
             autosaveIntervalJob?.cancel()
             autosaveIntervalJob = instance?.lifecycleScope?.launch {
-                var lastSaveAt = 0L
+                val autosave = IntervalAutosave()
                 while (true) {
                     kotlinx.coroutines.delay(AUTOSAVE_POLL_MS)
                     val minutes = runCatching { prefs.getInt(KEY_AUTOSAVE_INTERVAL_MIN, 0) }.getOrDefault(0)
-                    if (minutes <= 0 || eState.value != EmuState.RUNNING || WindowImpl.frontendCovers || vmStopInProgress) {
-                        // Reset the clock while it can't fire, so re-entering a game doesn't
-                        // immediately dump a save from time that accrued in a menu.
-                        lastSaveAt = 0L
-                        continue
-                    }
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (lastSaveAt == 0L) {
-                        lastSaveAt = now
-                        continue
-                    }
-                    if (now - lastSaveAt < minutes * 60_000L) continue
-                    runCatching { NativeApp.saveAutosaveState(autosaveKeep()) }
-                    // Stamped AFTER the write: a savestate takes real time, and starting
-                    // the next interval from before it would make saves creep earlier.
-                    lastSaveAt = android.os.SystemClock.elapsedRealtime()
+                    val playing = eState.value == EmuState.RUNNING && !WindowImpl.frontendCovers &&
+                        !vmStopInProgress && canAutosave()
+                    if (!autosave.due(SystemClock.elapsedRealtime(), minutes, playing)) continue
+                    // On the stop thread: the game stops for the save, the app does not, and a stop asked for
+                    // meanwhile waits, as two autosaves at once would mix up the older ones.
+                    autosaveHoldsGame = true
+                    val result = try {
+                        withContext(vmStopDispatcher) {
+                            if (vmStopInProgress) null
+                            else com.armsx2.bugreport.SavestateAttempt.once(
+                                save = { runCatching { NativeApp.saveAutosaveState(autosaveKeep()) }.getOrDefault(false) },
+                                memcardBusy = { NativeApp.isMemcardBusy() },
+                            )
+                        }
+                    } finally {
+                        autosaveHoldsGame = false
+                        // The menu was opened meanwhile: the game stays held after the save.
+                        if (!vmStopInProgress && coreState() == CoreState.PAUSED) eState.value = EmuState.PAUSED
+                    } ?: continue
+                    val texts = autosave.done(result, SystemClock.elapsedRealtime())
+                    // A game that ended meanwhile was not saved because of that.
+                    if (texts.isNotEmpty() && !vmStopInProgress && eState.value != EmuState.STOPPED)
+                        com.armsx2.ui.WelcomeBanner.show(texts.joinToString(" ") { com.armsx2.i18n.I18n.get(it) })
                 }
             }
         }
@@ -2228,7 +2267,7 @@ open class MainActivityRuntime : ComponentActivity() {
          * a game by path has done everything setup asks for, and an external launch waits for
          * setupComplete, so without this the game it was asked to start never boots.
          *
-         * Checked against the filesystem rather than any flag a caller could set: a PS2 BIOS the
+         * Checked against the filesystem rather than any flag a caller could set: a BIOS the
          * wizard itself would accept, in the folder the core boots from, plus a game, either a
          * ROMs folder already configured or the one this launch hands over. If placement failed,
          * setup runs and the user can fix it, which a skip flag would have hidden.
@@ -2240,24 +2279,21 @@ open class MainActivityRuntime : ComponentActivity() {
             if (setupComplete.value) return
             if (romsDirs.value.isEmpty() && !launchHasGame) return
 
-            // The wizard's own test (getBiosInfoFromFd), and not an arcade board's BIOS, which
-            // cannot start a PS2 disc. The chosen one comes first if it is still there.
-            fun ps2Bios(file: File): Boolean = file.isFile && !file.name.startsWith(".") && runCatching {
-                val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
-                NativeApp.getBiosInfoFromFd(fd)?.let { !com.armsx2.arcade.Arcade.isArcadeBios(it) } == true
-            }.getOrDefault(false)
-            val chosen = bios.value?.takeIf { it.isNotEmpty() }?.let(::File)
-            val found = chosen?.takeIf(::ps2Bios)
-                ?: internalBiosDir(context).listFiles()?.sortedBy { it.name.lowercase() }?.firstOrNull(::ps2Bios)
-                ?: return
+            val prepared = biosAtStart(context).prepared(bios.value) ?: return
 
             android.util.Log.i("ARMSX2", "setup: a BIOS and a game are already in place, skipping the wizard")
-            bios.value = found.absolutePath
+            prepared.bios?.let { bios.value = it.absolutePath }
             prefs.edit(commit = true) {
-                putString("bios", found.absolutePath)
+                prepared.bios?.let { putString("bios", it.absolutePath) }
                 putBoolean("setupComplete", true)
             }
             setupComplete.value = true
+        }
+
+        private fun biosAtStart(context: Context) = com.armsx2.ui.bios.BiosAtStart(internalBiosDir(context)) { file ->
+            runCatching {
+                NativeApp.getBiosInfoFromFd(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).detachFd())
+            }.getOrNull()
         }
 
         fun finishSetup() {
@@ -3075,7 +3111,7 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         setupComplete.value = prefs.getBoolean("setupComplete", false)
         systemDir.value = prefs.getString("systemDir", null)
-        bios.value = prefs.getString("bios", null)
+        bios.value = biosAtStart(applicationContext).chosen(prefs.getString("bios", null))
         com.armsx2.ui.ps2.Ps2Mode.load()
         biosDir.value = prefs.getString("biosDir", null)
         // Load roms folders. New format: JSON array under "romsDirs" pref.
@@ -4833,7 +4869,8 @@ open class MainActivityRuntime : ComponentActivity() {
 
     private fun stepResolution(dir: Int) {
         val now = InGameOverlay.stepResolution(dir)
-        android.widget.Toast.makeText(this, "Resolution ${now}x", android.widget.Toast.LENGTH_SHORT).show()
+        val label = com.armsx2.i18n.I18n.get("hotkeys.resolution").format(now.toString().removeSuffix(".0") + "x")
+        android.widget.Toast.makeText(this, label, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     /** Cycle the panel through the refresh rates it supports AT THE CURRENT RESOLUTION, so the
@@ -6206,7 +6243,7 @@ open class MainActivityRuntime : ComponentActivity() {
             ControllerMappings.SysHotkey.TEXTURE_DUMP -> {
                 val on = runCatching { NativeApp.toggleTextureDumping() }.getOrDefault(false)
                 android.widget.Toast.makeText(this,
-                    if (on) "Texture dumping ON" else "Texture dumping OFF",
+                    com.armsx2.i18n.I18n.get(if (on) "hotkeys.textureDumping.on" else "hotkeys.textureDumping.off"),
                     android.widget.Toast.LENGTH_SHORT).show()
             }
             ControllerMappings.SysHotkey.FAST_FORWARD -> startFastForwardHold(deviceId, customKey)
@@ -6633,6 +6670,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Real finish only — a configuration recreate must NOT tear the second-display panel
         // down (it would flicker away and rebuild on every rotation/density change).
         runCatching { com.armsx2.SecondScreen.release(applicationContext) }
+        runCatching { autosaveBeforeFinish() }
         NativeApp.shutdown()
         // The game was stopped by the app's own exit. The VM thread's own clear races the kill
         // below, so do it here, where it is certain to run before the process goes.
@@ -6644,7 +6682,7 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleExternalLaunchIntent(intent: Intent?) {
-        com.armsx2.LaunchExtras.take(intent)
+        com.armsx2.LaunchExtras.take(applicationContext, intent)
         val raw = extractLaunchUri(intent) ?: return
         persistReadGrant(intent, raw)
         // Frontends (Cocoon/Daijisho/ES-DE) list the .cue, since that's the canonical disc

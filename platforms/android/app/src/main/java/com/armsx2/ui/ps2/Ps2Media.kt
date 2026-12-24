@@ -142,9 +142,11 @@ internal object Ps2Media {
         val owned: Boolean get() = tracks.isNotEmpty() && tracks.all { it.owned }
     }
 
-    /** A song's name as the CD Player shows it: its own title, else its file name without a leading track number. */
+    /** A song's name as the CD Player shows it: its own title, else its file name without a leading track number. The
+     *  number stays when nothing follows it but the "(2)" of a second file of that name ([addFile]). */
     fun songTitle(item: Item): String = item.title?.takeIf { it.isNotBlank() } ?: item.name.substringBeforeLast('.').let { n ->
-        n.replace(Regex("^\\d{1,3}\\s*[-._)]?\\s+"), "").ifBlank { n }
+        val rest = n.replace(Regex("^\\d{1,3}\\s*[-._)]?\\s+"), "")
+        if (rest.isBlank() || rest.matches(Regex("\\(\\d+\\)"))) n else rest
     }
 
     /** Album Covers: a CD's picture on it in the list and on the player's cube; on until switched off. */
@@ -348,12 +350,16 @@ internal object Ps2Media {
 
     /** Copies [uri] into the [kind] folder; false when it could not be read or is not a kind it plays. */
     fun import(context: Context, kind: Kind, uri: Uri): Boolean = runCatching {
-        val name = DocumentFile.fromSingleUri(context, uri)?.name ?: uri.lastPathSegment?.substringAfterLast('/') ?: return false
+        val name = fileName(DocumentFile.fromSingleUri(context, uri)?.name, uri.lastPathSegment) ?: return false
         if (!plays(kind, name)) return false
         if (!addFile(dir(context, kind), name) { context.contentResolver.openInputStream(uri) }) return false
         changes.intValue++
         true
     }.getOrDefault(false)
+
+    /** The name a picked file gets: the last part of the [given] one, else of its [path]. The app it comes from gives
+     *  the name, and one with folders in it would put the copy outside ours. */
+    internal fun fileName(given: String?, path: String?): String? = (given ?: path)?.substringAfterLast('/')
 
     /** The copy being made: hidden from the lists, and written over by the next import if the app ends before it is whole. */
     private const val PART = ".import"
