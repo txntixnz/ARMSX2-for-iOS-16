@@ -1277,6 +1277,13 @@ s64 FileSystem::FTell64(std::FILE* fp)
 
 s64 FileSystem::FSize64(std::FILE* fp)
 {
+#ifndef _WIN32
+	// A folder can be opened too, and its end lies wherever the file system likes: on ext4 at the largest offset there is.
+	struct stat st;
+	if (fstat(fileno(fp), &st) == 0 && S_ISDIR(st.st_mode))
+		return -1;
+#endif
+
 	const s64 pos = FTell64(fp);
 	if (pos >= 0)
 	{
@@ -1901,6 +1908,27 @@ bool FileSystem::DirectoryExists(const char* path)
 		return true;
 	else
 		return false;
+}
+
+bool FileSystem::DirectoryIsReadable(const char* path)
+{
+	const std::wstring wpath = GetWin32Path(path);
+	if (wpath.empty())
+		return false;
+
+	WIN32_FIND_DATAW wfd;
+	const HANDLE hFind = FindFirstFileW((wpath + L"\\*").c_str(), &wfd);
+	if (hFind == INVALID_HANDLE_VALUE)
+		return (GetLastError() == ERROR_FILE_NOT_FOUND); // the root of an empty drive
+
+	FindClose(hFind);
+	return true;
+}
+
+static bool EntryIsAbsent(const char* path)
+{
+	const std::wstring wpath = FileSystem::GetWin32Path(path);
+	return !wpath.empty() && GetFileAttributesW(wpath.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 bool FileSystem::DirectoryIsEmpty(const char* path)
@@ -2769,6 +2797,28 @@ bool FileSystem::DirectoryExists(const char* path)
 		return false;
 }
 
+bool FileSystem::DirectoryIsReadable(const char* path)
+{
+	DIR* const dir = opendir(path);
+	if (!dir)
+		return HostVFS::IsInstalled() && DirectoryExists(path); // one that only the host can reach
+
+	errno = 0;
+	const bool readable = (readdir(dir) || errno == 0);
+	closedir(dir);
+	return readable;
+}
+
+// A link is an entry, also when what it leads to is not there.
+static bool EntryIsAbsent(const char* path)
+{
+	struct stat st;
+	if (lstat(path, &st) == 0 || errno != ENOENT)
+		return false;
+	bool is_directory;
+	return !HostVFS::IsInstalled() || !HostVFS::StatPath(path, &is_directory);
+}
+
 bool FileSystem::DirectoryIsEmpty(const char* path)
 {
 	DIR* pDir = opendir(path);
@@ -3200,3 +3250,13 @@ FileSystem::POSIXLock::~POSIXLock()
 }
 
 #endif
+
+bool FileSystem::FileIsAbsent(const char* path)
+{
+	std::string folder(Path::GetDirectory(path));
+	if (folder.empty())
+		folder = Path::IsAbsolute(path) ? FS_OSPATH_SEPARATOR_STR : ".";
+
+	// Asked again after the folder: a card can have come back in between.
+	return path[0] != '\0' && EntryIsAbsent(path) && DirectoryIsReadable(folder.c_str()) && EntryIsAbsent(path);
+}

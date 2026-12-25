@@ -354,6 +354,12 @@ namespace
 	class TagDevice final : public CaptureDevice
 	{
 	public:
+		int m_loads = 0; ///< targets loaded from local memory
+		void DoDrawMultiStretchRects(const MultiStretchRect* rects, u32 count, GSTexture* dst, ShaderConvertSelector shader) override
+		{
+			m_loads += rects[0].src->GetUsage() == GSTexture::Texture;
+			CaptureDevice::DoDrawMultiStretchRects(rects, count, dst, shader);
+		}
 		std::unique_ptr<GSDownloadTexture> CreateDownloadTexture(u32 width, u32 height, GSTexture::Format format) override
 		{
 			return std::make_unique<TagDownload>(width, height, format, &m_tags);
@@ -724,6 +730,42 @@ namespace
 		EXPECT_EQ(Mismatches(kHeld), 0);
 	}
 
+	// The same over pages that local memory knows to hold zero from a clear (GSLocalMemory::FillPage): what it knows is
+	// about its own bytes, and the words are written first, so the buffer is loaded and not taken for cleared memory.
+	TEST_P(DepthFormatMoveHeld, AnotherDepthBufferPreloadedOverClearedPagesReadsTheWords)
+	{
+		GSConfig.PreloadFrameWithGSData = true;
+		ASSERT_NE(Hold(), nullptr);
+		for (u32 page = 0; page < kBW * kH / 32; page++)
+			m_gs->m_mem.FillPage(kDepthBP / 32 + page, 0, 0xFFFFFFFFu);
+		Tags()->m_loads = 0;
+		Packet p;
+		Environment(p, 0x3000 / 32, PSMCT32);
+		GIFReg r = {};
+		r.U64 = 0;
+		r.ZBUF.ZBP = (kDepthBP + 32 * kBW * 3) / 32;
+		r.ZBUF.PSM = PSMZ16 & 0xf;
+		p.Reg(GIF_A_D_REG_ZBUF_1, r);
+		r.U64 = 0;
+		r.TEST.ZTE = 1;
+		r.TEST.ZTST = ZTST_GEQUAL;
+		p.Reg(GIF_A_D_REG_TEST_1, r);
+		p.Vertex(0, 0, 5, 0, 0);
+		p.Vertex(kW << 4, 64 << 4, 5, 0, 0);
+		GIFRegPRIM prim = {};
+		prim.PRIM = GS_SPRITE;
+		p.Send(*m_gs, prim);
+		EXPECT_EQ(Materialised(), 1u);
+		EXPECT_GE(Tags()->m_loads, 1);
+		int bad = 0;
+		for (int y = 0; y < kH; y++)
+		{
+			for (int x = 0; x < kW; x++)
+				bad += m_gs->m_mem.ReadPixel32Z(x, y, kDepthBP, kBW) != kHeld;
+		}
+		EXPECT_EQ(bad, 0);
+	}
+
 	// A constant clear the renderer writes straight into local memory: over part of the pages the words go
 	// in first and the clear lands over them; over all of them the hold is dropped unread.
 	TEST_P(DepthFormatMoveHeld, AClearOfPartOfThePagesLandsOverTheWords)
@@ -739,6 +781,28 @@ namespace
 				const u32 got = m_gs->m_mem.ReadPixel32Z(x, y, kDepthBP, kBW);
 				const bool cleared = y >= 96 && y < 160;
 				bad += cleared ? (got != 0x80206040u) : (got != ((kBefore & 0xFF000000u) | kHeld));
+			}
+		}
+		EXPECT_EQ(bad, 0);
+	}
+
+	// The same where local memory knows that it holds the clear's word already: the words go in between.
+	TEST_P(DepthFormatMoveHeld, AClearOverPagesThatHoldItsWordLandsOverTheWords)
+	{
+		constexpr u32 kClear = 0x80206040u;
+		ASSERT_NE(Hold(), nullptr);
+		for (u32 page = 0; page < kBW * kH / 32; page++)
+			m_gs->m_mem.FillPage(kDepthBP / 32 + page, kClear, 0xFFFFFFFFu);
+		DrawColour(kDepthBP + 32 * kBW * 3, PSMCT32, kW, 64); // page rows 3 and 4
+		EXPECT_EQ(Materialised(), 1u);
+		int bad = 0;
+		for (int y = 0; y < kH; y++)
+		{
+			for (int x = 0; x < kW; x++)
+			{
+				const u32 got = m_gs->m_mem.ReadPixel32Z(x, y, kDepthBP, kBW);
+				const bool cleared = y >= 96 && y < 160;
+				bad += got != (cleared ? kClear : ((kClear & 0xFF000000u) | kHeld));
 			}
 		}
 		EXPECT_EQ(bad, 0);

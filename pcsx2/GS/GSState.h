@@ -76,6 +76,16 @@ private:
 	GIFPackedRegHandler m_fpGIFPackedRegHandlerXYZ[8][4] = {};
 
 	void CheckFlushes();
+	// Whether the register handler asks CheckFlushes, before the vertex is kicked. Where it can be that the primitive is not
+	// drawn, the kick asks, which knows its position: for a point, and for a line whose coverage is lost. Draw buffering
+	// reorders draws, and never looked past such a primitive.
+	template <u32 prim> bool AsksBeforeKick() const;
+	template <u32 prim> bool LineCoverageLost() const;
+	bool SkipsLineWithoutCoverage(u32 skip);
+	bool LineSmoothsTriangles();
+	bool PointLeavesDrawOpen(u32 skip);
+	bool UndrawnLeavesDrawOpen();
+	bool PendingDrawReadsItsTarget() const;
 
 	void GIFPackedRegHandlerNull(const GIFPackedReg* RESTRICT r);
 	void GIFPackedRegHandlerRGBA(const GIFPackedReg* RESTRICT r);
@@ -590,6 +600,9 @@ protected:
 	bool IsCoverageAlphaFixedOne();
 	bool AA1LineCoverageFromPixelRuns();
 	bool AA1LineCoverageFromPixelRunsLive(bool tme, bool tcc);
+	/// Whether an antialiased line with these registers does not carry its coverage, because its texture brings an alpha.
+	/// The texture function replaces the vertex's alpha with it, or mixes the two.
+	bool AA1LineCoverageLost(bool tme, bool tcc) const { return tme && tcc && LineCoverageIsVertexAlpha(); }
 	virtual bool IsCoverageAlphaSupported();
 	// Whether the engine builds the console's own S, T and Q planes for the current draw
 	// (GSVertexQDivide.h GSUseConsolePlane). Then the texel rounding in DrawRecordTail
@@ -732,6 +745,9 @@ public:
 
 	u32 m_target_offset = 0;
 	u8 m_scanmask_used = 0;
+	// A primitive that is not drawn left the pending draw open although the registers differed from the draw's
+	// (UndrawnLeavesDrawOpen).
+	bool m_draw_open_past_undrawn = false;
 	u32 m_dirty_gs_regs = 0;
 	int m_backed_up_ctx = 0;
 	std::vector<GSUploadQueue> m_draw_transfers;
@@ -755,6 +771,20 @@ public:
 
 	GSPerfMon m_perfmon_frame; // The counters at the last vsync.
 	GSPerfMon m_perfmon_draw;  // The counters after the last draw, kept up while SaveDrawStats is on.
+
+	// Lines that smooth triangles (LineSmoothsTriangles). Written when such a line comes and never for a triangle.
+	struct EdgeLines
+	{
+		// s_n and the indices of the pending draw at the last line that was left out.
+		u64 draw = ~0ull;
+		u32 indices = 0;
+
+		// The vertices of the last triangles before a line that had no edge of them, three a triangle. Not an array: that
+		// would put the members after it, which every kick reads, out of the reach of one load.
+		u64 missed_draw = ~0ull;
+		std::vector<GSVertex> missed;
+	};
+	EdgeLines m_edge_lines;
 
 	static constexpr u32 STATE_VERSION = 9;
 
@@ -869,12 +899,12 @@ public:
 	void SetDrawBuffDirty();
 	bool CanBufferNewDraw();
 	void Flush(GSFlushReason reason);
-	void FlushDraw(GSFlushReason reason);
+	void FlushDraw(GSFlushReason reason, u32 unused_prim);
 	u32 CalcMask(int exp, int max_exp);
 	/// Tells the field's show where the draw in the vertex buffer goes (GSNoteDraw).
 	void NotePendingDraw();
 	bool HasPendingDraw() const { return m_index->tail > 0; }
-	void FlushPrim();
+	void FlushPrim(u32 unused_prim);
 	bool TestDrawChanged();
 	__fi void FlushWrite()
 	{
@@ -904,6 +934,11 @@ public:
 	/// True when this renderer's draws clear SCANMSK in the parse environment (the GSC_IRem hook).
 	/// The split front asks the back, and repeats the clear on its own environment.
 	virtual bool DrawClearsScanMask() const { return false; }
+
+	/// The GS writes the coverage of an antialiased line's pixels as their alpha. True when this renderer hands the
+	/// coverage to the pixel program as the vertex's alpha: the hardware renderer, unless the vertex shader expands the
+	/// lines (HWAA1). The split front asks the back.
+	virtual bool LineCoverageIsVertexAlpha() const { return false; }
 
 	/// True when a local-to-local move can be taken by a GameDB move hook, which leaves TRXDIR at
 	/// 2 where the ordinary move sets it to 3.
@@ -1026,7 +1061,7 @@ public:
 		PushRecordInPlace<T>(type, [&rec](T& dst) { std::memcpy(&dst, &rec, sizeof(T)); });
 	}
 
-	GSVector4i GetTEX0Rect(GSDrawingContext prev_ctx);
+	static GSVector4i GetTEX0Rect(const GSDrawingContext& prev_ctx);
 	void CheckWriteOverlap(bool req_write, bool req_read);
 	void Write(const u8* mem, int len);
 	void Read(u8* mem, int len);
@@ -1161,6 +1196,8 @@ public:
 
 	// The back object's grid: this object culls the primitives the back will draw.
 	GSVertexKernels::CullGrid EngineCullGrid() const override { return m_back->m_cull_grid; }
+
+	bool LineCoverageIsVertexAlpha() const override { return m_back->LineCoverageIsVertexAlpha(); }
 
 	// Once per frame, after the (drained) vsync executed on the back object:
 	// re-mirror present-side state the back mutated (Merge's scanmask

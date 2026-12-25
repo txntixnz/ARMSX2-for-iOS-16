@@ -1354,6 +1354,8 @@ bool QtHost::InitializeConfig()
 			return false;
 		}
 
+		if (s_base_settings_interface->IsFileUnread())
+			s_base_settings_interface->Clear(); // or it could not be replaced
 		VMManager::SetDefaultSettings(*s_base_settings_interface, true, true, true, true, true);
 
 		// Flag for running the setup wizard if this is our first run. We want to run it next time if they don't finish it.
@@ -1384,12 +1386,11 @@ bool QtHost::InitializeConfig()
 
 	// Layer secrets ini on top
 	const std::string secrets_path = Path::Combine(EmuFolders::Settings, "secrets.ini");
-	const bool secrets_settings_exists = FileSystem::FileExists(secrets_path.c_str());
 	Console.WriteLnFmt("Loading secrets from {}.", secrets_path);
 
 	s_secrets_settings_interface = std::make_unique<INISettingsInterface>(std::move(secrets_path));
 	Host::Internal::SetSecretsSettingsLayer(s_secrets_settings_interface.get());
-	if (!secrets_settings_exists || !s_secrets_settings_interface->Load())
+	if (!s_secrets_settings_interface->Load())
 	{
 		if (!s_base_settings_interface->Save(&error))
 		{
@@ -1435,12 +1436,26 @@ void QtHost::SaveSettings()
 {
 	pxAssertRel(!g_emu_thread->isOnEmuThread(), "Saving should happen on the UI thread.");
 
+	// Told once, and again after they could be saved in between. The settings are all in memory.
+	static bool told = false;
+	Error error;
+	bool saved;
 	{
-		Error error;
 		auto lock = Host::GetSettingsLock();
-		if (!s_base_settings_interface->Save(&error))
-			Console.ErrorFmt("Failed to save settings: {}", error.GetDescription());
+		saved = s_base_settings_interface->Save(&error);
 	}
+	if (!saved)
+	{
+		Console.ErrorFmt("Failed to save settings: {}", error.GetDescription());
+		if (!told)
+		{
+			Host::ReportErrorAsync(TRANSLATE_SV("QtHost", "Error"),
+				fmt::format(TRANSLATE_FS("QtHost", "The global settings could not be saved:\n{}\n\nThey stay as you set them until "
+												   "ARMSX2 is closed, and are saved with the next change that can be saved."),
+					error.GetDescription()));
+		}
+	}
+	told = !saved;
 
 	if (s_settings_save_timer)
 	{
@@ -1566,36 +1581,24 @@ bool QtHost::SaveGameSettings(SettingsInterface* sif, bool delete_if_empty)
 {
 	INISettingsInterface* ini = static_cast<INISettingsInterface*>(sif);
 	Error error;
-
-	// if there's no keys, just toss the whole thing out
-	if (delete_if_empty && ini->IsEmpty())
+	bool saved;
+	if (delete_if_empty)
 	{
-		INFO_LOG("Removing empty gamesettings ini {}", Path::GetFileName(ini->GetFileName()));
-		if (FileSystem::FileExists(ini->GetFileName().c_str()) &&
-			!FileSystem::DeleteFilePath(ini->GetFileName().c_str(), &error))
-		{
-			Host::ReportErrorAsync(
-				TRANSLATE_SV("QtHost", "Error"),
-				fmt::format(TRANSLATE_FS("QtHost", "An error occurred while deleting empty game settings:\n{}"),
-					error.GetDescription()));
-			return false;
-		}
-
-		return true;
+		saved = ini->SaveOrDelete(&error);
+	}
+	else
+	{
+		ini->RemoveEmptySections();
+		saved = ini->Save(&error);
 	}
 
-	// clean unused sections, stops the file being bloated
-	sif->RemoveEmptySections();
-
-	if (!sif->Save(&error))
+	if (!saved)
 	{
 		Host::ReportErrorAsync(
 			TRANSLATE_SV("QtHost", "Error"),
 			fmt::format(TRANSLATE_FS("QtHost", "An error occurred while saving game settings:\n{}"), error.GetDescription()));
-		return false;
 	}
-
-	return true;
+	return saved;
 }
 
 std::optional<bool> QtHost::DownloadFile(QWidget* parent, const QString& title, std::string url, std::vector<u8>* data)

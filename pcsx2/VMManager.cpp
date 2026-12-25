@@ -1771,10 +1771,21 @@ void VMManager::Internal::UpdateEmuFolders()
 	const std::string old_patches_directory(EmuFolders::Patches);
 	const std::string old_memcards_directory(EmuFolders::MemoryCards);
 	const std::string old_textures_directory(EmuFolders::Textures);
+	const std::string old_game_settings_directory(EmuFolders::GameSettings);
+	const std::string old_input_profiles_directory(EmuFolders::InputProfiles);
 
 	auto lock = Host::GetSettingsLock();
 	EmuFolders::LoadConfig(*Host::Internal::GetBaseSettingsLayer());
-	EmuFolders::EnsureFoldersExist();
+
+	// These folders were made at the start. When one is gone, and no other was chosen for it, its card was taken out. A new
+	// one in its place would pass for the one on the card, with nothing in it.
+	const auto gone = [](const std::string& folder) { return !folder.empty() && !FileSystem::DirectoryExists(folder.c_str()); };
+	if (!gone(EmuFolders::Settings) &&
+		!(EmuFolders::GameSettings == old_game_settings_directory && gone(EmuFolders::GameSettings)) &&
+		!(EmuFolders::InputProfiles == old_input_profiles_directory && gone(EmuFolders::InputProfiles)))
+	{
+		EmuFolders::EnsureFoldersExist();
+	}
 
 	if (VMManager::HasValidVM())
 	{
@@ -1885,6 +1896,14 @@ std::string VMManager::GetSerialForGameSettings()
 void (*g_android_before_game_settings_load)(const std::string& serial, const std::string& path) = nullptr;
 #endif
 
+// A running game keeps the settings it has while their file cannot be read, as when its card was taken out. Without them
+// it would go on with the global ones in the middle of play. Settings of another file are not kept.
+static std::unique_ptr<INISettingsInterface> KeepSettingsOf(
+	const std::string_view filename, std::unique_ptr<INISettingsInterface>& in_use)
+{
+	return (in_use && in_use->GetFileName() == filename) ? std::move(in_use) : nullptr;
+}
+
 bool VMManager::UpdateGameSettingsLayer()
 {
 	std::unique_ptr<INISettingsInterface> new_interface;
@@ -1897,10 +1916,10 @@ bool VMManager::UpdateGameSettingsLayer()
 			g_android_before_game_settings_load(serial, GetGameSettingsPath(serial, s_disc_crc));
 #endif
 		std::string filename(FindGameSettingsPath(serial, s_disc_crc));
-		if (FileSystem::FileExists(filename.c_str()))
+		if (!FileSystem::FileIsAbsent(filename.c_str()))
 		{
 			Console.WriteLn("Loading game settings from '%s'...", filename.c_str());
-			new_interface = std::make_unique<INISettingsInterface>(std::move(filename));
+			new_interface = std::make_unique<INISettingsInterface>(filename);
 #ifdef __ANDROID__
 			const bool editable = new_interface->LoadForEdit();
 #else
@@ -1908,8 +1927,18 @@ bool VMManager::UpdateGameSettingsLayer()
 #endif
 			if (!editable && !new_interface->Load())
 			{
-				Console.Error("Failed to parse game settings ini '%s'", new_interface->GetFileName().c_str());
-				new_interface.reset();
+				Console.Error("Failed to read game settings ini '%s'", filename.c_str());
+				new_interface = KeepSettingsOf(filename, s_game_settings_interface);
+				// The file of the old name is not found while nothing can be found.
+				if (!new_interface && s_disc_crc != 0)
+					new_interface = KeepSettingsOf(GetGameSettingsPath({}, s_disc_crc), s_game_settings_interface);
+				if (new_interface || FileSystem::FileExists(filename.c_str()))
+				{
+					Host::AddIconOSDMessage("GameSettingsUnread", ICON_FA_TRIANGLE_EXCLAMATION,
+						new_interface ? TRANSLATE_SV("VMManager", "The settings of this game cannot be read. It keeps the ones it has.") :
+										TRANSLATE_SV("VMManager", "The settings of this game cannot be read. It runs with the global settings."),
+						Host::OSD_WARNING_DURATION);
+				}
 			}
 #ifdef __ANDROID__
 			else if (!editable)
@@ -1943,15 +1972,16 @@ bool VMManager::UpdateGameSettingsLayer()
 	if (!input_profile_name.empty())
 	{
 		const std::string filename(GetInputProfilePath(input_profile_name));
-		if (FileSystem::FileExists(filename.c_str()))
+		if (!FileSystem::FileIsAbsent(filename.c_str()))
 		{
 			Console.WriteLn("Loading input profile from '%s'...", filename.c_str());
-			input_interface = std::make_unique<INISettingsInterface>(std::move(filename));
+			input_interface = std::make_unique<INISettingsInterface>(filename);
 			if (!input_interface->Load())
 			{
-				Console.Error("Failed to parse input profile ini '%s'", input_interface->GetFileName().c_str());
-				input_interface.reset();
-				input_profile_name = {};
+				Console.Error("Failed to read input profile ini '%s'", filename.c_str());
+				input_interface = KeepSettingsOf(filename, s_input_settings_interface);
+				if (!input_interface)
+					input_profile_name = {};
 			}
 		}
 		else
