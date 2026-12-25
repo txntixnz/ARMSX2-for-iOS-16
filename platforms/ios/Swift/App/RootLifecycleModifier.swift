@@ -62,6 +62,11 @@ struct RootLifecycleModifier: ViewModifier {
         .task {
             session.startAutomaticGameIfNeeded()
         }
+        .onChange(of: settings.localizedLayoutDirection, initial: true) { _, direction in
+            // RootView's own setting stops at sheets and alerts.
+            UIApplication.shared.appWindowScene?.traitOverrides.layoutDirection =
+                direction == .rightToLeft ? .rightToLeft : .leftToRight
+        }
         .onChange(of: session.automaticGameStartupPending) { _, pending in
             // Update the destination before releasing the startup music gate;
             // controller-owned JIT prompts are not an emulation Quick Menu.
@@ -101,6 +106,7 @@ struct RootLifecycleModifier: ViewModifier {
             )
         ) { _ in
             MenuAudioPackManager.shared.setApplicationActive(true)
+            if menuScreenActive { SaveStateAutoSave.shared.appReturns() }
             menuControllerInput.applicationDidBecomeActive()
             settings.appearance.restoreDefaultAppearanceAfterAutomaticNoJITIfNeeded(
                 jitAvailable: ARMSX2Bridge.isJITAvailable()
@@ -129,6 +135,8 @@ struct RootLifecycleModifier: ViewModifier {
             )
         ) { _ in
             MenuAudioPackManager.shared.setApplicationActive(false)
+            // The game screen does this itself, but it is gone while a game waits behind the library.
+            if menuScreenActive, session.runningGameName != nil { SaveStateAutoSave.shared.appLeaves {} }
         }
         .onReceive(
             NotificationCenter.default.publisher(

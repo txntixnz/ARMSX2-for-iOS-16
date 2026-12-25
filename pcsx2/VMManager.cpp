@@ -179,6 +179,7 @@ namespace VMManager
 	static void ApplyArcadeSessionSettings(SettingsInterface& si);
 	static u32 GetCRCForPatches();
 	static void UpdateDiscDetails(bool booting);
+	static std::string GetMemcardFilters();
 	static void ClearDiscDetails();
 	static void HandleELFChange(bool verbose_patches_if_changed);
 	static void UpdateELFInfo(std::string elf_path);
@@ -390,6 +391,11 @@ void VMManager::Internal::SetLimiterForTests(LimiterModeType mode, float speed, 
 void VMManager::Internal::SetStateForTests(VMState state)
 {
 	s_state.store(state, std::memory_order_release);
+}
+
+void VMManager::Internal::SetDiscSerialForTests(std::string serial)
+{
+	s_disc_serial = std::move(serial);
 }
 #endif
 
@@ -1795,16 +1801,10 @@ void VMManager::Internal::UpdateEmuFolders()
 
 		if (EmuFolders::MemoryCards != old_memcards_directory)
 		{
-			std::string memcardFilters = "";
-			if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
-			{
-				memcardFilters = game->memcardFiltersAsString();
-			}
-
 			AutoEject::SetAll();
 
 			if (!GSDumpReplayer::IsReplayingDump())
-				FileMcd_Reopen(memcardFilters.empty() ? s_disc_serial : memcardFilters);
+				FileMcd_Reopen(GetMemcardFilters());
 		}
 
 		if (EmuFolders::Textures != old_textures_directory)
@@ -2002,9 +2002,21 @@ bool VMManager::ReloadGameSettingsLayer()
 	return UpdateGameSettingsLayer();
 }
 
+/// The saves a folder memory card shows.
+std::string VMManager::GetMemcardFilters()
+{
+	std::unique_lock lock(s_info_mutex);
+	// The empty part after the slash matches every folder, so the PS2's own menu lists all saves.
+	if (s_disc_serial == BiosSerial && s_current_crc == 0)
+		return "/";
+
+	const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial);
+	std::string filters = game ? game->memcardFiltersAsString() : std::string();
+	return filters.empty() ? s_disc_serial : filters;
+}
+
 void VMManager::UpdateDiscDetails(bool booting)
 {
-	std::string memcardFilters;
 	{
 		// Only need to protect writes with the mutex.
 		std::unique_lock lock(s_info_mutex);
@@ -2111,8 +2123,6 @@ void VMManager::UpdateDiscDetails(bool booting)
 				{
 					title = std::move(game_title);
 				}
-
-				memcardFilters = game->memcardFiltersAsString();
 			}
 			else
 			{
@@ -2168,7 +2178,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 		Achievements::GameChanged(s_disc_crc, s_current_crc);
 		ReloadPINE();
 		UpdateDiscordPresence(s_state.load(std::memory_order_relaxed) == VMState::Initializing);
-		FileMcd_Reopen(memcardFilters.empty() ? s_disc_serial : memcardFilters);
+		FileMcd_Reopen(GetMemcardFilters());
 	}
 }
 
@@ -3438,6 +3448,9 @@ static void FinishStateLoad(const char* filename)
 {
 	Host::OnSaveStateLoaded(filename, true);
 	GSPace::OnStateLoaded();
+	// A state taken in the game skips the entry point, which normally reports this.
+	if (s_elf_executed)
+		VMManager::NotifyBootPatchesApplied();
 	PadScript::OnStateLoaded();
 	if (g_InputRecording.isActive())
 	{
@@ -5246,17 +5259,8 @@ void VMManager::CheckForMemoryCardConfigChanges(const Pcsx2Config& old_config)
 		}
 	}
 	// force reindexing, mc folder code is janky
-	std::string sioSerial;
-	{
-		std::unique_lock lock(s_info_mutex);
-		if (const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(s_disc_serial))
-			sioSerial = game->memcardFiltersAsString();
-		if (sioSerial.empty())
-			sioSerial = s_disc_serial;
-	}
-
 	if (!GSDumpReplayer::IsReplayingDump())
-		FileMcd_Reopen(sioSerial);
+		FileMcd_Reopen(GetMemcardFilters());
 }
 
 void VMManager::CheckForMiscConfigChanges(const Pcsx2Config& old_config)
@@ -5300,8 +5304,8 @@ void VMManager::CheckForMiscConfigChanges(const Pcsx2Config& old_config)
 void VMManager::CheckForConfigChanges(const Pcsx2Config& old_config)
 {
 	PineDebug::CheckPolicy();
-#ifdef __ANDROID__
-	// Android's live Turbo multiplier comes from the slider. Neither a settings
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+	// The live Turbo multiplier comes from the slider or a shortcut. Neither a settings
 	// reload nor an ELF change should replace it with the INI default.
 	if (HasValidVM() && s_limiter_mode == LimiterModeType::Turbo)
 		EmuConfig.EmulationSpeed.TurboScalar = old_config.EmulationSpeed.TurboScalar;
@@ -5309,8 +5313,10 @@ void VMManager::CheckForConfigChanges(const Pcsx2Config& old_config)
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 	// GSreopen would recreate the Metal device under the running game, so a
 	// renderer, AA1 or back thread change brought in by a reload waits for the next boot.
+	// So does another memory card: a game keeps the card table it has read.
 	if (MTGS::IsOpen())
 	{
+		std::copy(std::begin(old_config.Mcd), std::end(old_config.Mcd), std::begin(EmuConfig.Mcd));
 		EmuConfig.GS.Renderer = old_config.GS.Renderer;
 		EmuConfig.GS.HWAA1 = old_config.GS.HWAA1;
 		EmuConfig.GS.BackThread = old_config.GS.BackThread;

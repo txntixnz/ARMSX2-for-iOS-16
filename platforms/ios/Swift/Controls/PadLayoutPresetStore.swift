@@ -26,6 +26,11 @@ struct PadLayoutPreset: Codable, Equatable, Identifiable {
             ?? (deviceClass == .duo ? classSnapshots?[PadDeviceClass.phone.rawValue] : nil)
             ?? snapshot
     }
+
+    /// The layout kept from before there were presets was saved under the name that now means having none.
+    @MainActor var title: String {
+        displayName == "Current Layout" ? SettingsStore.shared.localized("My Layout") : displayName
+    }
 }
 
 extension PadLayoutPreset {
@@ -279,6 +284,7 @@ final class PadLayoutPresetStore {
     @discardableResult
     func importLayout(data: Data, fallbackName: String?) throws -> PadLayoutPreset {
         let imported = try PadLayoutImportExport.decodeImport(from: data, fallbackName: fallbackName)
+        PadMacroLibrary.shared.add(imported.macros)
         return createPreset(
             named: uniqueDisplayName(imported.displayName ?? "Imported Layout"),
             snapshot: imported.snapshot,

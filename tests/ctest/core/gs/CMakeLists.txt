@@ -121,6 +121,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_run_snapshot_tests.cpp
 	gs_blend_carry_tests.cpp
 	gs_over_one_two_pass_tests.cpp
+	gs_fetch_depth_feedback_tests.cpp
 	gs_autoflush_engine_level_tests.cpp
 	gs_kick_publish_tests.cpp
 	gs_pending_draw_tests.cpp
@@ -171,6 +172,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_texture_replacement_loader_tests.cpp
 	gs_texture_replacement_worker_tests.cpp
 	gs_texture_replacement_mipmap_tests.cpp
+	gs_texture_replacement_levels_tests.cpp
 	gs_texture_name_pin_tests.cpp
 	gs_block_id_tests.cpp
 )

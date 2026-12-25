@@ -58,8 +58,27 @@ struct GameLibraryToolbar: ToolbarContent {
             }
         }
         ToolbarItem(id: "menu.import", placement: .topBarTrailing) {
-            Button {
-                coordinator.openGameImporter()
+            Menu {
+                Button(settings.localized("Import Games"), systemImage: "square.and.arrow.down") {
+                    coordinator.openGameImporter()
+                }
+                Button(settings.localized("New Folder"), systemImage: "folder.badge.plus") {
+                    library.arrangement.styledFolder = LibraryLayout.Folder()
+                }
+                .disabled(!library.arrangement.hasLooseGames)
+                Button(settings.localized("Edit Library"), systemImage: "rectangle.3.group") {
+                    library.arrangement.beginEditing()
+                }
+                .disabled(libraryIsEmpty)
+                Picker(selection: Binding(
+                    get: { library.arrangement.sort }, set: { library.arrangement.sort(by: $0) }
+                )) {
+                    ForEach(library.arrangement.sorts, id: \.title) { Text(settings.localized($0.title)).tag($0.sort) }
+                } label: {
+                    Label(settings.localized("Sort"), systemImage: "arrow.up.arrow.down")
+                }
+                .pickerStyle(.menu)
+                .disabled(libraryIsEmpty)
             } label: {
                 Image(systemName: "plus")
                     .modifier(coordinator.controllerToolbarFocus(
@@ -69,7 +88,7 @@ struct GameLibraryToolbar: ToolbarContent {
                     ))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(settings.localized("Import Games"))
+            .accessibilityLabel(settings.localized("Add"))
         }
         .prefersVerticalBar()
         ToolbarItem(id: "menu.layout", placement: .topBarTrailing) {
@@ -93,7 +112,7 @@ struct GameLibraryToolbar: ToolbarContent {
                 Divider()
 
                 Button {
-                    coordinator.presentGameLibraryViewOptions()
+                    library.arrangement.beginEditing(showingViewOptions: true)
                 } label: {
                     Label(
                         settings.localized(
@@ -117,6 +136,16 @@ struct GameLibraryToolbar: ToolbarContent {
             Menu {
                 Button {
                     coordinator.presentMenuPanel {
+                        coordinator.openSearch()
+                    }
+                } label: {
+                    Label(settings.localized("Search Games"), systemImage: "magnifyingglass")
+                }
+                .disabled(libraryIsEmpty)
+                Divider()
+
+                Button {
+                    coordinator.presentMenuPanel {
                         coordinator.pendingCoverGameName = nil
                         coordinator.showCoverImporter = true
                     }
@@ -124,12 +153,16 @@ struct GameLibraryToolbar: ToolbarContent {
                     Label(settings.localized("Import Local Covers"), systemImage: "photo.badge.plus")
                 }
 
-                Button {
-                    library.downloadMissingCovers()
-                } label: {
-                    Label(settings.localized("Download Missing Covers"), systemImage: "icloud.and.arrow.down")
+                if coverStore.downloadProgress != nil {
+                    Button(settings.localized("Stop Download"), systemImage: "xmark.circle", action: library.stopCoverDownload)
+                } else {
+                    Button {
+                        library.downloadMissingCovers()
+                    } label: {
+                        Label(settings.localized("Download Missing Covers"), systemImage: "icloud.and.arrow.down")
+                    }
+                    .disabled(coverStore.isDownloadingCovers || libraryIsEmpty)
                 }
-                .disabled(coverStore.isDownloadingCovers || libraryIsEmpty)
 
                 Button {
                     coordinator.presentMenuPanel {
@@ -142,10 +175,10 @@ struct GameLibraryToolbar: ToolbarContent {
 
                 Button {
                     coordinator.presentMenuPanel {
-                        coverStore.resetCoverURLTemplate()
+                        coordinator.askToResetCoverSource()
                     }
                 } label: {
-                    Label(settings.localized("Reset Cover Template"), systemImage: "arrow.counterclockwise")
+                    Label(settings.localized("Reset Cover Source"), systemImage: "arrow.counterclockwise")
                 }
                 Divider()
                 Button {

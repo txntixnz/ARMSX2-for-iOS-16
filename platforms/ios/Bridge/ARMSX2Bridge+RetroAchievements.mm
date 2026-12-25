@@ -358,6 +358,7 @@ static NSURL* ARMSX2RALibraryCacheURL(NSString* name)
 
 static NSString* ARMSX2RADiscHash(NSString* path)
 {
+    path = ARMSX2DiscsAtPath(path).firstObject ?: path;
     NSDictionary* attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     if (!attributes)
         return nil;
@@ -370,8 +371,8 @@ static NSString* ARMSX2RADiscHash(NSString* path)
 
     std::string hash;
     {
-        // Hashing repoints the global CDVD: hold the boot gate, as ARMSX2PopulateGameListEntryForISO does.
-        const std::lock_guard<std::mutex> bootLock(s_vmMutex);
+        // Hashing repoints the global CDVD: hold the disc read lock, as ARMSX2PopulateGameListEntryForISO does.
+        const std::lock_guard<std::mutex> readLock(s_discReadMutex);
         if (s_vmThreadActive.load(std::memory_order_acquire) || s_requestVMBoot.load(std::memory_order_acquire))
             return nil;
         hash = Achievements::GetGameHashForImage(path.UTF8String);

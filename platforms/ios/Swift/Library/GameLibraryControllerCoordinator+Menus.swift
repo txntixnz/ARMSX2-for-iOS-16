@@ -64,13 +64,20 @@ extension GameLibraryControllerCoordinator {
         }
     }
 
+    var startCardFocusesGames: Bool { focusesGamesStep || BIOSLibraryState.shared.hasBootableBIOS }
+
     func handleEmptyLibraryControllerCommand(
         _ command: MenuControllerCommand
     ) {
         switch command {
         case .activate:
-            openGameImporter()
+            guard library.hasLoaded else { return }
+            startCardFocusesGames ? openGameImporter() : openBIOSImporter()
             controllerInput?.playFeedback(.destination)
+        case .up where focusesGamesStep && !BIOSLibraryState.shared.hasBootableBIOS,
+             .down where !startCardFocusesGames:
+            focusesGamesStep.toggle()
+            controllerInput?.playFeedback(.move(command))
         case .up, .upLeft, .upRight, .back:
             controllerInput?.setNavigationZone(.topToolbar)
             controllerInput?.playFeedback(command == .back ? .back : .move(.up))
@@ -97,37 +104,6 @@ extension GameLibraryControllerCoordinator {
         case .more:
             presentControllerMoreMenu()
         }
-    }
-
-    func presentGameLibraryViewOptions() {
-        gameLibraryViewOptionsPreview = nil
-        gameLibraryViewOptionsBaseline = appearance.snapshot(
-            isLandscape: usesLandscapeGameCardScale
-        )
-        gameLibraryViewOptionsPresented = true
-        MenuAudioPackManager.shared.playEvent(.contextMenu)
-    }
-
-    func cancelGameLibraryViewOptions() {
-        closeGameLibraryViewOptions(restoringBaseline: true)
-    }
-
-    func applyGameLibraryViewOptions() {
-        closeGameLibraryViewOptions(restoringBaseline: false)
-    }
-
-    private func closeGameLibraryViewOptions(restoringBaseline: Bool) {
-        guard gameLibraryViewOptionsPresented else { return }
-        if restoringBaseline, let gameLibraryViewOptionsBaseline {
-            appearance.restore(
-                gameLibraryViewOptionsBaseline,
-                isLandscape: usesLandscapeGameCardScale
-            )
-        }
-        gameLibraryViewOptionsPreview = nil
-        gameLibraryViewOptionsBaseline = nil
-        gameLibraryViewOptionsPresented = false
-        MenuAudioPackManager.shared.playEvent(.return)
     }
 
     var controllerLayoutMenuActions: [ControllerNavigationAlertAction] {
@@ -167,12 +143,49 @@ extension GameLibraryControllerCoordinator {
     var controllerMoreMenuActions: [ControllerNavigationAlertAction] {
         var actions = [
             ControllerNavigationAlertAction(
+                id: "search-games",
+                title: settings.localized("Search Games"),
+                systemImage: "magnifyingglass"
+            ),
+            ControllerNavigationAlertAction(
+                id: "edit-library",
+                title: settings.localized("Edit Library"),
+                systemImage: "rectangle.3.group"
+            ),
+            ControllerNavigationAlertAction(
                 id: "import-local-covers",
                 title: settings.localized("Import Local Covers"),
                 systemImage: "photo.badge.plus"
             ),
         ]
-        if !coverStore.isDownloadingCovers && !library.games.isEmpty {
+        if library.arrangement.hasLooseGames {
+            actions.insert(
+                ControllerNavigationAlertAction(
+                    id: "new-folder",
+                    title: settings.localized("New Folder"),
+                    systemImage: "folder.badge.plus"
+                ),
+                at: 1
+            )
+        }
+        if !library.games.isEmpty {
+            actions.append(
+                ControllerNavigationAlertAction(
+                    id: "sort",
+                    title: settings.localized("Sort"),
+                    systemImage: "arrow.up.arrow.down"
+                )
+            )
+        }
+        if coverStore.downloadProgress != nil {
+            actions.append(
+                ControllerNavigationAlertAction(
+                    id: "stop-cover-download",
+                    title: settings.localized("Stop Download"),
+                    systemImage: "xmark.circle"
+                )
+            )
+        } else if !coverStore.isDownloadingCovers && !library.games.isEmpty {
             actions.append(
                 ControllerNavigationAlertAction(
                     id: "download-missing-covers",
@@ -190,7 +203,7 @@ extension GameLibraryControllerCoordinator {
                 ),
                 ControllerNavigationAlertAction(
                     id: "reset-cover-template",
-                    title: settings.localized("Reset Cover Template"),
+                    title: settings.localized("Reset Cover Source"),
                     systemImage: "arrow.counterclockwise"
                 ),
                 ControllerNavigationAlertAction(
@@ -266,6 +279,25 @@ extension GameLibraryControllerCoordinator {
         guard actions.indices.contains(index) else { return }
         dismissControllerMoreMenu(playsFeedback: false)
         switch actions[index].id {
+        case "search-games":
+            openSearch()
+            controllerInput?.playFeedback(.destination)
+        case "new-folder":
+            library.arrangement.styledFolder = LibraryLayout.Folder()
+            controllerInput?.playFeedback(.destination)
+        case "edit-library":
+            library.arrangement.beginEditing(showingViewOptions: true)
+            controllerInput?.playFeedback(.destination)
+        case "sort":
+            let arrangement = library.arrangement
+            ControllerPrompt.shared.ask(
+                settings.localized("Sort"),
+                message: "",
+                actions: arrangement.sorts.map { title, sort in
+                    .init(title: settings.localized(title) + (sort == arrangement.sort ? "  ✓" : "")) { arrangement.sort(by: sort) }
+                } + [.cancel]
+            )
+            controllerInput?.playFeedback(.destination)
         case "import-local-covers":
             presentMenuPanel { [self] in
                 pendingCoverGameName = nil
@@ -275,6 +307,9 @@ extension GameLibraryControllerCoordinator {
         case "download-missing-covers":
             library.downloadMissingCovers()
             controllerInput?.playFeedback(.activate)
+        case "stop-cover-download":
+            library.stopCoverDownload()
+            controllerInput?.playFeedback(.activate)
         case "cover-source":
             presentMenuPanel { [self] in
                 coverTemplateDraft = coverStore.coverURLTemplate
@@ -282,9 +317,7 @@ extension GameLibraryControllerCoordinator {
             }
             controllerInput?.playFeedback(.contextMenu)
         case "reset-cover-template":
-            presentMenuPanel { [self] in
-                coverStore.resetCoverURLTemplate()
-            }
+            presentMenuPanel { [self] in askToResetCoverSource() }
             controllerInput?.playFeedback(.activate)
         case "refresh-library":
             library.loadGames(forceMetadataRefresh: true)
@@ -348,7 +381,8 @@ extension GameLibraryControllerCoordinator {
             )
         case "view-options":
             dismissControllerLayoutMenu(playsFeedback: false)
-            presentGameLibraryViewOptions()
+            library.arrangement.beginEditing(showingViewOptions: true)
+            controllerInput?.playFeedback(.destination)
         default:
             break
         }
@@ -356,5 +390,16 @@ extension GameLibraryControllerCoordinator {
 
     func selectAlternateLibraryLayout() {
         appearance.libraryLayout = appearance.libraryLayout == "grid" ? "list" : "grid"
+    }
+
+    func askToResetCoverSource() {
+        ControllerPrompt.shared.ask(
+            settings.localized("Reset Cover Source?"),
+            message: settings.localized("New covers come from the built-in source again. The covers you have stay."),
+            actions: [
+                .cancel,
+                .init(title: settings.localized("Reset"), isDestructive: true) { [self] in coverStore.resetCoverURLTemplate() },
+            ]
+        )
     }
 }
