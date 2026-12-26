@@ -4114,6 +4114,17 @@ void GSState::FlushWriteSlow()
 		m_env.TRXDIR.XDIR = 3;
 }
 
+/// The rows of its rectangle that a slice of an upload writes, from the cursor (x, y) on, with pixels of `bpp` bits.
+static GSVector4i RowsOfSlice(const GSBackQueue::TransferRecord& rec, int x, int y, u32 bpp)
+{
+	const int left = rec.pos.DSAX;
+	const int width = rec.reg.RRW;
+	if (width == 0)
+		return GSVector4i::zero();
+	const int pixels = static_cast<int>((static_cast<u32>(rec.len) * 8 + bpp - 1) / bpp);
+	return GSVector4i(left, y, left + width, y + (x - left + pixels + width - 1) / width);
+}
+
 void GSState::ExecTransferRecord(const GSBackQueue::TransferRecord& rec)
 {
 	if (rec.first_slice)
@@ -4176,11 +4187,18 @@ void GSState::ExecTransferRecord(const GSBackQueue::TransferRecord& rec)
 	GIFRegTRXREG reg = rec.reg;
 	const int async_start_x = m_exec_tr_x;
 	const int async_start_y = m_exec_tr_y;
+	// The writers take the address from rec.blit but, in some paths, the swizzle from rec.env_blit.DPSM, so if the
+	// two differ either layout counts, here and for the marks below.
+	{
+		const u32 bpp = std::min(GSLocalMemory::m_psm[rec.blit.DPSM].trbpp, GSLocalMemory::m_psm[rec.env_blit.DPSM].trbpp);
+		const GSVector4i rows = RowsOfSlice(rec, m_exec_tr_x, m_exec_tr_y, bpp);
+		m_mem.BeforeAccess(rec.blit.DBP, rec.blit.DBW, rec.blit.DPSM, rows);
+		if (rec.env_blit.DPSM != rec.blit.DPSM)
+			m_mem.BeforeAccess(rec.blit.DBP, rec.blit.DBW, rec.env_blit.DPSM, rows);
+	}
 	wi(m_mem, m_exec_tr_x, m_exec_tr_y, rec.payload, rec.len, blit, pos, reg);
 
 	// The whole rectangle, not the shrunk `r`: a slice after the first starts below the top of the rectangle.
-	// The writers take the address from rec.blit but, in some paths, the swizzle from rec.env_blit.DPSM, so if the
-	// two differ mark both layouts.
 	m_mem.MarkPagesWritten(m_mem.GetOffset(rec.blit.DBP, rec.blit.DBW, rec.blit.DPSM), rec.rect);
 	if (rec.env_blit.DPSM != rec.blit.DPSM)
 		m_mem.MarkPagesWritten(m_mem.GetOffset(rec.blit.DBP, rec.blit.DBW, rec.env_blit.DPSM), rec.rect);
@@ -5022,6 +5040,7 @@ void GSState::InitReadFIFO(u8* mem, int len)
 	}
 
 	// Read the image all in one go.
+	m_mem_target->m_mem.BeforeAccess(m_env.BITBLTBUF.SBP, m_env.BITBLTBUF.SBW, m_env.BITBLTBUF.SPSM, r);
 	m_mem_target->m_mem.ReadImageX(m_tr.x, m_tr.y, m_tr.buff, m_tr.total, m_env.BITBLTBUF, m_env.TRXPOS, m_env.TRXREG);
 
 	if (GSConfig.SaveTransferImages && GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
@@ -5134,50 +5153,10 @@ void GSState::ExecClutLoadRecord(const GSBackQueue::ClutLoadRecord& rec)
 	// waits for rasterizer threads still drawing into it, the hardware renderer reads back
 	// targets that overlap it. This runs here rather than at submit because only the object
 	// that owns local memory can do either.
-	const GIFRegTEX0& TEX0 = rec.TEX0;
 	GIFRegBITBLTBUF BITBLTBUF = {};
-	GSVector4i r;
-
-	if (TEX0.CSM == 0)
-	{
-		BITBLTBUF.SBP = TEX0.CBP;
-		BITBLTBUF.SBW = 1;
-		BITBLTBUF.SPSM = TEX0.CPSM;
-
-		r.left = 0;
-		r.top = 0;
-		r.right = GSLocalMemory::m_psm[TEX0.CPSM].bs.x;
-		r.bottom = GSLocalMemory::m_psm[TEX0.CPSM].bs.y;
-
-		int blocks = 4;
-
-		if (GSLocalMemory::m_psm[TEX0.CPSM].trbpp == 16)
-			blocks >>= 1;
-
-		if (GSLocalMemory::m_psm[TEX0.PSM].trbpp == 4)
-			blocks >>= 1;
-
-		// Invalidating videomem is slow, so *only* do it when it's definitely a CLUT draw in HW mode.
-		for (int j = 0; j < blocks; j++, BITBLTBUF.SBP++)
-		{
-			if (!InvalidateLocalMem(BITBLTBUF, r, true))
-				return;
-		}
-	}
-	else
-	{
-		BITBLTBUF.SBP = TEX0.CBP;
-		BITBLTBUF.SBW = rec.TEXCLUT.CBW;
-		BITBLTBUF.SPSM = TEX0.CPSM;
-
-		r.left = rec.TEXCLUT.COU;
-		r.top = rec.TEXCLUT.COV;
-		r.right = r.left + GSLocalMemory::m_psm[TEX0.CPSM].pal;
-		r.bottom = r.top + 1;
-
-		if (!InvalidateLocalMem(BITBLTBUF, r, true))
-			return;
-	}
+	const GSVector4i r = GSClut::GetLoadRect(rec.TEX0, rec.TEXCLUT, BITBLTBUF);
+	if (!InvalidateLocalMem(BITBLTBUF, r, true))
+		return;
 
 	// The load decision (which palette is current, and that it is clean) was recorded on the
 	// submitting object. With multi-threading on that is the front, and the draw-time palette

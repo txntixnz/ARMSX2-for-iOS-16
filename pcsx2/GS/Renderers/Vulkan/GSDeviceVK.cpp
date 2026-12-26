@@ -1268,6 +1268,11 @@ bool GSDeviceVK::CreateAllocator()
 	if (m_optional_extensions.vk_ext_memory_budget)
 		ci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 
+	// The GS thread waits while the driver takes a block, because the kernel clears it first: 0.3 ms a megabyte on an
+	// Adreno 613. VMA's own size is 256 MB, a stop of five fields; 32 MB take less than one. What is larger than half a
+	// block gets memory of its own.
+	ci.preferredLargeHeapBlockSize = 32 * 1024 * 1024;
+
 	// Limit usage of the DEVICE_LOCAL upload heap when we're using a debug device.
 	// On NVIDIA drivers, it results in frequently running out of device memory when trying to
 	// play back captures in RenderDoc, making life very painful. Re-BAR GPUs should be fine.
@@ -4630,13 +4635,6 @@ void GSDeviceVK::ResolveFeatureTable()
 	// Bifrost has no geometry shaders, so gsrunner -panvk-bifrost takes primitive-ID DATE away too.
 	m_features.primitive_id = m_device_features.geometryShader && !g_gs_measurement_overrides.panvk_bifrost;
 
-	m_features.prefer_new_textures = true;
-#if defined(__ANDROID__)
-	// Weak mobile parts would rather reuse than grow the pool; from the resolved GPU profile.
-	// sashkinbro/EmuCoreX.
-	m_features.prefer_new_textures = GetMobileGSTuning().prefer_new_textures;
-	// The profile leaves Texture Preloading alone: the user's setting outranks a pool-size heuristic.
-#endif
 	m_features.provoking_vertex_last = m_optional_extensions.vk_ext_provoking_vertex;
 	m_features.vs_expand = !GSConfig.DisableVertexShaderExpand;
 	m_narrow_render_area = IsDevicePanVKBifrost();
