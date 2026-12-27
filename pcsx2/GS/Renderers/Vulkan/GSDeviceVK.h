@@ -340,6 +340,10 @@ public:
 	/// and will not be presented.
 	void RequestSwapChainRebuild() { m_resize_requested = true; }
 
+	void RecordPresentAhead(GSTexture* const (&shown)[3]) override;
+	void PresentHeld(u64 wait_ns) override;
+	bool IsInPendingCommands(const GSTexture* tex) const override;
+
 	void EndPacingChain() override;
 	bool HasPendingPacingChain() const override { return m_chain_pending && !m_last_submit_failed; }
 	void SubmitPacingChain() override;
@@ -381,15 +385,39 @@ private:
 	void DisableDebugUtils();
 
 	void SubmitCommandBuffer(VKSwapChain* present_swap_chain);
+	/// The present of an image whose commands have just been submitted, `ahead` of the command buffer being recorded or as
+	/// part of it.
+	void PresentSubmitted(VKSwapChain* present_swap_chain, bool ahead);
+
+	/// Back to the pending commands from those that RecordPresentAhead began. These stay open and are not submitted.
+	void StopRecordingAhead();
+	/// Whether the field to be presented is the first of a picture (see WaitForPresentBefore).
+	bool ShowsNewPicture() const;
+	/// For a new picture, when all of its draws are there: tells frame generation if the GPU is still at the last one. Before
+	/// the merge, because a shader chain submits, and that makes a held present wait.
+	void NoteGpuBehind();
+	/// The end of a field recorded ahead: keeps its present for PresentHeld.
+	void HoldPresent();
+	/// For a field recorded ahead that turns out not to be presented.
+	void LeaveOutPresentAhead();
+	/// Submits what was recorded ahead, for a present if there is a swap chain. It has no fence of its own: that of the
+	/// command buffer being recorded, submitted later, says that this is finished too.
+	bool SubmitAhead(VKSwapChain* present_swap_chain);
+	/// Before the pending commands are submitted: what was recorded ahead of them goes, and a present that is held. The
+	/// driver tells the window that a picture is finished with a submission of its own, which waits for all before it.
+	void FinishRecordingAhead();
 
 	/// Between a frame's submit and its present: while the GPU is behind, waits until it has finished the submission of the
 	/// picture before. In mailbox mode, frames queued for display faster than the GPU finishes them replace each other, and
 	/// the replaced ones are never seen. The wait also leaves one frame waiting at the GPU instead of two, so the next one is
 	/// begun later and shows newer input. Android 14 and 16 wait for the same frame inside vkQueuePresentKHR, once the new
 	/// one is queued; Android 13 does not. A present that shows no new picture neither waits nor counts.
-	void WaitForPresentBefore(bool new_picture);
+	/// Returns whether the present counts as one of a new picture.
+	bool WaitForPresentBefore(bool new_picture, u64 picture);
 	/// Waits for the submission that covers this fence counter, which must not be the command buffer being recorded.
 	void WaitForSubmission(u64 fence_counter);
+	/// The command buffer whose fence covers this fence counter.
+	u32 FindSubmission(u64 fence_counter) const;
 
 	void MoveToNextCommandBuffer();
 
@@ -484,9 +512,10 @@ private:
 
 	struct FrameResources
 	{
-		// [0] - Init (upload) command buffer, [1] - draw command buffer
+		// [0] - Init (upload) command buffer, [1] - draw command buffer, [2] - a present submitted ahead of [1]
+		// (RecordPresentAhead), [3] - takes the place of [0] once that was submitted with [2]
 		VkCommandPool command_pool = VK_NULL_HANDLE;
-		std::array<VkCommandBuffer, 2> command_buffers{VK_NULL_HANDLE, VK_NULL_HANDLE};
+		std::array<VkCommandBuffer, 4> command_buffers{};
 		// Per-frame descriptor pools, reset wholesale each time the frame is reused. A CHAIN, not
 		// one pool: allocation walks it and appends another link when the current one is full, so
 		// the frame's capacity is whatever the frame turns out to need. See
@@ -508,6 +537,8 @@ private:
 		s32 spin_id = -1;
 		u32 submit_timestamp = 0;
 		bool init_buffer_used = false;
+		bool ahead_used = false; ///< command_buffers[2] was submitted
+		bool ahead_timed = false; ///< command_buffers[2] writes its two timestamps
 		bool needs_fence_wait = false;
 		QueryState timestamp_query_state = QueryState::None;
 		QueryState pipeline_statistics_query = QueryState::None;
@@ -609,6 +640,26 @@ private:
 	// For WaitForPresentBefore: the last submission that presented a new picture, and what IsGPUBehind reads.
 	u64 m_last_present_fence_counter = 0;
 	u32 m_unfinished_presents = 0;
+
+	/// The submission with the last draws of the picture that the field being presented shows, and of the one held.
+	static constexpr u64 NOT_SUBMITTED = ~0ull;
+	u64 m_shown_picture = NOT_SUBMITTED;
+	u64 m_held_picture = 0;
+	bool m_held_new_picture = false;
+	/// The present that is held is of a field, whose commands wait too. It may take the place of a picture that frame
+	/// generation holds (GSLsfg::IsPresentHeld), which is with the GPU already.
+	bool m_field_held = false;
+	/// Frame generation makes pictures for the present that is being built.
+	bool m_present_generates = false;
+	u64 m_next_held_look = 0;
+	/// The submission that the last present waits for on the GPU.
+	u64 m_presented_fence_counter = 0;
+	/// The submission with the draws that were pending when a field of an earlier picture was presented, until the next field.
+	/// And whether the GPU was still at them by then, for the last eight such fields, one bit each.
+	u64 m_draws_with_field = 0;
+	u8 m_draws_with_field_unfinished = 0;
+	/// What a field recorded ahead reads and what it is merged into, until StopRecordingAhead.
+	std::array<GSTexture*, 4> m_shown_ahead = {};
 
 	bool m_last_submit_failed = false;
 
