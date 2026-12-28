@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// Spider-Man 3, the US disc.
+// Spider-Man 3, the US and European discs.
 
 #include "GamePanels/Panel.h"
 
@@ -311,10 +311,14 @@ namespace GamePanels
 				if (!Within(v.x, -30000, 30000) || !Within(v.y, -30000, 30000) || !Within(v.z, -30000, 30000))
 					return false;
 			}
+			// The small map has at its top what the camera looks at. The game goes by what is to the right of the picture, which is
+			// level even when the camera looks straight down.
+			const Vector right = ReadVector(m, view + 0x18), looks = {-right.y, right.x, 0};
+			f[Turned] = TurnToward(-looks.y, looks.x);
 			// On a wall he looks up or down it, and then the camera's direction has to do.
 			Vector ahead = ReadVector(m, position + 0x24);
 			if (!(std::hypot(ahead.x, ahead.y) > 0.2f))
-				ahead = ReadVector(m, view + 0x24);
+				ahead = looks;
 			const float facing = std::atan2(-ahead.y, ahead.x) * 180 / std::numbers::pi_v<float>;
 			if (!Within(facing, -180, 180))
 				return false;

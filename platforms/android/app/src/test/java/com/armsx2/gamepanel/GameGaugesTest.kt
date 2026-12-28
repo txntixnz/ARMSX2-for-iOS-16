@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -87,17 +88,44 @@ class GameGaugesTest {
         }
     }
 
+    @Test fun theOtherProgramsOfACityHaveItsPage() {
+        val pictures = Pictures(emptyMap(), hasStreets = true)
+        for ((city, others) in mapOf(
+            PanelGame.SanAndreas to listOf(PanelGame.SanAndreas3, PanelGame.SanAndreasEurope, PanelGame.SanAndreasEurope2),
+            PanelGame.ViceCity to listOf(PanelGame.ViceCityEarlier, PanelGame.ViceCityEurope),
+        )) {
+            val page = city.gauges!!() as CityGauges
+            for (other in others) {
+                val same = other.gauges!!() as CityGauges
+                assertEquals("$other", page.draws(pictures), same.draws(pictures))
+                assertEquals("$other", page.layers, same.layers)
+                assertEquals("$other", listOf(page.bar.ground, page.bar.text, page.bar.accent), listOf(same.bar.ground, same.bar.text, same.bar.accent))
+            }
+        }
+    }
+
     @Test fun rogueGalaxyLeavesOutThePartyAndItsMapWhenThatIsDrawn() {
         val gauges = PanelGame.RogueGalaxy.gauges!!()
         assertEquals(setOf(Item.Party), gauges.draws(Pictures(emptyMap())))
         assertEquals(setOf(Item.Party, Item.Map, Item.Compass), gauges.draws(Pictures(emptyMap(), hasStreets = true)))
     }
 
+    @Test fun snakeEaterKeepsTheLetteringOfEachDisc() {
+        for (game in listOf(PanelGame.SnakeEater, PanelGame.SnakeEaterOriginal, PanelGame.SnakeEaterEurope)) {
+            val page = game.gauges!!()
+            val colours = intArrayOf(0, 0x404040, 0xffffff)
+            page.recolour("type", colours)
+            assertEquals("$game", 0, colours[0] ushr 24)
+            assertEquals("$game", if (game == PanelGame.SnakeEater) 0 else 64, colours[1] ushr 24)
+            assertEquals("$game", 255, colours[2] ushr 24)
+            assertEquals("$game", setOf(Item.Health, Item.Stamina, Item.Camouflage), page.draws(Pictures(emptyMap())))
+        }
+    }
+
     @Test fun theOtherGamesLeaveOutTheirGauges() {
         val drawn = mapOf<PanelGame, Set<Item>>(
             PanelGame.GodOfWar2 to setOf(Item.Health, Item.Magic, Item.Rage, Item.Money),
             PanelGame.GodOfWar to setOf(Item.Health, Item.Magic, Item.Rage, Item.Money),
-            PanelGame.SnakeEater to setOf(Item.Health, Item.Stamina, Item.Camouflage),
             PanelGame.ArmoredCore3 to setOf(Item.Health, Item.Heat, Item.Energy, Item.Weapon, Item.Ammunition, Item.Map),
             PanelGame.Katamari to setOf(Item.Size, Item.Goal),
             PanelGame.Burnout3 to setOf(Item.Speed),
@@ -169,6 +197,34 @@ class GameGaugesTest {
     }
 
     // ---- The street map ----
+
+    /** With north up, and turned like a game's small map, with what is ahead above. */
+    @Test fun aMapIsTurnedAroundAPlace() {
+        val whole = MapView(100f, 200f, 10f, 20f, 5f, 0f)
+        assertEquals(listOf(100f, 200f), listOf(whole.across(10f, 20f), whole.down(10f, 20f)))
+        assertEquals(listOf(110f, 185f), listOf(whole.across(12f, 23f), whole.down(12f, 23f)))
+        // The camera looks to the east.
+        val near = MapView(100f, 200f, 10f, 20f, 5f, -90f)
+        assertEquals(100f, near.across(12f, 20f), .01f)
+        assertEquals("ahead is above", 190f, near.down(12f, 20f), .01f)
+        assertEquals("the north is to the left", 85f, near.across(10f, 23f), .01f)
+        assertEquals(200f, near.down(10f, 23f), .01f)
+        assertEquals(-15f, near.right(10f, 23f), .01f)
+        assertEquals(-10f, near.below(12f, 20f), .01f)
+    }
+
+    @Test fun aMapStaysAsItIsWhileTheGameDoesNotSay() {
+        val name = "pcsx2/GamePanels/GamePanels.h"
+        val header = generateSequence(File("").absoluteFile) { it.parentFile }.map { File(it, name) }.first { it.isFile }.readText()
+        assertEquals("${MapTurn.KEEPS}", header.substringAfter("KEEPS_TURN = ").substringBefore(';'))
+        val turn = MapTurn()
+        val frame = GamePanelFrame()
+        for ((says, degrees) in listOf(-905 to -90.5f, MapTurn.KEEPS to -90.5f, 5 to .5f)) {
+            frame.values[Field.Turned.ordinal] = says
+            turn.sample(frame)
+            assertEquals(degrees, turn.degrees, 0f)
+        }
+    }
 
     @Test fun thePlayersArrowIsOnTopInSanAndreasOnly() {
         val layers = listOf(PanelGame.LibertyCity, PanelGame.ViceCity, PanelGame.SanAndreas, PanelGame.SanAndreas3, PanelGame.LibertyStories)

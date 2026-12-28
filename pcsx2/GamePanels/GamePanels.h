@@ -114,6 +114,51 @@ namespace GamePanels
 		Sopranos,
 		MostWantedBlack,
 		HotShotsGolfFore,
+		FinalFantasyXInternational,
+		FinalFantasyXEarlier,
+		GodOfWar2Europe,
+		GodOfWarEurope,
+		ResidentEvil4Europe,
+		SanAndreasEurope,
+		SanAndreasEurope2,
+		ViceCityEarlier,
+		ViceCityEurope,
+		Underground2Europe,
+		MostWantedEurope,
+		MostWantedEurope2,
+		CarbonCollectors,
+		CarbonEurope,
+		CarbonEuropeCollectors,
+		CarbonRussian,
+		MidnightClub3Remix,
+		MidnightClub3RemixEurope,
+		BlackEurope,
+		ShaolinMonksEurope,
+		Manhunt2Europe,
+		ProjectZero3,
+		SlyRaccoon,
+		Sly3Europe,
+		HalfLifeEurope,
+		SpiderMan2Europe,
+		GodfatherEurope,
+		SnakeEaterOriginal,
+		SnakeEaterEurope,
+		DownhillDominationEurope,
+		ModernCombatEurope,
+		SonicUnleashedEurope,
+		CallOfDuty3Europe,
+		ChampionsOfNorrathEurope,
+		ChampionsOfNorrathSpain,
+		ValkyrieProfile2Japan,
+		CrashTwinsanityEurope,
+		Burnout3Europe,
+		GodHandEurope,
+		ScarfaceEurope,
+		GranTurismo4Europe,
+		Jak3Europe,
+		DevilMayCry3Europe,
+		DevilMayCry3SpecialEurope,
+		SonsOfLibertyEurope,
 	};
 
 	// The values of one sample. A game fills the ones it has; the rest stay 0.
@@ -642,9 +687,8 @@ namespace GamePanels
 	inline constexpr u32 MARKER_SIZE = 2;
 	inline constexpr u32 MARKER_COUNT = POINT_COUNT / MARKER_SIZE;
 
-	/// Stands for Turned in a Grand Theft Auto game, otherwise in tenths of a degree, while a film runs or it cannot be told.
-	/// The map stays as it was then.
-	inline constexpr s32 CITY_KEEPS_TURN = 3600;
+	/// Stands for Turned where that is in tenths of a degree, while a film runs or it cannot be told. The map stays as it was then.
+	inline constexpr s32 KEEPS_TURN = 3600;
 
 	/// Set for a marker that shows only while it is on the map. The others wait on the rim, in their direction.
 	inline constexpr u32 MARKER_NEAR = 0x80;
@@ -880,7 +924,7 @@ namespace GamePanels
 	/// In Downhill Domination Points holds these instead.
 	enum DownhillValue : u32
 	{
-		DOWNHILL_SPEED, // in miles an hour
+		DOWNHILL_SPEED, // in the units on the bicycle computer
 		DOWNHILL_SECONDS,
 		DOWNHILL_SCORE,
 		DOWNHILL_HEALTH, // in thousandths, like the next one
@@ -890,6 +934,7 @@ namespace GamePanels
 		DOWNHILL_PLACE,
 		DOWNHILL_RIDERS,
 		DOWNHILL_DESCENTS, // for each rider, the player first: how much of the way down is behind him, in thousandths, or -1
+		DOWNHILL_NAME = DOWNHILL_DESCENTS + 10, // three words of Latin-1 for the weapon in the European edition
 	};
 	inline constexpr u32 DOWNHILL_WEAPONS = 5;
 
@@ -1428,7 +1473,7 @@ namespace GamePanels
 	// unit of the picture "floor", and Facing is where he looks on it. Scene stands for the floor, or is 0 without a map.
 	enum FantasyMember : u32
 	{
-		FANTASY_NAME, // FANTASY_NAME_SIZE * 4 characters in ASCII, four to a value with the first lowest
+		FANTASY_NAME, // FANTASY_NAME_SIZE * 4 characters in Latin-1, four to a value with the first lowest
 		FANTASY_HEALTH = 2, // with the overdrive in percent from bit 17, the sphere levels from bit 24 and FANTASY_FRONT
 		FANTASY_HEALTH_CAP, // with the bits of the FantasyEffect from Scan on from bit 17
 		FANTASY_MAGIC, // left (high half) and at most (low half)
@@ -1509,7 +1554,8 @@ namespace GamePanels
 
 	/// In a fight, two turns to a value with the earlier one in the lower half, FANTASY_TURNS in all: 0 for none, whose face it
 	/// is, or FANTASY_ENEMY with what the game has on its mark for this enemy: a FantasyBadge (from bit 8), the number on it
-	/// (from bit 4, 0 is A or 1) and which of the names after the turns it has (FANTASY_NAMELESS for none of them).
+	/// (from bit 4, 0 is A or 1) and which of the names after the turns it has (FANTASY_NAMELESS for none of them). A name can be
+	/// empty: International in Japanese has names in letters that the reader does not know.
 	inline constexpr u32 FANTASY_TURNS = 12;
 	inline constexpr u32 FANTASY_ENEMY = 1 << 15;
 	inline constexpr u32 FANTASY_NAMELESS = 15;
@@ -2325,6 +2371,11 @@ namespace GamePanels
 
 	/// The panel for a disc whose own program is running, or None. The checksum tells revisions of a disc apart.
 	Game Identify(std::string_view serial, u32 crc);
+
+	/// The same for a disc whose checksum is not known but that has the serial of a supported one: the panel of the program in main
+	/// memory if it is a copy of a supported program that was altered elsewhere, such as in its texts. None for another revision,
+	/// and also as long as the program is not in memory yet.
+	Game IdentifyCopy(std::string_view serial, std::span<const u8> memory);
 
 	/// Reads one frame from main memory. Valid is 0 while the game has no player to show. In hardcore mode the whole
 	/// frame stays empty, as if the game had no panel. Where the scenes of a game lie side by side, a player close to the

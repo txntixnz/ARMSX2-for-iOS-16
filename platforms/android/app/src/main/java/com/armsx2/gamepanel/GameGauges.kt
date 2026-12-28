@@ -16,6 +16,12 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.SparseArray
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * How one game's gauges look. A game with a panel is a file in pcsx2/GamePanels, one of these, and its [PanelGame].
@@ -70,6 +76,9 @@ internal abstract class GameGauges {
 
     /** Forgets earlier readings: another scene was loaded, or there has been nothing to read for a while. */
     open fun reset() {}
+
+    /** The game's letters, which [Pen.label] writes with. Without them it has Android's. */
+    open val gameFont: GameFont? get() = null
 
     /** The colours of the panel's bar while these gauges are up. */
     abstract val bar: BarColours
@@ -144,6 +153,7 @@ internal class Pictures(
     private val map = images["map"]
     private val streets = map?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
     private val spacings = HashMap<Sheet, Spacing>()
+    private val letters = HashMap<GameFont, Letters>()
     private val icons = HashMap<Int, Boolean>()
     private val numbers = HashMap<String, FloatArray?>(known)
 
@@ -160,6 +170,25 @@ internal class Pictures(
     }
 
     operator fun contains(name: String): Boolean = name in images || numbers[name] != null
+
+    /** Where the letters of a [font] are, or null while its picture or its table is not there. */
+    fun letters(font: GameFont): Letters? {
+        letters[font]?.let { return it }
+        if (font.name !in this) return null
+        val made = when (val places = font.places) {
+            is GameFont.Rows -> Letters.of(font, places)
+            is GameFont.Table -> Letters.of(font, numbers(places.name) ?: return null)
+            is GameFont.Grid -> {
+                // An outline is wider than the letter in it.
+                val image = images[font.under?.name ?: font.name] ?: return null
+                val pixels = IntArray(image.width * image.height)
+                image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+                Letters.of(font, places, pixels, image.width)
+            }
+        }
+        letters[font] = made
+        return made
+    }
 
     private fun spacing(sheet: Sheet, image: Bitmap): Spacing = spacings.getOrPut(sheet) {
         val pixels = IntArray(if (sheet.shaped) image.width * image.height else 0)
@@ -295,6 +324,45 @@ internal class Pictures(
 }
 
 /**
+ * How the places of a map come to those on the page while it is turned like the game's own: [east], [north] is drawn at [x], [y], one
+ * of the map's units is [k] of the drawing's, and [turn] is how far the map is turned clockwise, in degrees.
+ */
+internal class MapView(val x: Float, val y: Float, val east: Float, val north: Float, val k: Float, val turn: Float) {
+    val sine = sin(Math.toRadians(turn.toDouble())).toFloat()
+    val cosine = cos(Math.toRadians(turn.toDouble())).toFloat()
+
+    /** How far a place is to the right of [x], and how far below [y]. */
+    fun right(e: Float, n: Float) = ((e - east) * cosine + (n - north) * sine) * k
+    fun below(e: Float, n: Float) = ((e - east) * sine - (n - north) * cosine) * k
+
+    fun across(e: Float, n: Float) = x + right(e, n)
+    fun down(e: Float, n: Float) = y + below(e, n)
+
+    fun right(e: Int, n: Int) = right(e.toFloat(), n.toFloat())
+    fun below(e: Int, n: Int) = below(e.toFloat(), n.toFloat())
+    fun across(e: Int, n: Int) = x + right(e, n)
+    fun down(e: Int, n: Int) = y + below(e, n)
+
+    /** The same map turned further. For the sign for the north, where that is not at the top of the map's picture. */
+    fun further(degrees: Float) = MapView(x, y, east, north, k, turn + degrees)
+}
+
+/** How far a game turns its small map now, in degrees clockwise. While it does not say, the map stays as it was. */
+internal class MapTurn {
+    var degrees = 0f
+        private set
+
+    fun sample(v: GamePanelFrame) {
+        if (v[Field.Turned] != KEEPS) degrees = v[Field.Turned] / 10f
+    }
+
+    companion object {
+        /** What a reader says for that: KEEPS_TURN in pcsx2/GamePanels/GamePanels.h. */
+        const val KEEPS = 3600
+    }
+}
+
+/**
  * A picture of characters in rows: their order, the size of their cells, and where the first row starts. A [shaped] one
  * sets each character by the width of its own shape, [gap] apart, and the others cell by cell. All in pixels. The digits of a
  * shaped one share a width, except in one that is [loose].
@@ -389,6 +457,51 @@ internal open class Pen {
         canvas.restore()
     }
 
+    /** Draws something turned around a place, by so many [degrees] clockwise. */
+    open fun rotated(degrees: Float, x: Float, y: Float, draw: () -> Unit) {
+        canvas.save()
+        canvas.rotate(degrees, x, y)
+        draw()
+        canvas.restore()
+    }
+
+    /**
+     * The streets of [Pictures.streets] in a circle around the middle of a map, turned with it. Until they are [there] a plain grid is
+     * in their place.
+     */
+    fun streets(view: MapView, radius: Float, pixel: Float, there: Boolean = true) = rotated(view.turn, view.x, view.y) {
+        with(view) {
+            if (there && pictures.streets(canvas, x, y, radius, east.toInt(), north.toInt(), k, pixel)) return@with
+            path.rewind()
+            path.addCircle(x, y, radius, Path.Direction.CW)
+            canvas.clipPath(path)
+            for (i in -5..5) {
+                val column = x + i * 70 - (east * k) % 70
+                val row = y + i * 70 + (north * k) % 70
+                line(column, y - 420, column, y + 420, RULE)
+                line(x - 420, row, x + 420, row, RULE)
+            }
+        }
+    }
+
+    /** The letter for north, upright on a disc that goes around the middle of a map as it turns, [far] from it. */
+    fun north(view: MapView, far: Float, radius: Float, size: Float = 40f, ground: Int = BLACK, ink: Int = INK) {
+        val x = view.x + far * view.sine
+        val y = view.y - far * view.cosine
+        disc(x, y, radius, ground)
+        label("N", x, y + size * .35f, size, ink, CENTER, bold = true)
+    }
+
+    /**
+     * The same for a map that fills a box, [w] wide and [h] high: at the edge of the box, in its direction. Where words lie on the map, it is
+     * so much further in: [above] at the top and [below] at the bottom.
+     */
+    fun northAtEdge(view: MapView, w: Float, h: Float, above: Float = 0f, below: Float = 0f) {
+        val sideways = (w / 2 - 34f) / abs(view.sine).coerceAtLeast(.001f)
+        val upright = (h / 2 - 34f - if (view.cosine < 0f) below else above) / abs(view.cosine).coerceAtLeast(.001f)
+        north(view, min(sideways, upright), 26f, 32f)
+    }
+
     // ---- Taps ----
 
     /** A part of the page that a finger can use, at least 100 units wide and high. */
@@ -432,18 +545,90 @@ internal open class Pen {
         paint.strokeWidth = width
     }
 
-    /** Text on the baseline [y], smaller where it would be wider than [width]. */
+    /** The font of the page that is drawn: [GameGauges.gameFont]. */
+    var gameFont: GameFont? = null
+
+    /**
+     * Text on the baseline [y], in the game's letters. [size] is that of Android's font with capitals of the same height. Android's font takes
+     * over for the whole text while the game's letters are not there, or when they lack one of its characters: with the [face], or [bold], as it is
+     * on a page with letters of its game. A text that would be wider than [width] gets narrower in the game's letters before it gets smaller.
+     * Returns how wide it is.
+     */
     open fun label(
-        s: String, x: Float, y: Float, size: Float, color: Int = INK, align: Paint.Align = Paint.Align.LEFT, bold: Boolean = false,
-        width: Float = Float.MAX_VALUE, font: Typeface? = if (bold) heavy else medium,
-    ) {
+        s: String, x: Float, y: Float, size: Float, color: Int = INK, align: Paint.Align = Paint.Align.LEFT, bold: Boolean = gameFont != null,
+        width: Float = Float.MAX_VALUE, font: GameFont? = gameFont, face: Typeface? = if (bold) heavy else medium,
+    ): Float {
+        val text = written(s, font)
+        val signed = font?.signed(text) ?: text
+        val letters = lettersFor(signed, font)
+        if (font != null && letters != null) {
+            val k = size * GameFont.ANDROID / font.capital
+            val natural = letters.width(signed) * k * font.stretch
+            val fit = if (natural > width) width / natural else 1f
+            val across = k * font.stretch * fit
+            val up = k * min(1f, fit / font.narrowest)
+            val left = when (align) {
+                Paint.Align.LEFT -> x
+                Paint.Align.CENTER -> x - natural * fit / 2
+                Paint.Align.RIGHT -> x - natural * fit
+            }
+            val top = y - font.base * up
+            font.under?.let { write(signed, font, letters, it.name, left + it.x * across, top + it.y * up, across, up, it.color) }
+            write(signed, font, letters, font.name, left, top, across, up, if (font.coloured) 0 else color)
+            return natural * fit
+        }
         fill(color)
-        paint.typeface = font
+        paint.typeface = face
         paint.textAlign = align
-        paint.textSize = size
-        val natural = paint.measureText(s)
-        if (natural > width) paint.textSize = size * width / natural
-        canvas.drawText(s, x, y, paint)
+        paint.textSize = max(size, font?.least ?: 0f)
+        val natural = paint.measureText(text)
+        if (natural > width) paint.textSize *= width / natural
+        canvas.drawText(text, x, y, paint)
+        return min(natural, width)
+    }
+
+    /** How wide [label] makes a text that has all the room it needs. */
+    fun labelWidth(s: String, size: Float, bold: Boolean = gameFont != null, font: GameFont? = gameFont): Float {
+        val text = written(s, font)
+        val signed = font?.signed(text) ?: text
+        val letters = lettersFor(signed, font)
+        if (font != null && letters != null) return letters.width(signed) * size * GameFont.ANDROID / font.capital * font.stretch
+        paint.typeface = if (bold) heavy else medium
+        paint.textSize = max(size, font?.least ?: 0f)
+        return paint.measureText(text)
+    }
+
+    /** A text in lines for [label] that are not wider than [width]. A word is never cut, and what is beyond [most] lines stays in the last one. */
+    fun labelLines(
+        s: String, size: Float, width: Float, most: Int = Int.MAX_VALUE, bold: Boolean = gameFont != null, font: GameFont? = gameFont,
+    ): List<String> = wrapped(s, width, most) { labelWidth(it, size, bold, font) }
+
+    private fun written(s: String, font: GameFont?) = if (font?.capitals == true) s.uppercase(Locale.ROOT) else s
+
+    private fun lettersFor(text: String, font: GameFont?): Letters? = if (font == null) null else pictures.letters(font)?.takeIf { it.has(text) }
+
+    private fun write(text: String, font: GameFont, letters: Letters, picture: String, x: Float, y: Float, across: Float, up: Float, color: Int) {
+        var at = x
+        for (ch in text) {
+            val i = letters.find(ch)
+            val wide = letters.width[i]
+            val high = letters.height[i]
+            if (wide > 0 && high > 0) {
+                val left = letters.left[i]
+                val top = letters.top[i]
+                val k = font.scale
+                letter(
+                    picture, left * k, top * k, (left + wide) * k, (top + high) * k,
+                    at + letters.right[i] * across, y + letters.down[i] * up, wide * across, high * up, color,
+                )
+            }
+            at += letters.room[i] * across
+        }
+    }
+
+    /** Draws one letter, which is this part of a picture. */
+    protected open fun letter(name: String, left: Int, top: Int, right: Int, bottom: Int, x: Float, y: Float, w: Float, h: Float, color: Int) {
+        pictures.part(canvas, name, left, top, right, bottom, x, y, w, h, color)
     }
 
     open fun box(x: Float, y: Float, w: Float, h: Float, color: Int = SLATE, corner: Float = 24f) {

@@ -761,6 +761,7 @@
     <ClCompile Include="IopThread\IopLagControl.cpp" />
     <ClCompile Include="IopThread\IopLagRules.cpp" />
     <ClCompile Include="GamePanels\GamePanels.cpp" />
+    <ClCompile Include="GamePanels\Copies.cpp" />
     <ClCompile Include="GamePanels\GamePanelArt.cpp" />
     <ClCompile Include="GamePanels\GrandTheftAuto.cpp" />
     <ClCompile Include="GamePanels\GodOfWar.cpp" />
@@ -1435,6 +1436,7 @@
     <ClInclude Include="GamePanels\Enlarge.h" />
     <ClInclude Include="GamePanels\GuestMemory.h" />
     <ClInclude Include="GamePanels\ModelPicture.h" />
+    <ClInclude Include="GamePanels\GodOfWarLevel.h" />
     <ClInclude Include="GamePanels\Snowblind.h" />
     <ClInclude Include="GamePanels\Atlus.h" />
     <ClInclude Include="GamePanels\NeedForSpeed.h" />

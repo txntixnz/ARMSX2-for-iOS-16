@@ -20,28 +20,32 @@ namespace
 		Game game;
 		bool third;
 		u32 nil, play, active, city;
-		u32 target, info, settings, minimap, bigmap, bigmaps, levels, load_state, text, mode, menu;
+		u32 target, info, settings, minimap, bigmap, bigmaps, levels, load_state, text, mode, menu, camera;
 		u32 target_type, info_type, settings_type, levels_type, fact_type, control_type, gun_type, minimap_type, bigmap_type, text_type,
-			node_type, actor_type, load_info_type, page_type, texture_type, pilot_type;
+			node_type, actor_type, load_info_type, page_type, texture_type, pilot_type, camera_type;
 		u32 nothing;
 		u32 gun, gems, orbs, dark, features, secrets, ammo, nodes, wanted, movie, shade, may_pause, visible_level, checkpoint;
 		u32 first_level, level_size, level_count, level_pages, map_number, marks, mark_class;
 	};
 
 	constexpr Places SECOND = {Game::Jak2, false, 0x143201, 0x13c6d1, 0x13c511, 0x13c259, 0x148e20, 0x1435f8, 0x148fd8, 0x13f118, 0x142f78,
-		0x14a6c0, 0x148d70, 0x13c408, 0x147818, 0x1434c8, 0x1469b0, 0x143dd8, 0x142048, 0x13f460, 0x143c50, 0x140f9c, 0x146dc8, 0x1433cc,
-		0x143a78, 0x149590, 0x148b50, 0x149bc8, 0x146400, 0x13e2e8, 0x1432d8, 0x1496b4, 0x148d98, 0x16b324, 0x8a0, 0x60, 0x68, 0x74, 0x7c,
+		0x14a6c0, 0x148d70, 0x13c408, 0x147818, 0x1434c8, 0x1469b0, 0x14a738, 0x143dd8, 0x142048, 0x13f460, 0x143c50, 0x140f9c, 0x146dc8, 0x1433cc,
+		0x143a78, 0x149590, 0x148b50, 0x149bc8, 0x146400, 0x13e2e8, 0x1432d8, 0x1496b4, 0x148d98, 0x14842c, 0x16b324, 0x8a0, 0x60, 0x68, 0x74, 0x7c,
 		0x8c, 0xa0, 0xf8, 0x214, 0x28, 0x58, 0x64, 0x6c, 0xec, 0x100, 0x1470, 6, 0x80, 0xe8, 0x110, 0x18};
 	constexpr Places THIRD = {Game::Jak3, true, 0x144c01, 0x145209, 0x146279, 0x148535, 0x146fcc, 0x146958, 0x147610, 0x14a508, 0x14629c,
-		0x1461e4, 0x146034, 0x146cb8, 0x14616c, 0x145224, 0x147640, 0x146e04, 0x146944, 0x1461ec, 0x146014, 0x146c7c, 0x146e90, 0x14a10c,
-		0x1461c4, 0x1461e8, 0x146178, 0x146588, 0x147198, 0x146030, 0x144cd8, 0x145f30, 0x14538c, 0x15cd44, 0x988, 0x60, 0x68, 0x80, 0x94,
+		0x1461e4, 0x146034, 0x146cb8, 0x14616c, 0x145224, 0x147640, 0x146058, 0x146e04, 0x146944, 0x1461ec, 0x146014, 0x146c7c, 0x146e90, 0x14a10c,
+		0x1461c4, 0x1461e8, 0x146178, 0x146588, 0x147198, 0x146030, 0x144cd8, 0x145f30, 0x14538c, 0x146054, 0x15cd44, 0x988, 0x60, 0x68, 0x80, 0x94,
+		0xc4, 0xd8, 0x194, 0x2b4, 0x20, 0x50, 0x64, 0x258, 0x188, 0x140, 0x1530, 10, 0xa0, 0x6c, 0x128, 0x1c};
+	constexpr Places EUROPE = {Game::Jak3Europe, true, 0x144d01, 0x145309, 0x146379, 0x148635, 0x1470cc, 0x146a58, 0x147710, 0x14a608, 0x14639c,
+		0x1462e4, 0x146134, 0x146db8, 0x14626c, 0x145324, 0x147740, 0x146158, 0x146f04, 0x146a44, 0x1462ec, 0x146114, 0x146d7c, 0x146f90, 0x14a20c,
+		0x1462c4, 0x1462e8, 0x146278, 0x146688, 0x147298, 0x146130, 0x144dd8, 0x146030, 0x14548c, 0x146154, 0x15ce44, 0x988, 0x60, 0x68, 0x80, 0x94,
 		0xc4, 0xd8, 0x194, 0x2b4, 0x20, 0x50, 0x64, 0x258, 0x188, 0x140, 0x1530, 10, 0xa0, 0x6c, 0x128, 0x1c};
 
 	// Objects of the made-up memory. They lie at the odd multiples of four, behind the word with their type.
 	constexpr u32 TARGET = 0x900004, FACT = 0x902004, CONTROL = 0x903004, GUN = 0x904004, INFO = 0x905004, SETTINGS = 0x906004;
 	constexpr u32 LEVELS = 0x910004, LOAD_STATE = 0x930004, TEXTS = 0x931004, BIGMAP = 0x932004, PILOT = 0x933004, NODES = 0x934004;
 	constexpr u32 MINIMAP = 0x940000, MARKS = 0x942004, BIGMAPS = 0x943000, SEEN = 0x944000, CHECKPOINT = 0x946004, KINDS = 0x948000;
-	constexpr u32 ENTRIES = 0x94a000, ACTORS = 0x950000, STRINGS = 0x960000, LEVEL_INFOS = 0x970004, TYPES = 0xa00004;
+	constexpr u32 ENTRIES = 0x94a000, ACTORS = 0x950000, STRINGS = 0x960000, CAMERA = 0x968004, LEVEL_INFOS = 0x970004, TYPES = 0xa00004;
 	constexpr u32 LEVEL_NAME = 0x150001; // the symbols of made-up levels, 0x100 apart
 
 	constexpr float METRE = 4096;
@@ -58,7 +62,7 @@ namespace
 			Put<u32>(p.nil - 1, p.nil);
 			for (const auto& [value, type, object] : {std::tuple(p.target, p.target_type, TARGET), {p.info, p.info_type, INFO},
 					 {p.settings, p.settings_type, SETTINGS}, {p.levels, p.levels_type, LEVELS}, {p.text, p.text_type, TEXTS},
-					 {p.bigmap, p.bigmap_type, BIGMAP}, {0u, p.fact_type, FACT}, {0u, p.control_type, CONTROL}, {0u, p.gun_type, GUN},
+					 {p.bigmap, p.bigmap_type, BIGMAP}, {p.camera, p.camera_type, CAMERA}, {0u, p.fact_type, FACT}, {0u, p.control_type, CONTROL}, {0u, p.gun_type, GUN},
 					 {0u, p.pilot_type, PILOT}, {0u, p.minimap_type, MARKS}})
 			{
 				SetType(object, type);
@@ -91,6 +95,7 @@ namespace
 			Put<u32>(INFO + p.nodes, NODES);
 			Put<u32>(INFO + p.checkpoint, CHECKPOINT);
 			PutPlace(-600 * METRE, -1000 * METRE);
+			LookTo(0);
 
 			// Four pixels to a metre as in the city, for all maps.
 			for (u32 i = 0; i < 24; i++)
@@ -123,6 +128,15 @@ namespace
 		{
 			Put(root + 0x20, std::sin(turn * 3.14159265f / 360));
 			Put(root + 0x28, std::cos(turn * 3.14159265f / 360));
+		}
+
+		/// Turns the camera, in degrees clockwise from the top of the maps, and lets it look down so far.
+		void LookTo(float turn, float down = 0)
+		{
+			const float side = turn * 3.14159265f / 180, below = down * 3.14159265f / 180;
+			Put(CAMERA + 0x18c, -std::sin(side));
+			Put(CAMERA + 0x190, std::cos(side) * std::sin(below));
+			Put(CAMERA + 0x194, -std::cos(side) * std::cos(below));
 		}
 
 		void PutMap(u32 number, float left, float top, float unit)
@@ -260,7 +274,16 @@ namespace
 	protected:
 		const Places& p = *GetParam();
 	};
-	INSTANTIATE_TEST_SUITE_P(GamePanels, BothJaks, testing::Values(&SECOND, &THIRD), [](const auto& info) { return info.param->third ? "Jak3" : "Jak2"; });
+	INSTANTIATE_TEST_SUITE_P(GamePanels, BothJaks, testing::Values(&SECOND, &THIRD, &EUROPE), [](const auto& info) {
+		return info.param == &EUROPE ? "Jak3Europe" : info.param->third ? "Jak3" : "Jak2";
+	});
+
+	class Jak3Discs : public BothJaks
+	{
+	protected:
+		const u32 shift = p.game == Game::Jak3Europe ? 0x100 : 0;
+	};
+	INSTANTIATE_TEST_SUITE_P(GamePanels, Jak3Discs, testing::Values(&THIRD, &EUROPE));
 
 	std::string Text(const Frame& f)
 	{
@@ -297,6 +320,8 @@ TEST(GamePanels, KnowsTheDiscsOfJak)
 	EXPECT_EQ(Identify("SCUS-97265", 0x9184AAF1), Game::Jak2);
 	EXPECT_EQ(Identify("SCUS-97265", 0x9E84AAF1), Game::Jak2) << "another revision of the same disc";
 	EXPECT_EQ(Identify("SCUS-97330", 0x644CFD03), Game::Jak3);
+	EXPECT_EQ(Identify("SCES-52460", 0x12804727), Game::Jak3Europe);
+	EXPECT_EQ(Identify("SCES-52460", 0x644CFD03), Game::None);
 }
 
 TEST_P(BothJaks, ReadsTheGauges)
@@ -463,9 +488,9 @@ TEST(GamePanels, Jak3sGuns)
 	}
 }
 
-TEST(GamePanels, Jak3sVehicleHasGaugesWhileTheGameShowsThem)
+TEST_P(Jak3Discs, Jak3sVehicleHasGaugesWhileTheGameShowsThem)
 {
-	Jak mem(THIRD);
+	Jak mem(p);
 	const u32 bar = mem.AddCharacter(1, 0, 0), turbos = mem.AddCharacter(2, 0, 0);
 	mem.Put<u32>(TARGET + 0x984, PILOT);
 	mem.PutHandle(PILOT + 0x12c, bar);
@@ -619,6 +644,32 @@ TEST(GamePanels, Jak2FindsThePlayerOnTheMapOfALevel)
 	}
 }
 
+TEST_P(BothJaks, TurnTheirMapWithTheCamera)
+{
+	Jak mem(p);
+	EXPECT_EQ(mem.Read()[Turned], 0);
+	for (const s32 degrees : {30, 90, -45, -120, 179})
+	{
+		mem.LookTo(degrees);
+		EXPECT_EQ(mem.Read()[Turned], -degrees * 10);
+	}
+	// By the game's own rule the map turns a little further when the camera looks down.
+	mem.LookTo(45, 60);
+	EXPECT_EQ(mem.Read()[Turned], -634);
+	EXPECT_EQ(mem.Read()[Facing], 180) << "he himself has not turned";
+	mem.LookTo(90, 90);
+	EXPECT_EQ(mem.Read()[Turned], -900);
+	mem.LookTo(0, 90);
+	EXPECT_EQ(mem.Read()[Turned], KEEPS_TURN) << "straight down";
+	mem.LookTo(NOT_A_NUMBER);
+	EXPECT_EQ(mem.Read()[Turned], KEEPS_TURN);
+	mem.LookTo(30);
+	mem.Put<u32>(CAMERA - 4, 0);
+	mem.Put(0x194, 1.0f); // where a camera at 0 would have its direction
+	EXPECT_EQ(mem.Read()[Turned], KEEPS_TURN) << "not a camera";
+	EXPECT_EQ(mem.Read()[Valid], 1);
+}
+
 TEST_P(BothJaks, KeepThePlayerOnTheMap)
 {
 	Jak mem(p);
@@ -634,25 +685,25 @@ TEST_P(BothJaks, KeepThePlayerOnTheMap)
 	EXPECT_EQ(f[Facing], 0);
 }
 
-TEST(GamePanels, Jak3PicksTheMapOfTheLevelHeIsIn)
+TEST_P(Jak3Discs, Jak3PicksTheMapOfTheLevelHeIsIn)
 {
-	constexpr u32 other = LEVEL_NAME + 0x100, held_a = 0x14113d, held_b = 0x141149;
-	Jak mem(THIRD);
+	const u32 other = LEVEL_NAME + 0x100, held_a = 0x14113d + shift, held_b = 0x141149 + shift;
+	Jak mem(p);
 	mem.SetLevel(0, LEVEL_NAME, 4);
 	mem.SetLevel(9, other, 6);
 	EXPECT_EQ(mem.Read()[Scene], 5);
 	mem.Enter(other);
 	EXPECT_EQ(mem.Read()[Scene], 7) << "the last place for a level";
-	mem.Enter(0x144c01);
+	mem.Enter(p.nil);
 	EXPECT_EQ(mem.Read()[Scene], 0) << "nowhere";
 	mem.Put<u32>(CHECKPOINT + 4, LEVEL_NAME);
 	EXPECT_EQ(mem.Read()[Scene], 5) << "the level of his last checkpoint";
 	mem.Enter(other);
-	mem.Put<u32>(mem.Level(9) + 0x10, 0x144c01);
+	mem.Put<u32>(mem.Level(9) + 0x10, p.nil);
 	EXPECT_EQ(mem.Read()[Scene], 5) << "one that is only being loaded";
 
 	// The city is the map while it is loaded, except where the metal heads are.
-	mem.SetLevel(3, THIRD.city, 0);
+	mem.SetLevel(3, p.city, 0);
 	EXPECT_EQ(mem.Read()[Scene], 1);
 	for (const u32 held : {held_a, held_b})
 	{
@@ -720,6 +771,9 @@ TEST(GamePanels, Jak3KnowsTheSizeOfItsMaps)
 		EXPECT_EQ(f[East], (30 - 256) * 100);
 		EXPECT_EQ(f[North], (100 - 416) * 100);
 		EXPECT_EQ(f[Facing], 270);
+		EXPECT_EQ(f[Turned], 900) << "the top of such a map is in the east of the world";
+		mem.LookTo(180);
+		EXPECT_EQ(mem.Read()[Turned], -900);
 	}
 }
 
@@ -815,19 +869,19 @@ TEST(GamePanels, Jak2ShowsSomeMarksInTheCityOnly)
 	EXPECT_EQ(mem.Read()[Nearby], 0);
 }
 
-TEST(GamePanels, Jak3ShowsSomeMarksInOneRegionOnly)
+TEST_P(Jak3Discs, Jak3ShowsSomeMarksInOneRegionOnly)
 {
 	for (const auto& [bit, name] : {std::pair(18, 0x148535u), {19, 0x14853du}, {20, 0x1485b5u}, {21, 0x148531u}})
 	{
-		Jak mem(THIRD);
+		Jak mem(p);
 		mem.AddMark(-600 * METRE, -900 * METRE, 1u << bit | 1 << 16 | 1 << 13);
 		EXPECT_EQ(mem.Read()[Nearby], 0);
-		mem.SetLevel(2, name, 0);
+		mem.SetLevel(2, name + shift, 0);
 		EXPECT_EQ(mem.Read()[Nearby], 1) << bit;
 		mem.Put<u32>(mem.Level(2) + 0x10, 0);
 		EXPECT_EQ(mem.Read()[Nearby], 0);
 	}
-	Jak mem(THIRD);
+	Jak mem(p);
 	mem.AddMark(0, 0, 1 << 14);
 	EXPECT_EQ(mem.Read()[Nearby], 1) << "one that only the map in the menu has";
 }
@@ -861,6 +915,8 @@ namespace
 	{
 		const u32 map = Bit(Item::Map), health = Bit(Item::Health), eco = Bit(Item::Magic), money = Bit(Item::Money);
 		const u32 gun = Bit(Item::Weapon) | Bit(Item::Ammunition);
+		if (p.game == Game::Jak3Europe)
+			return {{map, 0x607514, 0xaa7534}, {health | eco, 0x607394, 0xaa6d24}, {gun, 0x607314, 0xaa3a1c}, {money, 0x607d14, 0xaa68ec}, {money, 0x607c94, 0xaa647c}};
 		if (p.third)
 			return {{map, 0x607414, 0xaa7344}, {health | eco, 0x607294, 0xaa6b34}, {gun, 0x607214, 0xaa382c}, {money, 0x607c14, 0xaa66fc}, {money, 0x607b94, 0xaa628c}};
 		return {{map, 0x66e8a4, 0x9fda4c}, {health, 0x66e6a4, 0x9fd1d4}, {eco, 0x66e724, 0x9fc924}, {gun, 0x66e624, 0x9fa674}, {money, 0x66ef24, 0x9fc5fc}, {money, 0x66eea4, 0x9fc29c}};
@@ -914,11 +970,11 @@ TEST_P(BothJaks, KeepTheCourseOfARaceOnTheirScreen)
 	EXPECT_EQ(mem.Get<u32>(DisplayOf(p)[1].type + 76), p.nothing);
 }
 
-TEST(GamePanels, Jak3sVehicleLeavesItsGaugesOut)
+TEST_P(Jak3Discs, Jak3sVehicleLeavesItsGaugesOut)
 {
 	// The code of the vehicles comes with some levels, each time at another place.
-	constexpr u32 BAR = 0x14337c, TURBOS = 0x143378;
-	const Jak on_foot = WithDisplay(THIRD);
+	const u32 BAR = 0x14337c + shift, TURBOS = 0x143378 + shift;
+	const Jak on_foot = WithDisplay(p);
 	Jak good = on_foot;
 	const auto load = [](Jak& mem, u32 symbol, u32 type, u32 draw) {
 		mem.Put<u32>(symbol, type);
@@ -927,24 +983,24 @@ TEST(GamePanels, Jak3sVehicleLeavesItsGaugesOut)
 	};
 	load(good, BAR, 0xe0d644, 0xe0d4dc);
 	load(good, TURBOS, 0xe2eda4, 0xe2eb6c);
-	ExpectTheReaderDoesNotNotice(THIRD.game, good.Bytes());
+	ExpectTheReaderDoesNotNotice(p.game, good.Bytes());
 
 	Jak mem = good;
 	OwnDisplay display;
-	EXPECT_TRUE(display.Update(THIRD.game, mem.Bytes(), Bit(Item::Map), false));
-	EXPECT_EQ(mem.Get<u32>(0xe0d644 + 76), THIRD.nothing);
-	EXPECT_EQ(mem.Get<u32>(0xe2eda4 + 76), THIRD.nothing);
+	EXPECT_TRUE(display.Update(p.game, mem.Bytes(), Bit(Item::Map), false));
+	EXPECT_EQ(mem.Get<u32>(0xe0d644 + 76), p.nothing);
+	EXPECT_EQ(mem.Get<u32>(0xe2eda4 + 76), p.nothing);
 	mem.Put<s32>(mem.Setting(0x188), 1);
-	display.Update(THIRD.game, mem.Bytes(), Bit(Item::Map), false);
-	EXPECT_EQ(mem.Get<u32>(0xe0d644 + 76), THIRD.nothing) << "the page has no course of a race, but it has the bar";
+	display.Update(p.game, mem.Bytes(), Bit(Item::Map), false);
+	EXPECT_EQ(mem.Get<u32>(0xe0d644 + 76), p.nothing) << "the page has no course of a race, but it has the bar";
 	mem.Put<s32>(mem.Setting(0x188), 0);
-	EXPECT_TRUE(AfterLoading().Update(THIRD.game, mem.Bytes(), 0, false));
+	EXPECT_TRUE(AfterLoading().Update(p.game, mem.Bytes(), 0, false));
 	EXPECT_EQ(mem.Bytes(), good.Bytes());
 
 	Jak bike = on_foot;
 	load(bike, BAR, 0x13f5644, 0x13f54dc);
-	display.Update(THIRD.game, bike.Bytes(), Bit(Item::Map), false);
-	EXPECT_EQ(bike.Get<u32>(0x13f5644 + 76), THIRD.nothing);
+	display.Update(p.game, bike.Bytes(), Bit(Item::Map), false);
+	EXPECT_EQ(bike.Get<u32>(0x13f5644 + 76), p.nothing);
 	EXPECT_EQ(bike.Get<u32>(0xe0d644 + 76), 0u) << "that level has gone";
 
 	// The rest goes also without them, and what is not known stays.
@@ -953,11 +1009,35 @@ TEST(GamePanels, Jak3sVehicleLeavesItsGaugesOut)
 		Jak other = good;
 		other.Put<u32>(0xe0d644 + 76, wrong);
 		OwnDisplay fresh;
-		EXPECT_TRUE(fresh.Update(THIRD.game, other.Bytes(), Bit(Item::Map), false));
+		EXPECT_TRUE(fresh.Update(p.game, other.Bytes(), Bit(Item::Map), false));
 		EXPECT_EQ(other.Get<u32>(0xe0d644 + 76), wrong);
-		EXPECT_EQ(other.Get<u32>(0xe2eda4 + 76), THIRD.nothing);
-		EXPECT_EQ(other.Get<u32>(DisplayOf(THIRD)[0].type + 76), THIRD.nothing);
+		EXPECT_EQ(other.Get<u32>(0xe2eda4 + 76), p.nothing);
+		EXPECT_EQ(other.Get<u32>(DisplayOf(p)[0].type + 76), p.nothing);
 	}
+}
+
+TEST_P(Jak3Discs, ChecksTheProgramAndVehicleTypeBeforeChangingADrawMethod)
+{
+	const u32 symbol = 0x14337c + shift;
+	constexpr u32 TYPE = 0xe0d834;
+	Jak good = WithDisplay(p);
+	good.Put(symbol, TYPE);
+	good.Put(TYPE, symbol + 1);
+	good.Put(TYPE + 76, TYPE - 0x168);
+	const Game other = p.game == Game::Jak3 ? Game::Jak3Europe : Game::Jak3;
+	EXPECT_EQ(Sample(other, good.Bytes(), false)[Valid], 0);
+	EXPECT_FALSE(OwnDisplay().Update(other, good.Bytes(), Bit(Item::Map), false));
+
+	for (u32 address : {p.nil - 1, DisplayOf(p)[0].type + 76})
+	{
+		Jak unknown = good;
+		unknown.Put<u32>(address, 0);
+		EXPECT_FALSE(OwnDisplay().Update(p.game, unknown.Bytes(), Bit(Item::Map), false));
+		EXPECT_EQ(unknown.Get<u32>(TYPE + 76), TYPE - 0x168);
+	}
+	good.Put(TYPE, symbol + 5);
+	EXPECT_TRUE(OwnDisplay().Update(p.game, good.Bytes(), Bit(Item::Map), false));
+	EXPECT_EQ(good.Get<u32>(TYPE + 76), TYPE - 0x168);
 }
 
 TEST_P(BothJaks, GetTheirGaugesBack)
@@ -1107,9 +1187,9 @@ TEST(GamePanelArt, TakesTheGunsOfJak2)
 	EXPECT_EQ(PicturesIn(deep, SECOND_DISPLAY).size(), 1u) << "another format";
 }
 
-TEST(GamePanelArt, GivesAGunOfJak3ThePaletteThatIsMissing)
+TEST_P(Jak3Discs, GivesAGunOfJak3ThePaletteThatIsMissing)
 {
-	Jak mem(THIRD);
+	Jak mem(p);
 	Page page(mem, 10, 0, "level-default-minimap");
 	page.Add("hud-gunpurple-01a", 64, 32, 0, 60, 5);
 	page.Add("hud-gunpurple-common-01", 32, 32, 8, 63, 0);

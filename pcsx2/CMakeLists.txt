@@ -105,6 +105,7 @@ set(pcsx2Sources
 	GSPace.cpp
 	GameList.cpp
 	GamePanels/GamePanels.cpp
+	GamePanels/Copies.cpp
 	GamePanels/GamePanelArt.cpp
 	GamePanels/GrandTheftAuto.cpp
 	GamePanels/GodOfWar.cpp
@@ -320,6 +321,7 @@ set(pcsx2Headers
 	GamePanels/Enlarge.h
 	GamePanels/GuestMemory.h
 	GamePanels/ModelPicture.h
+	GamePanels/GodOfWarLevel.h
 	GamePanels/Snowblind.h
 	GamePanels/Atlus.h
 	GamePanels/NeedForSpeed.h

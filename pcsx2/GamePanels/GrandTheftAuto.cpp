@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// Grand Theft Auto III, Vice City, San Andreas in two revisions, and Liberty City Stories, the US discs.
+// Grand Theft Auto III, Vice City and San Andreas, both in two revisions, and Liberty City Stories, the US discs, and for Europe
+// Vice City and San Andreas, the latter in two revisions too.
 
 #include "GamePanels/Panel.h"
 
@@ -36,15 +37,23 @@ namespace GamePanels
 			u32 driver, velocity, body; // from the vehicle object
 			Camera camera;
 			bool san_andreas;
+			bool numbers; // the game prints health and armour, without the fraction; the others have a bar for each
 		};
 
 		constexpr City LIBERTY_CITY = {0x4166e4, 0x4166e8, 0x510380, 0x51042c, 0x412080, 0x50, 0x300, 0x304,
 			0x560, 0x18, 0x354, 0x358, 0x1d0, 0x94, 0x22c,
-			{0x4e2df0, 0x4f1913, 0x8a4, 0x29c, 0xd0, 0x13c, 0x214, 0x124, true}, false};
+			{0x4e2df0, 0x4f1913, 0x8a4, 0x29c, 0xd0, 0x13c, 0x214, 0x124, true}, false, true};
 		constexpr City VICE_CITY = {0x4ba778, 0x4ba77c, 0x5d13c0, 0x5d1460, 0x4b3370, 0x40, 0x368, 0x36c,
 			0x610, 0x20, 0x3bc, 0x3c0, 0x1a8, 0x6c, 0x204,
-			{0x5baf10, 0x5baf75, 0x6e, 0x1cc, 0x19c, 0x1b8, 0x340, 0x310, false}, false};
-		// The camera has the same form in both revisions.
+			{0x5baf10, 0x5baf75, 0x6e, 0x1cc, 0x19c, 0x1b8, 0x340, 0x310, false}, false, true};
+		// The other two programs of Vice City have the same objects. The European one draws them for a higher screen.
+		constexpr City VICE_CITY_EARLIER = {0x4b09f8, 0x4b09fc, 0x5c6ec0, 0x5c6f60, 0x4a95f0, 0x40, 0x368, 0x36c,
+			0x610, 0x20, 0x3bc, 0x3c0, 0x1a8, 0x6c, 0x204,
+			{0x5b0a10, 0x5b0a75, 0x6e, 0x1cc, 0x19c, 0x1b8, 0x340, 0x310, false}, false, true};
+		constexpr City VICE_CITY_EUROPE = {0x4bb978, 0x4bb97c, 0x5d25c0, 0x5d2660, 0x4b4470, 0x40, 0x368, 0x36c,
+			0x610, 0x20, 0x3bc, 0x3c0, 0x1a8, 0x6c, 0x204,
+			{0x5bc110, 0x5bc175, 0x6e, 0x1cc, 0x19c, 0x1b8, 0x340, 0x310, false}, false, true};
+		// The camera has the same form in all revisions.
 		constexpr Camera SanAndreasCamera(u32 address)
 		{
 			return {address, address + 0x3d, 0x59, 0x238, 0x180, 0x19c, 0x390, 0x31c, false};
@@ -53,6 +62,16 @@ namespace GamePanels
 			0x4b8, 0x2c, 0x5cc, 0x4a5, 0x468, 0x44, 0x4c8, SanAndreasCamera(0x6fe530), true};
 		constexpr City SAN_ANDREAS_3 = {0x66bf2c, 0x66bf30, 0x70a160, 0x70a248, 0x65c530, 0, 0x580, 0x588,
 			0x4b8, 0x2c, 0x5cc, 0x4a5, 0x468, 0x44, 0x4c8, SanAndreasCamera(0x6ff090), true};
+		/// The European San Andreas has the same code as the US one, and each revision has all of its data this much farther on than
+		/// the US revision that it goes with.
+		constexpr u32 EUROPE = 0x100;
+		constexpr City Moved(City c, u32 by)
+		{
+			for (u32* address : {&c.clock, &c.minute, &c.player, &c.money, &c.table, &c.camera.address, &c.camera.film})
+				*address += by;
+			return c;
+		}
+		constexpr City SAN_ANDREAS_EUROPE = Moved(SAN_ANDREAS, EUROPE), SAN_ANDREAS_EUROPE_2 = Moved(SAN_ANDREAS_3, EUROPE);
 		constexpr City LIBERTY_STORIES = {0x3d9b74, 0x3d9b80, 0x408e40, 0x408f00, 0x3cb278, 0x5c, 0x4b8, 0x4bc,
 			0, 0x810, 0x534, 0x538, 0x1f8, 0x70, 0x268,
 			{0x43bbf0, 0x43bcd4, 0x10c, 0x2b0, 0x260, 0x27c, 0x494, 0x400, false}, false};
@@ -84,16 +103,22 @@ namespace GamePanels
 			{0x41685c, 0x650}, {0x416858, 0x5b0}, {0x416868, 0x1e0}, 0, 0x415fdc, 0x4a06a0, false, false, false, 0,
 			{{0x712b49, 0x7f0000}, {0x5fa06a, 0x007f00}, {0x80a7f3, 0x00007f}, {0xe1e1e1, 0x7f7f7f}, {0xffff00, 0x7f7f00},
 				{0xff00ff, 0x7f007f}, {0x00ffff, 0x007f7f}}};
-		constexpr Radar VICE_CITY_RADAR = {0x5cb660, 75, 0x38, 0x26, 0x27, 0x28, 0, 0x32, 0x34, 0x30, 40,
-			{0x4ba928, 0x650}, {0x4ba924, 0x700}, {0x4ba934, 0x1a0}, 0, 0x4ba2f0, 0x555880, false, true, false, 0,
-			{{0x712b49, 0x7f0000}, {0x5fa06a, 0x007f00}, {0x80a7f3, 0x00007f}, {0xe1e1e1, 0x7f7f7f}, {0xffff00, 0x7f7f00},
-				{0xff00ff, 0x7f007f}, {0x00ffff, 0x007f7f}}};
+		constexpr Radar ViceCityRadar(u32 list, u32 pools, u32 mission, u32 script)
+		{
+			return {list, 75, 0x38, 0x26, 0x27, 0x28, 0, 0x32, 0x34, 0x30, 40,
+				{pools + 4, 0x650}, {pools, 0x700}, {pools + 0x10, 0x1a0}, 0, mission, script, false, true, false, 0,
+				{{0x712b49, 0x7f0000}, {0x5fa06a, 0x007f00}, {0x80a7f3, 0x00007f}, {0xe1e1e1, 0x7f7f7f}, {0xffff00, 0x7f7f00},
+					{0xff00ff, 0x7f007f}, {0x00ffff, 0x007f7f}}};
+		}
+		constexpr Radar VICE_CITY_RADAR = ViceCityRadar(0x5cb660, 0x4ba924, 0x4ba2f0, 0x555880);
+		constexpr Radar VICE_CITY_EARLIER_RADAR = ViceCityRadar(0x5c1160, 0x4b0b9c, 0x4b0570, 0x54b580);
+		constexpr Radar VICE_CITY_EUROPE_RADAR = ViceCityRadar(0x5cc860, 0x4bbb24, 0x4bb4f0, 0x556a80);
 		constexpr Radar LIBERTY_STORIES_RADAR = {0x3f6360, 75, 0x50, 0x32, 0x33, 0x34, 0x42, 0x3e, 0x40, 0x3c, 62,
 			{0x3d5aec, 0x780}, {0x3d5ae8, 0xcd0}, {0x3d5af8, 0x220}, 0, 0x3d9c10, 0x3cf0f4, true, true, true, 0,
 			{{0xff484d, 0x7f0000}, {0x5fa06a, 0x007f00}, {0x484dff, 0x00007f}, {0xe1e1e1, 0x7f7f7f}, {0xffff00, 0x7f7f00},
 				{0xff00ff, 0x7f007f}, {0x00ffff, 0x007f7f}, {0x7f007f, 0x7f007f}}};
 
-		// Both revisions of San Andreas have the same entries at different addresses. Colour 7 is that of a friend or a foe.
+		// All revisions of San Andreas have the same entries at different addresses. Colour 7 is that of a friend or a foe.
 		constexpr Radar SanAndreasRadar(u32 list, u32 pools, u32 pickups, u32 mission, u32 script, u32 area)
 		{
 			return {list, 175, 0x28, 0, 0, 0, 0, 0, 0, 0x1c, 64, {pools + 4, 0xa80}, {pools, 0x810}, {pools + 0xc, 0x19c}, pickups,
@@ -105,6 +130,14 @@ namespace GamePanels
 			SanAndreasRadar(0x701f00, 0x66b918, 0x803170, 0x66b510, 0x6b1ff0, 0x66b868);
 		constexpr Radar SAN_ANDREAS_3_RADAR =
 			SanAndreasRadar(0x702a80, 0x66c098, 0x803d00, 0x66bc90, 0x6b2770, 0x66bfe8);
+		constexpr Radar Moved(Radar r, u32 by)
+		{
+			for (u32* address : {&r.list, &r.vehicles.pointer, &r.people.pointer, &r.objects.pointer, &r.pickups, &r.mission, &r.script, &r.area})
+				*address += by;
+			return r;
+		}
+		constexpr Radar SAN_ANDREAS_EUROPE_RADAR = Moved(SAN_ANDREAS_RADAR, EUROPE);
+		constexpr Radar SAN_ANDREAS_EUROPE_2_RADAR = Moved(SAN_ANDREAS_3_RADAR, EUROPE);
 
 		/// San Andreas weapons whose magazine holds one round, from weapon.dat. The game shows only the total for them.
 		bool LoadsOneRound(u32 weapon)
@@ -179,7 +212,7 @@ namespace GamePanels
 			const Camera& k = c.camera;
 			const u32 active = m.Read<u8>(k.address + k.active);
 			if (active > 2 || m.Read<u8>(k.film))
-				return CITY_KEEPS_TURN;
+				return KEEPS_TURN;
 
 			const u32 view = k.address + active * k.size;
 			const s16 mode = m.Read<s16>(view + k.mode);
@@ -196,7 +229,7 @@ namespace GamePanels
 			{
 				const u32 target = m.Object(view + k.target);
 				if (!target)
-					return CITY_KEEPS_TURN;
+					return KEEPS_TURN;
 				if (mode == from_eyes || (c.san_andreas && looking == back))
 				{
 					to = AheadOf(c, m, target);
@@ -207,9 +240,7 @@ namespace GamePanels
 					to = {place.x - before.x, place.y - before.y, 0};
 				}
 			}
-			if (!(std::abs(to.x) < 50000 && std::abs(to.y) < 50000))
-				return CITY_KEEPS_TURN;
-			return std::lround(std::atan2(-to.x, to.y) * 572.9578f);
+			return TurnToward(to.x, to.y);
 		}
 
 		Entry ReadEntry(const City& c, const Radar& r, const Memory& m, u32 at)
@@ -418,8 +449,8 @@ namespace GamePanels
 			const float armour = m.Read<float>(p + c.armour);
 			if (f[Hour] > 23 || f[Minute] > 59 || !(health >= 0 && health < 10000 && armour >= 0 && armour < 10000))
 				return false;
-			f[Health] = std::lround(health);
-			f[Armour] = std::lround(armour);
+			f[Health] = c.numbers ? static_cast<s32>(health) : std::lround(health);
+			f[Armour] = c.numbers ? static_cast<s32>(armour) : std::lround(armour);
 			f[Money] = m.Read<s32>(c.money);
 
 			u32 holder = p;
@@ -520,6 +551,18 @@ namespace GamePanels
 			{Bit(Item::Wanted), 0x2da24c, ~0u, 0x100000a6, 0x106000a6},
 			{Bit(Item::Map), 0x2dbb5c, ~0u, 0x1000006a, 0x1460006a},
 		};
+		constexpr Switch VICE_CITY_EARLIER_SWITCHES[] = {
+			{Bit(Item::Money), 0x4adb28, 0xff, 0, '$'},
+			{Bit(Item::Health), 0x2d1f08, ~0u, 0x1000010e, 0x1040010e},
+			{Bit(Item::Wanted), 0x2d2378, ~0u, 0x1000007d, 0x1060007d},
+			{Bit(Item::Map), 0x2d3934, ~0u, 0x1000006a, 0x1460006a},
+		};
+		constexpr Switch VICE_CITY_EUROPE_SWITCHES[] = {
+			{Bit(Item::Money), 0x4b8ab0, 0xff, 0, '$'},
+			{Bit(Item::Health), 0x2dad7c, ~0u, 0x1000010e, 0x1040010e},
+			{Bit(Item::Wanted), 0x2db1ec, ~0u, 0x100000a6, 0x106000a6},
+			{Bit(Item::Map), 0x2dcafc, ~0u, 0x1000006e, 0x1460006e},
+		};
 		constexpr Switch LIBERTY_STORIES_SWITCHES[] = {
 			{Bit(Item::Money), 0x3d66c8, 0xff, 0, '$'},
 			{Bit(Item::Health), 0x2407f0, ~0u, 0x100000a2, 0x104000a2}, // with the armour
@@ -527,7 +570,7 @@ namespace GamePanels
 			{Bit(Item::Map), 0x241e1c, ~0u, 0x1000005a, 0x1440005a},
 		};
 
-		/// San Andreas has its data at the same distance from each other in both revisions.
+		/// San Andreas has its data at the same distance from each other in all revisions.
 		constexpr std::array<Switch, 7> SanAndreasSwitches(u32 by)
 		{
 			constexpr u32 far_away = 0x447a0000; // 1000, on a screen that is 448 high
@@ -550,9 +593,10 @@ namespace GamePanels
 			return switches;
 		}
 
+		template <const auto& SWITCHES, u32 CLOCK>
 		std::vector<Switch> ViceCitySwitches(const Memory& m)
 		{
-			return WithClock(m, FixedSwitches(m, VICE_CITY_SWITCHES), 0x4bae94);
+			return WithClock(m, FixedSwitches(m, SWITCHES), CLOCK);
 		}
 
 		std::vector<Switch> LibertyStoriesSwitches(const Memory& m)
@@ -647,130 +691,155 @@ namespace GamePanels
 
 		constexpr Icons LIBERTY_CITY_ICONS = {0x3fba20, 21, 3, Layout::Linear, FindIcon};
 		constexpr Icons VICE_CITY_ICONS = {0x4422d0, 40, 3, Layout::Upload, FindIcon};
+		constexpr Icons VICE_CITY_EARLIER_ICONS = {0x4386e0, 40, 3, Layout::Upload, FindIcon};
+		constexpr Icons VICE_CITY_EUROPE_ICONS = {0x4433d0, 40, 3, Layout::Upload, FindIcon};
 		constexpr Icons SAN_ANDREAS_ICONS = {0x703a70, 64, 2, Layout::Upload, FindIcon};
 		constexpr Icons SAN_ANDREAS_3_ICONS = {0x7045f0, 64, 2, Layout::Upload, FindIcon};
+		constexpr Icons SAN_ANDREAS_EUROPE_ICONS = {0x703a70 + EUROPE, 64, 2, Layout::Upload, FindIcon};
+		constexpr Icons SAN_ANDREAS_EUROPE_2_ICONS = {0x7045f0 + EUROPE, 64, 2, Layout::Upload, FindIcon};
 		constexpr Icons LIBERTY_STORIES_ICONS = {0x388fc8, 62, 3, Layout::Upload, FindLibertyStoriesIcon};
 
-		/// A square texture inside one of a city's two files.
+		/// A square texture in one of a city's two files of them. The checksum is that of its indices and then its palette.
 		struct Sheet
 		{
 			const char* name; // null ends the list
 			bool hud; // in the file of the game's own gauges, not in the fonts
 			int size, depth;
-			u32 pixels, palette;
+			u32 crc;
 		};
 
-		// Where the Grand Theft Auto discs keep the street map, as one small texture per square, and the lettering.
+		/// Where the discs keep the street map, as one small texture for each square, and the lettering. All of it is found by the
+		/// names of the files and textures, since each region and pressing has its files at other sectors.
 		struct CityDisc
 		{
-			enum class Map
-			{
-				Records, // one after the other
-				Archive, // scattered; the extent is the archive's directory
-				Named, // among other records, each a texture without a dictionary around it
-			} map;
-			Extent streets;
 			Layout layout;
-			Extent fonts, hud;
+			const char* directory; // of the archive with the squares. Without one the archive starts with it
+			u32 squares, crc; // how many the map has, and the checksum of all of them in the order of their numbers
 			Sheet sheets[4];
 		};
 
-		constexpr u32 TILE_RECORD = 10240;
+		constexpr CityDisc LIBERTY_CITY_DISC = {Layout::Linear, "MODELS/GTA3.DIR", 64, 0xd4ca4bf2,
+			{{"font1", false, 512, 4, 0xf92417af}, {"radar_north", true, 16, 4, 0x18335c80}, {"radardisc", true, 64, 4, 0x4a6e41b2}}};
+		constexpr CityDisc VICE_CITY_DISC = {Layout::Upload, "MODELS/GTA3.DIR", 64, 0x136c1a35,
+			{{"font1", false, 512, 4, 0x2fd2ea40}, {"font2", false, 512, 4, 0x8c6c8496}, {"radar_north", true, 16, 4, 0xf769316c},
+				{"radardisc", true, 64, 8, 0xa80d6874}}};
+		constexpr CityDisc SAN_ANDREAS_DISC = {Layout::Upload, nullptr, 144, 0x4530cdde,
+			{{"font1", false, 512, 4, 0x5bedab6b}, {"font2", false, 512, 4, 0x69241754}, {"radar_north", true, 16, 4, 0x2e437bee}}};
 
-		constexpr CityDisc LIBERTY_CITY_DISC = {CityDisc::Map::Records, {1208023, 0xa0000, 0x6f26ec09}, Layout::Linear,
-			{1039415, 296236, 0x1e30c490}, {1040334, 98520, 0x82e0b77a},
-			{{"font1", false, 512, 4, 0x11c, 0x2016c}, {"radar_north", true, 16, 4, 0xa7f4, 0xa8c4},
-				{"radardisc", true, 64, 4, 0xe890, 0xf0e0}}};
-		constexpr CityDisc VICE_CITY_DISC = {CityDisc::Map::Records, {378560, 0xa0000, 0xa4037dbe}, Layout::Upload,
-			{47160, 263096, 0xfd2342d9}, {47289, 104088, 0x04510d54},
-			{{"font1", false, 512, 4, 0x202e0, 0x40330}, {"font2", false, 512, 4, 0x118, 0x20168},
-				{"radar_north", true, 16, 4, 0x1417c, 0x142cc}, {"radardisc", true, 64, 8, 0x16cb8, 0x17d08}}};
-		constexpr CityDisc SAN_ANDREAS_DISC = {CityDisc::Map::Archive, {950925, 600000, 0x1ae2c377}, Layout::Upload,
-			{24442, 263088, 0x9d23c942}, {24582, 56468, 0xd6ded5fb},
-			{{"font1", false, 512, 4, 0x114, 0x20164}, {"font2", false, 512, 4, 0x202d8, 0x40328},
-				{"radar_north", true, 16, 4, 0xd7f0, 0xd940}}};
-		constexpr CityDisc SAN_ANDREAS_3_DISC = {CityDisc::Map::Archive, {950927, 600000, 0x5dbc718a}, Layout::Upload,
-			{24444, 263088, 0x9d23c942}, {24584, 56468, 0xd6ded5fb},
-			{{"font1", false, 512, 4, 0x114, 0x20164}, {"font2", false, 512, 4, 0x202d8, 0x40328},
-				{"radar_north", true, 16, 4, 0xd7f0, 0xd940}}};
-		// Its lettering comes from memory. The disc has 63 squares; the one missing is open water.
-		constexpr CityDisc LIBERTY_STORIES_DISC = {CityDisc::Map::Named, {1238879, 0xa2000, 0x3065fb2a}, Layout::Upload,
-			{}, {}, {}};
-
-		/// The map squares' records in one buffer, or an empty one.
-		Buffer ReadStreets(const CityDisc& disc, const SectorReader& read)
+		/// A texture in a file of them, a texture dictionary of the RenderWare engine.
+		struct Raster
 		{
-			Buffer data = Read(read, disc.streets);
-			if (disc.map != CityDisc::Map::Archive || data.empty())
-				return data;
+			std::string_view name;
+			Bytes indices, palette;
 
-			// Directory entries are 32 bytes: sector, size in sectors, name.
-			constexpr u32 entry_size = 32, header_size = 8;
-			constexpr u32 tiles_crc = 0xfe299e20;
-			const Buffer directory = std::move(data);
-			const u32 entries = Word(directory.data() + 4);
-			if (entries > (directory.size() - header_size) / entry_size)
-				return {};
-			std::vector<u32> sectors;
-			for (u32 i = 0; i < entries; i++)
+			u32 Crc(u32 seed = 0) const { return Checksum(palette, Checksum(indices, seed)); }
+		};
+
+		/// Finds a square texture by its name, or the first one when that is empty. Nothing when the file does not hold together.
+		Raster FindRaster(Bytes file, std::string_view name, int size, int depth, Layout layout)
+		{
+			// The file is a row of chunks, each with 12 bytes in front: a kind, a size and a version. In that of a texture lie, as chunks
+			// too, its platform, its name, that of its mask, its form, and the indices and the palette with 80 bytes before each.
+			constexpr size_t first = 28, header = 12, to_name = 44, to_indices = 192, gap = 80;
+			const size_t row = layout == Layout::Upload ? std::max(128 / depth, size) : size; // as Decode has it
+			const size_t indices = row * size * depth / 8, palette = size_t(4) << depth;
+			for (size_t at = first; at + to_name <= file.size(); at += header + Word(&file[at + 4]))
 			{
-				const u8* entry = directory.data() + header_size + entry_size * i;
-				if (!std::memcmp(entry + 8, "radar", 5) && Word(entry + 4) == TILE_RECORD / 2048)
-					sectors.push_back(disc.streets.sector + Word(entry));
+				const size_t name_size = Word(&file[at + to_name - 8]), mask = at + to_name + name_size;
+				if (mask + header > file.size())
+					break;
+				const std::string_view padded(reinterpret_cast<const char*>(&file[at]) + to_name, name_size);
+				const std::string_view here = padded.substr(0, padded.find('\0'));
+				if (!name.empty() && here != name)
+					continue;
+				const size_t start = at + to_name + name_size + Word(&file[mask + 4]) + to_indices;
+				if (start + indices + gap + palette > file.size())
+					break;
+				return {here, file.subspan(start, indices), file.subspan(start + indices + gap, palette)};
 			}
-			// In disc order, which is not the map's. Each record has its square's name.
-			std::sort(sectors.begin(), sectors.end());
-			data.assign(sectors.size() * TILE_RECORD, 0);
-			for (size_t i = 0; i < sectors.size(); i++)
-			{
-				if (!read(sectors[i], std::span(data).subspan(i * TILE_RECORD, TILE_RECORD)))
-					return {};
-			}
-			return Checksum(data) == tiles_crc ? data : Buffer();
+			return {};
 		}
 
-		bool PublishStreets(const CityDisc& disc, const SectorReader& read, const Publish& publish)
+		/// A file of the disc. What cannot be read of it is 0, and what is taken from it then has another checksum.
+		Buffer ReadFile(const SectorReader& read, const DiscFile& file)
 		{
-			const bool named = disc.map == CityDisc::Map::Named;
-			const Buffer data = ReadStreets(disc, read);
-			for (size_t start = 0; start + TILE_RECORD <= data.size(); start += 2048)
-			{
-				const Bytes record = Bytes(data).subspan(start, TILE_RECORD);
-				const u8* name = record.data() + (named ? 0x2098 : 72);
-				if (std::memcmp(name, "radar", 5) || (named && std::memcmp(record.data(), "xet\0", 4)))
-					continue;
-				int id = 0;
-				for (int i = 5; i < 8 && name[i] >= '0' && name[i] <= '9'; i++)
-					id = 10 * id + (name[i] - '0');
+			constexpr u32 most = 1 << 20;
+			Buffer bytes(std::min(file.size, most));
+			read(file.sector, bytes);
+			return bytes;
+		}
 
-				// Names are padded to 4 bytes, so a number of three digits moves the picture on by 4.
-				const u32 pixels = named ? 64 : disc.layout == Layout::Linear ? 0x11c : id >= 100 ? 0x118 : 0x114;
-				const u32 palette = pixels + (named ? 8192 : 8272);
-				const Texture texture{"map", 128, 128, 4, disc.layout, pixels, palette};
-				if (!Decode(texture, record.subspan(pixels), record.subspan(palette), publish, id))
-					return false;
-				start += TILE_RECORD - 2048;
+		/// The list of the files in an archive that starts with it, after four letters and the number of files.
+		Buffer ReadDirectory(const SectorReader& read, u32 archive)
+		{
+			constexpr u32 most = 0x10000;
+			Buffer bytes(8);
+			read(archive, bytes);
+			bytes.resize(8 + std::min(Word(&bytes[4]), most) * 32);
+			read(archive, bytes);
+			bytes.erase(bytes.begin(), bytes.begin() + 8);
+			return bytes;
+		}
+
+		/// Loads the map, whose squares are files of their own in the archive that starts at this sector and has this directory.
+		bool PublishStreets(const CityDisc& disc, const SectorReader& read, u32 archive, const Buffer& files, const Publish& publish)
+		{
+			// 32 bytes for a file: its place and its size, both in sectors, and its name. Liberty City has the names in capitals.
+			constexpr u32 entry_size = 32, square_sectors = 5, square_size = square_sectors * 2048;
+			std::vector<u32> sectors;
+			for (size_t at = 0; at + entry_size <= files.size(); at += entry_size)
+			{
+				const std::string_view name(reinterpret_cast<const char*>(&files[at + 8]), 5);
+				if (Word(&files[at + 4]) == square_sectors && (name == "radar" || name == "RADAR"))
+					sectors.push_back(archive + Word(&files[at]));
 			}
-			return !data.empty();
+			// In the order in which they lie on the disc. If there are more or fewer than there should be, the checksum is another one.
+			std::sort(sectors.begin(), sectors.end());
+			sectors.resize(disc.squares);
+
+			Buffer data(disc.squares * square_size);
+			std::vector<Raster> squares(disc.squares);
+			for (size_t i = 0; i < sectors.size(); i++)
+			{
+				const std::span<u8> file = std::span(data).subspan(i * square_size, square_size);
+				read(sectors[i], file);
+				const Raster square = FindRaster(file, {}, 128, 4, disc.layout);
+				// The number follows "radar" in the texture's name.
+				u32 number = 0;
+				for (const char digit : square.name.substr(std::min<size_t>(square.name.size(), 5)))
+					number = 10 * number + (digit - '0');
+				if (number < squares.size())
+					squares[number] = square;
+			}
+			u32 crc = 0;
+			for (const Raster& square : squares)
+				crc = square.Crc(crc);
+			if (crc != disc.crc)
+				return false;
+			for (size_t i = 0; i < squares.size(); i++)
+			{
+				if (!Decode({"map", 128, 128, 4, disc.layout, 0, 0}, squares[i].indices, squares[i].palette, publish, static_cast<int>(i)))
+					return false;
+			}
+			return true;
 		}
 
 		bool PublishCity(const CityDisc& disc, const SectorReader& read, const Publish& publish)
 		{
-			if (!PublishStreets(disc, read, publish))
-				return false;
-			if (!disc.sheets[0].name)
-				return true;
-
-			const Buffer fonts = Read(read, disc.fonts), hud = Read(read, disc.hud);
-			if (fonts.empty() || hud.empty())
+			// The names first, and then the files in the order in which they lie on the disc.
+			const DiscFile fonts_file = FindFile(read, "MODELS/FONTS.TXD"), hud_file = FindFile(read, "MODELS/HUD.TXD");
+			const DiscFile list = disc.directory ? FindFile(read, disc.directory) : DiscFile(), archive = FindFile(read, "MODELS/GTA3.IMG");
+			const Buffer fonts = ReadFile(read, fonts_file), hud = ReadFile(read, hud_file);
+			const Buffer files = disc.directory ? ReadFile(read, list) : ReadDirectory(read, archive.sector);
+			if (!PublishStreets(disc, read, archive.sector, files, publish))
 				return false;
 			for (const Sheet& sheet : disc.sheets)
 			{
 				if (!sheet.name)
 					break;
-				const Bytes file = sheet.hud ? hud : fonts;
-				const Texture texture{sheet.name, sheet.size, sheet.size, sheet.depth, disc.layout, sheet.pixels, sheet.palette};
-				if (!Decode(texture, file.subspan(sheet.pixels), file.subspan(sheet.palette), publish))
+				const Raster raster = FindRaster(sheet.hud ? hud : fonts, sheet.name, sheet.size, sheet.depth, disc.layout);
+				if (raster.Crc() != sheet.crc ||
+					!Decode({sheet.name, sheet.size, sheet.size, sheet.depth, disc.layout, 0, 0}, raster.indices, raster.palette, publish))
 					return false;
 			}
 			return true;
@@ -781,16 +850,47 @@ namespace GamePanels
 		{
 			return PublishCity(DISC, read, publish);
 		}
+
+		/// Liberty City Stories has its squares one after the other among other records, each a texture without a dictionary
+		/// around it. Its lettering comes from memory. The disc has 63 squares; the one missing is open water.
+		bool PublishLibertyStories(const SectorReader& read, s32, const Publish& publish)
+		{
+			constexpr u32 record_size = 10240, pixels = 64, palette = pixels + 8192, name_at = 0x2098;
+			const Buffer data = Read(read, {1238879, 0xa2000, 0x3065fb2a});
+			for (size_t start = 0; start + record_size <= data.size(); start += 2048)
+			{
+				const Bytes record = Bytes(data).subspan(start, record_size);
+				const u8* name = record.data() + name_at;
+				if (std::memcmp(name, "radar", 5) || std::memcmp(record.data(), "xet\0", 4))
+					continue;
+				int id = 0;
+				for (int i = 5; i < 8 && name[i] >= '0' && name[i] <= '9'; i++)
+					id = 10 * id + (name[i] - '0');
+				if (!Decode({"map", 128, 128, 4, Layout::Upload, 0, 0}, record.subspan(pixels), record.subspan(palette), publish, id))
+					return false;
+				start += record_size - 2048;
+			}
+			return !data.empty();
+		}
 	} // namespace
 
 	constexpr Panel LIBERTY_CITY_PANEL = {ReadCity<LIBERTY_CITY, LIBERTY_CITY_RADAR>, {}, {},
 		PublishCity<LIBERTY_CITY_DISC>, &LIBERTY_CITY_ICONS, LibertyCitySwitches};
 	constexpr Panel VICE_CITY_PANEL = {ReadCity<VICE_CITY, VICE_CITY_RADAR>, {}, {},
-		PublishCity<VICE_CITY_DISC>, &VICE_CITY_ICONS, ViceCitySwitches};
+		PublishCity<VICE_CITY_DISC>, &VICE_CITY_ICONS, ViceCitySwitches<VICE_CITY_SWITCHES, 0x4bae94>};
+	constexpr Panel VICE_CITY_EARLIER_PANEL = {ReadCity<VICE_CITY_EARLIER, VICE_CITY_EARLIER_RADAR>, {}, {},
+		PublishCity<VICE_CITY_DISC>, &VICE_CITY_EARLIER_ICONS, ViceCitySwitches<VICE_CITY_EARLIER_SWITCHES, 0x4b1114>};
+	constexpr Panel VICE_CITY_EUROPE_PANEL = {ReadCity<VICE_CITY_EUROPE, VICE_CITY_EUROPE_RADAR>, {}, {},
+		PublishCity<VICE_CITY_DISC>, &VICE_CITY_EUROPE_ICONS, ViceCitySwitches<VICE_CITY_EUROPE_SWITCHES, 0x4bc094>};
 	constexpr Panel SAN_ANDREAS_PANEL = {ReadCity<SAN_ANDREAS, SAN_ANDREAS_RADAR>, {}, {},
 		PublishCity<SAN_ANDREAS_DISC>, &SAN_ANDREAS_ICONS, SanAndreasSwitches<SAN_ANDREAS, 0, 0x700b48>};
 	constexpr Panel SAN_ANDREAS_3_PANEL = {ReadCity<SAN_ANDREAS_3, SAN_ANDREAS_3_RADAR>, {}, {},
-		PublishCity<SAN_ANDREAS_3_DISC>, &SAN_ANDREAS_3_ICONS, SanAndreasSwitches<SAN_ANDREAS_3, 0x780, 0x7016c8>};
+		PublishCity<SAN_ANDREAS_DISC>, &SAN_ANDREAS_3_ICONS, SanAndreasSwitches<SAN_ANDREAS_3, 0x780, 0x7016c8>};
+	constexpr Panel SAN_ANDREAS_EUROPE_PANEL = {ReadCity<SAN_ANDREAS_EUROPE, SAN_ANDREAS_EUROPE_RADAR>, {}, {},
+		PublishCity<SAN_ANDREAS_DISC>, &SAN_ANDREAS_EUROPE_ICONS, SanAndreasSwitches<SAN_ANDREAS_EUROPE, EUROPE, 0x700b48 + EUROPE>};
+	constexpr Panel SAN_ANDREAS_EUROPE_2_PANEL = {ReadCity<SAN_ANDREAS_EUROPE_2, SAN_ANDREAS_EUROPE_2_RADAR>, {}, {},
+		PublishCity<SAN_ANDREAS_DISC>, &SAN_ANDREAS_EUROPE_2_ICONS,
+		SanAndreasSwitches<SAN_ANDREAS_EUROPE_2, 0x780 + EUROPE, 0x7016c8 + EUROPE>};
 	constexpr Panel LIBERTY_STORIES_PANEL = {ReadCity<LIBERTY_STORIES, LIBERTY_STORIES_RADAR>, LIBERTY_STORIES_TEXTURES, {},
-		PublishCity<LIBERTY_STORIES_DISC>, &LIBERTY_STORIES_ICONS, LibertyStoriesSwitches};
+		PublishLibertyStories, &LIBERTY_STORIES_ICONS, LibertyStoriesSwitches};
 } // namespace GamePanels

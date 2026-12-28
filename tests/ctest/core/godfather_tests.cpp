@@ -21,6 +21,7 @@ namespace
 	constexpr u32 STREET = 0x1514000, CROSSING = 0x1515000;
 	constexpr u32 PLAYERS = 0x600000, HERO = 0x700000, WAY = 0x710000, WALLET = 0x610000, STATISTICS = 0x620000, FAMILIES = 0x630000;
 	constexpr u32 HOODS = 0x640000, MISSIONS = 0x650000, TEXTS = 0x660000, KINDS = 0x670000, REVOLVER = 0x720000, BOMB = 0x730000;
+	constexpr u32 CAMERAS = 0x680000, CAMERA = 0x690000;
 
 	/// A part of the display, in another one.
 	void PutPart(GuestMemory& mem, u32 part, const char* name, bool there, u32 next = 0, u32 first = 0)
@@ -99,6 +100,10 @@ namespace
 		mem.Put<s32>(HERO + 0x1094, 2);
 		mem.Put(HERO + 0x6c, WAY);
 		mem.Put(WAY + 0x30, 1.0f); // to the east
+		mem.Put(0x5994cc, CAMERAS);
+		mem.Put(CAMERAS + 0xc, CAMERAS + 0x100);
+		mem.Put(CAMERAS + 0x104, CAMERA);
+		mem.Put(CAMERA + 0x38, -1.0f); // to the north
 		mem.Put(SMALL_MAP + 0x16e4, 100.0f);
 		mem.Put(SMALL_MAP + 0x16ec, -200.0f);
 
@@ -175,6 +180,28 @@ namespace
 	std::vector<s32> PointsOf(const Frame& f, u32 from, u32 count) { return {&f[Points + from], &f[Points + from] + count}; }
 	using Values = std::vector<s32>;
 } // namespace
+
+TEST(Godfather, TurnsItsMapWithTheCamera)
+{
+	GuestMemory mem = Playing();
+	EXPECT_EQ(mem.Read(GAME)[Turned], 0);
+	for (const s32 degrees : {30, 90, -45, -120, 179})
+	{
+		const float angle = degrees * 3.14159265f / 180;
+		mem.Put(CAMERA + 0x30, .8f * std::sin(angle)); // it looks down too
+		mem.Put(CAMERA + 0x38, -.8f * std::cos(angle));
+		EXPECT_EQ(mem.Read(GAME)[Turned], -degrees * 10);
+		EXPECT_EQ(mem.Read(GAME)[Facing], 90);
+	}
+	for (const u32 pointer : {0x5994ccu, CAMERAS + 0xc, CAMERAS + 0x104})
+	{
+		mem = Playing();
+		mem.Put<u32>(pointer, 0);
+		mem.Put(0x30, 1.0f); // where a camera at 0 would have its direction
+		EXPECT_EQ(mem.Read(GAME)[Turned], KEEPS_TURN) << std::hex << pointer;
+		EXPECT_EQ(mem.Read(GAME)[Valid], 1);
+	}
+}
 
 TEST(Godfather, ReadsWhatHeHas)
 {
@@ -289,6 +316,8 @@ TEST(Godfather, KeepsWildValuesWithinTheirBounds)
 	EXPECT_EQ(with(WAY + 0x30, std::numeric_limits<float>::infinity(), Facing), 0);
 	EXPECT_EQ(with(WAY + 0x38, std::numeric_limits<float>::quiet_NaN(), Facing), 0);
 	EXPECT_EQ(with(WAY + 0x38, -1.0f, Facing), 45) << "to the northeast";
+	EXPECT_EQ(with(CAMERA + 0x38, std::numeric_limits<float>::infinity(), Turned), KEEPS_TURN);
+	EXPECT_EQ(with(CAMERA + 0x30, std::numeric_limits<float>::quiet_NaN(), Turned), KEEPS_TURN);
 	EXPECT_EQ(with(HOODS + 0x3d0, s32{10}, Room), 10);
 	EXPECT_EQ(with(HOODS + 0x3d0, s32{11}, Room), -1);
 	EXPECT_EQ(with(HOODS + 0x3d0, s32{-7}, Room), -1);
@@ -472,12 +501,39 @@ TEST(Godfather, HasTheTextsAndThePlaces)
 
 // ---- Its own display ----
 
-TEST(Godfather, MarksThePartsOfItsDisplay)
+TEST(Godfather, IdentifiesBothUSDiscsAndTheEuropeanDisc)
 {
+	EXPECT_EQ(Identify("SLUS-21385", 0xD850707E), GAME);
+	EXPECT_EQ(Identify("SLUS-21406", 0xD850707E), GAME);
+	EXPECT_EQ(Identify("SLES-53967", 0x9C5C1478), Game::GodfatherEurope);
+	EXPECT_EQ(Identify("SLUS-21406", 0x9C5C1478), Game::None);
+	EXPECT_EQ(Identify("SLES-53967", 0xD850707E), Game::None);
+}
+
+namespace
+{
+	struct Edition
+	{
+		Game game;
+		u32 draw;
+	};
+	class GodfatherDisplayTest : public testing::TestWithParam<Edition>
+	{
+	};
+	INSTANTIATE_TEST_SUITE_P(Discs, GodfatherDisplayTest,
+		testing::Values(Edition{GAME, 0x3ad7f8}, Edition{Game::GodfatherEurope, 0x3ad838}));
+} // namespace
+
+TEST_P(GodfatherDisplayTest, MarksThePartsOfItsDisplay)
+{
+	const auto [game, draw] = GetParam();
 	GuestMemory mem = Playing();
 	const std::array<u32, 2> test{0x9202001c, 0x000211fa};
-	mem.Put(0x3ad7f8, test);
-	ExpectTheReaderDoesNotNotice(GAME, mem.Bytes());
+	mem.Put(draw, test);
+	ExpectTheReaderDoesNotNotice(game, mem.Bytes());
+	const Game other = game == GAME ? Game::GodfatherEurope : GAME;
+	OwnDisplay wrong;
+	EXPECT_FALSE(wrong.Update(other, mem.Bytes(), ~0u, false));
 
 	const auto word = [&](u32 at) {
 		u32 value;
@@ -486,9 +542,9 @@ TEST(Godfather, MarksThePartsOfItsDisplay)
 	};
 	OwnDisplay display;
 	constexpr u32 all = Bit(Item::Health) | Bit(Item::Money) | Bit(Item::Weapon) | Bit(Item::Ammunition);
-	ASSERT_TRUE(display.Update(GAME, mem.Bytes(), all, false));
-	EXPECT_EQ(word(0x3ad7f8), 0x9602001cu);
-	EXPECT_EQ(word(0x3ad7fc), 0x30428080u);
+	ASSERT_TRUE(display.Update(game, mem.Bytes(), all, false));
+	EXPECT_EQ(word(draw), 0x9602001cu);
+	EXPECT_EQ(word(draw + 4), 0x30428080u);
 	for (const u32 part : {BARS, MONEY, STRIPES, WEAPON_TEXT, WEAPON_ICON})
 		EXPECT_EQ(word(part + 0x1c), 0x802du) << std::hex << part;
 	for (const u32 part : {OWN, WEAPONS, GAUGES, ROOT})
@@ -497,25 +553,25 @@ TEST(Godfather, MarksThePartsOfItsDisplay)
 
 	// Its script hides one meanwhile. That stays when they come back.
 	mem.Put<u32>(BARS + 0x1c, 0x802c);
-	EXPECT_TRUE(display.Update(GAME, mem.Bytes(), 0, false));
+	EXPECT_TRUE(display.Update(game, mem.Bytes(), 0, false));
 	EXPECT_EQ(word(BARS + 0x1c), 0x2cu);
 	EXPECT_EQ(word(WEAPON_TEXT + 0x1c), 0x2du);
-	EXPECT_EQ(word(0x3ad7fc), 0x000211fau);
+	EXPECT_EQ(word(draw + 4), 0x000211fau);
 
 	// Money and health are in the same part.
-	EXPECT_FALSE(display.Update(GAME, mem.Bytes(), Bit(Item::Health), false));
-	EXPECT_FALSE(display.Update(GAME, mem.Bytes(), all, true)) << "hardcore";
-	mem.Put<u32>(0x3ad7fc, 0);
-	EXPECT_FALSE(display.Update(GAME, mem.Bytes(), ~0u, false)) << "another program";
+	EXPECT_FALSE(display.Update(game, mem.Bytes(), Bit(Item::Health), false));
+	EXPECT_FALSE(display.Update(game, mem.Bytes(), all, true)) << "hardcore";
+	mem.Put<u32>(draw + 4, 0);
+	EXPECT_FALSE(display.Update(game, mem.Bytes(), ~0u, false)) << "another program";
 
 	// A state that was saved with them off.
 	GuestMemory saved = Playing();
-	saved.Put(0x3ad7f8, test);
+	saved.Put(draw, test);
 	const std::vector<u8> before = saved.Bytes();
 	OwnDisplay first;
-	ASSERT_TRUE(first.Update(GAME, saved.Bytes(), ~0u, false));
+	ASSERT_TRUE(first.Update(game, saved.Bytes(), ~0u, false));
 	OwnDisplay loaded = AfterLoading();
-	EXPECT_TRUE(loaded.Update(GAME, saved.Bytes(), 0, false));
+	EXPECT_TRUE(loaded.Update(game, saved.Bytes(), 0, false));
 	EXPECT_EQ(saved.Bytes(), before);
 }
 
@@ -697,21 +753,53 @@ namespace
 		return files;
 	}
 
-	Collector FromDisc(const Files& files, size_t limit = SIZE_MAX, const File* changed = nullptr)
+	Disc MenuDisc(const Files& files, const File* changed, bool europe)
 	{
 		Disc disc;
+		const u32 archive = europe ? 1203398 : 1400000, menu = europe ? 1568328 : 1764832, map = europe ? 1622716 : MAPS.sector;
+		auto& volume = disc.Add(16, 2048);
+		std::memcpy(&volume[1], "CD001", 5);
+		PutWord(volume, 158, 20);
+		PutWord(volume, 166, 2048);
+		auto& root = disc.Add(20, 2048);
+		const std::string name = "GODFATH1.VIV;1";
+		root[0] = 34 + name.size();
+		PutWord(root, 2, archive);
+		PutWord(root, 10, 1500000000);
+		root[32] = name.size();
+		std::memcpy(&root[33], name.data(), name.size());
+		auto& directory = disc.Add(archive, 65536);
+		PutWord(directory, 0, 0x484749c2);
+		PutWord(directory, 8, 2);
+		PutWord(directory, 12, 40);
+		PutWord(directory, 16, (menu - archive) * 2048);
+		PutWord(directory, 20, 2801664);
+		PutWord(directory, 24, 0x2c792f84);
+		PutWord(directory, 28, (map - archive) * 2048);
+		PutWord(directory, 32, europe ? 352256 : MAPS.size);
+		PutWord(directory, 36, 0x62b800c6);
 		const auto put = [&](const File& file, const Data& data) {
-			auto& bytes = disc.Add(file.sector, (file.size + 2047) / 2048 * 2048);
+			const bool longer = &file == &MAPS && europe;
+			auto& bytes = disc.Add(&file == &MAPS ? map : menu + (file.sector - 1764832), (file.size + 2047) / 2048 * 2048 + (longer ? 2048 : 0));
 			std::copy_n(data.begin(), std::min<size_t>(data.size(), file.size), bytes.begin());
-			ForceChecksum(std::span(bytes).first(file.size), file.crc);
+			if (longer)
+				ForceChecksum(std::span(bytes).subspan(2048, 0x53800), 0xe3a97c3e);
+			else
+				ForceChecksum(std::span(bytes).first(file.size), file.crc);
 			if (changed == &file)
-				bytes[7] ^= 1;
+				bytes[longer ? 2055 : 7] ^= 1;
 		};
 		put(MAPS, files.maps);
 		put(SIGNS, files.signs);
 		put(LETTERS, files.letters);
 		put(FRAMES, files.frames);
 		put(FONTS, files.tables);
+		return disc;
+	}
+
+	Collector FromDisc(const Files& files, size_t limit = SIZE_MAX, const File* changed = nullptr)
+	{
+		Disc disc = MenuDisc(files, changed, false);
 		Collector out;
 		out.limit = limit;
 		PublishDisc(GAME, disc.Reader(), out.Sink(), 0);
@@ -753,6 +841,36 @@ TEST(Godfather, HasThePicturesOfTheDisc)
 	EXPECT_EQ(at(1600, 960), colour(19));
 	EXPECT_EQ(at(520, 1000), colour(5)) << "a tunnel";
 	EXPECT_EQ(at(1300, 1200), colour(4));
+}
+
+TEST(Godfather, FollowsTheEuropeanArchiveDirectory)
+{
+	const Files files = AllFiles();
+	const auto read = [](Disc disc) {
+		Collector out;
+		PublishDisc(Game::GodfatherEurope, disc.Reader(), out.Sink(), 0);
+		return NamesOf(out);
+	};
+	Disc disc = MenuDisc(files, nullptr, true);
+	EXPECT_EQ(read(disc), NamesOf(FromDisc(files)));
+	const std::string without_map = "signs frames letters headline ";
+	EXPECT_EQ(read(MenuDisc(files, &MAPS, true)), without_map);
+	const auto changed = [&](size_t at, u32 value) {
+		Disc copy = disc;
+		PutWord(copy.At(1203398), at, value);
+		return read(std::move(copy));
+	};
+	EXPECT_EQ(changed(0, 0), "");
+	EXPECT_EQ(changed(12, 65537), "");
+	EXPECT_EQ(changed(16, (1568328 - 1203398) * 2048 + 1), "");
+	EXPECT_EQ(changed(16, 0xfffff800), "");
+	EXPECT_EQ(changed(16, 1499998208), "");
+	EXPECT_EQ(changed(20, 2801663), "");
+	EXPECT_EQ(changed(24, 0), "");
+	EXPECT_EQ(changed(32, 352255), without_map);
+	EXPECT_EQ(changed(36, 0), without_map);
+	disc.At(20)[33] = 'X';
+	EXPECT_EQ(read(disc), "");
 }
 
 TEST(Godfather, DrawsItsLetters)

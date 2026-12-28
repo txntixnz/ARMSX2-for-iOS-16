@@ -40,6 +40,44 @@ class DriverGaugesTest {
         assertFalse("a city that there is not", gauges.tapped(onFoot(Field.Scene to 4), 300f, 400f))
     }
 
+    /** With a police car to the north-east of him, which looks to the west. */
+    private fun turned(turned: Int, facing: Int = 70, signs: Map<String, FloatArray> = emptyMap()): NotingPen {
+        val v = onFoot(Field.East to 5000, Field.North to -3000, Field.Facing to facing, Field.Turned to turned, Field.Nearby to 1)
+        v.values[Field.Points.ordinal] = (6000 shl 16) or (-2500 and 0xffff)
+        v.values[Field.Points.ordinal + 1] = (1 shl 16) or 270
+        gauges.sample(v, 0)
+        return NotingPen(896f, Pictures(emptyMap(), known = signs)).also { it.page(gauges, v) }
+    }
+
+    @Test fun whatIsNearTurnsWithHimAndTheCityStandsStill() {
+        val signs = mapOf("signs" to floatArrayOf(1f, 4000f, -3500f, 0f, 0f, 0f, 0f, 0f, 0f))
+        assertEquals("the streets, the names on them, the police car and he", listOf(0f, 0f, 270f, 70f), turned(-300, signs = signs).turns)
+        assertEquals(turned(0).shapes.toString(), turned(-900).shapes.toString())
+        assertFalse(turned(0).has("N"))
+        assertTrue(gauges.tapped(onFoot(), 300f, 400f))
+        assertEquals(listOf(-70f, -70f, 200f, 0f), turned(-700, signs = signs).turns)
+        assertEquals("the police car and the place to save at", 3, movedAroundTheMiddle { turned(it, signs = signs) })
+    }
+
+    @Test fun aMarkThatIsGoneForOneReadingStays() {
+        fun reading(vararg marks: Int): List<Int> {
+            val v = onFoot(Field.Nearby to marks.size)
+            for ((i, mark) in marks.withIndex()) v.values[Field.Points.ordinal + i * 2] = mark
+            v.values[Field.Points.ordinal + 32] = 7 // what is behind the marks
+            gauges.sample(v, 0)
+            assertEquals(7, v.values[Field.Points.ordinal + 32])
+            return List(v[Field.Nearby]) { v.values[Field.Points.ordinal + it * 2] }
+        }
+        assertEquals(listOf(10, 20), reading(10, 20))
+        assertEquals("none", listOf(10, 20), reading())
+        assertEquals(listOf(11, 21), reading(11, 21))
+        assertEquals("not all", listOf(11, 21), reading(12))
+        assertEquals("and for good", listOf(12), reading(12))
+        assertEquals("one more", listOf(12, 22), reading(12, 22))
+        gauges.reset()
+        assertEquals("another state", emptyList<Int>(), reading())
+    }
+
     @Test fun theGameKeepsItsMapUntilThePanelHasOne() {
         val rest = setOf(Item.Health, Item.Heat, Item.Energy, Item.Weapon, Item.Speed, Item.Clock, Item.Foe)
         assertEquals(rest, gauges.draws(Pictures(emptyMap(), hasStreets = false)))

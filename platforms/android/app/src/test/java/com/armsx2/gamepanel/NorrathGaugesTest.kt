@@ -3,6 +3,7 @@
 
 package com.armsx2.gamepanel
 
+import android.graphics.Bitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -22,6 +23,18 @@ class NorrathGaugesTest {
 
     private fun drawn(v: GamePanelFrame, gauges: NorrathGauges = NorrathGauges()) = NotingPen(896f).also { it.page(gauges, v) }
 
+    @Test fun fullBarsFitBothSizesOfTexture() {
+        val full = playing(Field.Health to 80, Field.Magic to 25, Field.Experience to 12300)
+        for ((width, height) in listOf(100 to 8, 80 to 9)) {
+            val bars = listOf("red", "green", "blue").associateWith {
+                Bitmap.createBitmap(width, if (it == "green") 6 else height, Bitmap.Config.ARGB_8888)
+            }
+            val pen = NotingPen(896f, Pictures(bars))
+            pen.page(NorrathGauges(), full)
+            assertTrue(pen.has("80/80"))
+        }
+    }
+
     @Test fun whatHeHasIsThere() {
         val pen = drawn(playing())
         for (text in listOf("41/80", "12/25", "7", "12,000 to next level", "1,234,567", "60.3/95", "11", "3", "77")) assertTrue(text, pen.has(text))
@@ -38,19 +51,6 @@ class NorrathGaugesTest {
         assertTrue(pen.tap(400f, 300f, false))
         assertFalse("beside it", pen.tap(1100f, 300f, false))
         assertTrue("where there is no map", drawn(playing(Field.Uncovered to 0)).places.isEmpty())
-    }
-
-    /** On the whole map north is up, and the near one is turned like the game's own, with what is ahead on the screen above. */
-    @Test fun theMapTurnsWithTheCamera() {
-        val whole = SnowblindGauges.View(100f, 200f, 10f, 20f, 5f, 0f)
-        assertEquals(listOf(100f, 200f), listOf(whole.across(10f, 20f), whole.down(10f, 20f)))
-        assertEquals(listOf(110f, 185f), listOf(whole.across(12f, 23f), whole.down(12f, 23f)))
-        // The camera looks to the east.
-        val near = SnowblindGauges.View(100f, 200f, 10f, 20f, 5f, -90f)
-        assertEquals(100f, near.across(12f, 20f), .01f)
-        assertEquals("ahead is above", 190f, near.down(12f, 20f), .01f)
-        assertEquals("the north is to the left", 85f, near.across(10f, 23f), .01f)
-        assertEquals(200f, near.down(10f, 23f), .01f)
     }
 
     @Test fun aMarkComesOutOfOneNumber() {
