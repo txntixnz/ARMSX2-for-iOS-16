@@ -155,7 +155,7 @@ namespace GamePanels
 	extern const Panel ACE_COMBAT_5_PANEL;
 	extern const Panel SONS_OF_LIBERTY_PANEL, SUBSTANCE_PANEL;
 	extern const Panel SCARFACE_PANEL;
-	extern const Panel UNDERGROUND_2_PANEL, MOST_WANTED_PANEL;
+	extern const Panel UNDERGROUND_2_PANEL, MOST_WANTED_PANEL, MOST_WANTED_BLACK_PANEL;
 	extern const Panel SHAOLIN_MONKS_PANEL;
 	extern const Panel DEVIL_MAY_CRY_3_PANEL, DEVIL_MAY_CRY_3_SPECIAL_PANEL;
 	extern const Panel SLY_3_PANEL;
@@ -209,7 +209,7 @@ namespace GamePanels
 	extern const Panel SONIC_UNLEASHED_PANEL;
 	extern const Panel SONIC_RIDERS_PANEL;
 	extern const Panel SPIDER_MAN_2002_PANEL;
-	extern const Panel EVERYBODYS_GOLF_4_PANEL;
+	extern const Panel EVERYBODYS_GOLF_4_PANEL, HOT_SHOTS_GOLF_FORE_PANEL;
 	extern const Panel APE_ESCAPE_2_PANEL;
 	extern const Panel MANHUNT_2_PANEL;
 	extern const Panel SOPRANOS_PANEL;

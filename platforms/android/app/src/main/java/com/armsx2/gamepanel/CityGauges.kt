@@ -11,12 +11,14 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Shader
 import com.armsx2.i18n.I18n
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
-/** The Grand Theft Auto games: a street map with the way taken, the time, money, stars, health, armour and speed. */
+/** The Grand Theft Auto games: a street map that turns like the game's, the time, money, stars, health, armour and speed. */
 internal class CityGauges(private val game: PanelGame) : GameGauges() {
     /** What tells the cities apart in the drawing. */
     private class Look(
@@ -145,36 +147,23 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
         return sheet
     }
 
-    // ---- The way taken, and a place marked on it -----------------------------------------------
+    // ---- How the map lies, and a place marked on it ---------------------------------------------
 
-    private val xs = IntArray(1024)
-    private val ys = IntArray(xs.size)
-    private var routeStart = 0
-    private var routeSize = 0
     private var marked = false
     private var markEast = 0
     private var markNorth = 0
     private var zoom = 1
 
+    /** How far the map is turned, in degrees clockwise. It stays while the game does not say. */
+    var turned = 0f
+        private set
+
     override fun sample(v: GamePanelFrame, now: Long): Boolean {
-        val x = v[Field.East]
-        val y = v[Field.North]
-        if (routeSize > 0) {
-            val end = (routeStart + routeSize - 1) % xs.size
-            val moved = hypot((x - xs[end]).toFloat(), (y - ys[end]).toFloat())
-            if (moved < 13f) return false
-            // 80 metres between two samples is not travel: a new scene, or an interior somewhere else on the map.
-            if (moved > 800f) routeSize = 0
-        }
-        val i = (routeStart + routeSize) % xs.size
-        xs[i] = x
-        ys[i] = y
-        if (routeSize < xs.size) routeSize++ else routeStart = (routeStart + 1) % xs.size
-        return true
+        if (v[Field.Turned] != KEEPS_TURN) turned = v[Field.Turned] / 10f
+        return false
     }
 
     override fun reset() {
-        routeSize = 0
         marked = false
     }
 
@@ -249,11 +238,8 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
 
     private fun Pen.onFoot(v: GamePanelFrame, column: Float) {
         val armed = v[Field.Clip] >= 0
-        label("ON FOOT", RIGHT, at(if (armed) 578f else 620f), 72f * tall, align = Pen.RIGHT, bold = true)
-        if (!armed) {
-            label("NORTH UP   /   TRAIL", RIGHT, at(715f), 30f * tall, look.accent, Pen.RIGHT, bold = true)
-            return
-        }
+        label("ON FOOT", RIGHT, at(if (armed) 578f else 655f), 72f * tall, align = Pen.RIGHT, bold = true)
+        if (!armed) return
         val single = v[Field.Reserve] < 0
         label(if (single) "ROUNDS" else "CLIP   /   SPARE", RIGHT, at(660f), 28f * tall, Pen.DIM, Pen.RIGHT, bold = true)
         label(if (single) "${v[Field.Clip]}" else "${v[Field.Clip]} / ${v[Field.Reserve]}", RIGHT, at(745f), 80f * tall, look.accent,
@@ -344,31 +330,27 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
         path.rewind()
         path.addCircle(cx, cy, 289f, Path.Direction.CW)
         canvas.clipPath(path)
+        // Only the ground turns with the map. What lies on it goes to its new place and stays upright.
+        canvas.save()
+        canvas.rotate(turned, cx, cy)
         if (!pictures.streets(canvas, cx, cy, 290f, east, north, k)) {
             for (i in -5..5) {
                 val x = cx + i * 70 - (east * k) % 70
                 val y = cy + i * 70 + (north * k) % 70
-                line(x, 55f, x, 663f, Pen.RULE)
-                line(48f, y, 674f, y, Pen.RULE)
+                line(x, cy - 420, x, cy + 420, Pen.RULE)
+                line(cx - 420, y, cx + 420, y, Pen.RULE)
             }
         }
-        if (routeSize > 1) {
-            path.rewind()
-            for (i in 0 until routeSize) {
-                val j = (i + routeStart) % xs.size
-                val x = cx + (xs[j] - east) * k
-                val y = cy - (ys[j] - north) * k
-                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-            }
-            stroke(Pen.BLACK, 13f)
-            paint.strokeJoin = Paint.Join.ROUND
-            canvas.drawPath(path, paint)
-            stroke(look.accent, 7f)
-            canvas.drawPath(path, paint)
-        }
+        canvas.restore()
+        val angle = Math.toRadians(turned.toDouble())
+        val sine = sin(angle).toFloat()
+        val cosine = cos(angle).toFloat()
+        // How far a place is to the right of the middle and below it, in decimetres.
+        fun across(x: Int, y: Int) = (x - east) * cosine + (y - north) * sine
+        fun down(x: Int, y: Int) = (x - east) * sine - (y - north) * cosine
         if (marked) {
-            val dx = (markEast - east).toFloat()
-            val dy = (north - markNorth).toFloat()
+            val dx = across(markEast, markNorth)
+            val dy = down(markEast, markNorth)
             // A mark beyond the rim stays on it, in its direction.
             val scale = min(k, 259f / max(1f, hypot(dx, dy)))
             line(cx, cy, cx + dx * scale, cy + dy * scale, 0xaaffffff.toInt(), 3f)
@@ -376,20 +358,22 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
         }
         canvas.restore()
         picture("radardisc", cx - RADAR, cy - RADAR, 2 * RADAR, 2 * RADAR)
-        disc(cx, 68f, 35f, Pen.BLACK)
-        if (!picture("radar_north", cx - 27, 41f, 54f, 54f)) label("N", cx, 82f, 40f, align = Pen.CENTER, bold = true)
+        val northX = cx + NORTH * sine
+        val northY = cy - NORTH * cosine
+        disc(northX, northY, 35f, Pen.BLACK)
+        if (!picture("radar_north", northX - 27, northY - 27, 54f, 54f)) label("N", northX, northY + 14, 40f, align = Pen.CENTER, bold = true)
 
         for (layer in layers) {
             if (layer == Layer.Player) {
-                player(cx, cy, v[Field.Facing])
+                player(cx, cy, v[Field.Facing] + turned)
                 continue
             }
             // The first markers go on top.
             for (i in v[Field.Nearby] - 1 downTo 0) {
                 val marker = Marker(v, i)
                 if (marker.hasIcon != (layer == Layer.Icons)) continue
-                val dx = (marker.east - east) * k
-                val dy = (north - marker.north) * k
+                val dx = across(marker.east, marker.north) * k
+                val dy = down(marker.east, marker.north) * k
                 val distance = hypot(dx, dy)
                 if (marker.near && distance > 289f) continue
                 val scale = min(1f, 289f / max(1f, distance))
@@ -434,10 +418,10 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
         canvas.drawPath(path, paint)
     }
 
-    /** The player, as an arrow the way he faces: [facing] degrees clockwise from north. */
-    private fun Pen.player(x: Float, y: Float, facing: Int) {
+    /** The player, as an arrow the way he faces: [facing] degrees clockwise from the top. */
+    private fun Pen.player(x: Float, y: Float, facing: Float) {
         canvas.save()
-        canvas.rotate(facing.toFloat(), x, y)
+        canvas.rotate(facing, x, y)
         path.rewind()
         path.moveTo(x, y - 24)
         path.lineTo(x + 16, y + 17)
@@ -454,12 +438,18 @@ internal class CityGauges(private val game: PanelGame) : GameGauges() {
         canvas.restore()
     }
 
-    private companion object {
+    companion object {
         /** The middle of the map and its radius with the rim, before it is enlarged, and the size of an icon on it. */
         const val RADAR_X = 357f
         const val RADAR_Y = 362f
         const val RADAR = 324f
         const val ICON = 52f
+
+        /** How far the sign for north is from the middle. */
+        const val NORTH = 294f
+
+        /** What the reader says for "leave the map as it is": CITY_KEEPS_TURN. */
+        const val KEEPS_TURN = 3600
 
         /** The right edge of the column beside the map. */
         const val RIGHT = 1236f

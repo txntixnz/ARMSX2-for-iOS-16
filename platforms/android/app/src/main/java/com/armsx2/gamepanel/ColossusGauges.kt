@@ -3,10 +3,113 @@
 
 package com.armsx2.gamepanel
 
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import com.armsx2.i18n.I18n
+import kotlin.math.PI
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
+
+/**
+ * The ring that the game draws over the grip while a stab or an arrow gets stronger. It is brightest at the strength there is now
+ * and fades towards its middle, to where the strength was half a second ago: so it is wide while the strength rises quickly, and
+ * there is none when it stands. Afterwards it stays where it was and fades. When the most is reached, a light goes around the gauge.
+ * Strengths are in thousandths.
+ */
+internal class ChargeRing {
+    /** The times and strengths of the last [TRAIL_MS], and the one before that. */
+    private val trail = ArrayDeque<Pair<Long, Int>>()
+    private var seen = NEVER
+    private var fullAt = NEVER
+
+    /** Where it begins and ends, the same when there is none, and how bright it is at its end, from 0 to 1. */
+    var inner = 0
+        private set
+    var outer = 0
+        private set
+    var light = 0f
+        private set
+
+    /** How bright the light around the gauge is, from 0 to 1. */
+    var halo = 0f
+        private set
+
+    private val shows get() = outer > inner || halo > 0
+
+    /** Takes the strength there is [now], or 0 for none. Returns whether there is something to draw that goes by the time. */
+    fun add(charge: Int, now: Long): Boolean {
+        val before = shows
+        if (now - seen > TRAIL_MS) {
+            // Nobody saw it rise. The game can leave it at its most for minutes, after a colossus has fallen.
+            trail.clear()
+            if (charge > 0) trail.addLast(now - TRAIL_MS to charge)
+        }
+        seen = now
+        if (charge > 0) {
+            val last = trail.lastOrNull()?.second ?: 0
+            // A new one can begin while the last one still fades.
+            if (charge < last) trail.clear()
+            if (charge == FULL && last < FULL) fullAt = now
+            trail.addLast(now to charge)
+        }
+        while (trail.size > 1 && trail[1].first <= now - TRAIL_MS) trail.removeFirst()
+        light = if (trail.isEmpty()) 0f else 1 - min(1f, (now - trail.last().first) / TRAIL_MS.toFloat())
+        if (light == 0f) trail.clear()
+        outer = trail.lastOrNull()?.second ?: 0
+        inner = trail.firstOrNull()?.takeIf { it.first <= now - TRAIL_MS }?.second ?: 0
+        halo = if (now - fullAt < HALO_MS) sin(PI * (now - fullAt) / HALO_MS).toFloat() else 0f
+        return before || shows
+    }
+
+    fun clear() {
+        trail.clear()
+        seen = NEVER
+        fullAt = NEVER
+        inner = 0
+        outer = 0
+        light = 0f
+        halo = 0f
+    }
+
+    companion object {
+        const val FULL = 1000
+
+        /** The game keeps 16 of its pictures, of which it draws 30 in a second. */
+        const val TRAIL_MS = 533L
+        const val HALO_MS = 600L
+        private const val NEVER = -1000000L
+    }
+}
+
+/** The ground of a gauge that gets light and dark again while less than half is left, and does so the faster the less that is. */
+internal class LowPulse {
+    private var phase = 0f
+
+    /** How light the ground is, from 0 to 1. */
+    var light = 0f
+        private set
+
+    /** Goes on by [ms] milliseconds. Returns whether the ground changes. */
+    fun pass(ms: Long, left: Int, most: Int): Boolean {
+        val before = light
+        val low = 1 - 2f * left / max(1, most)
+        if (low > 0) {
+            // From once in two thirds of a second to five times in one, as the game has it.
+            phase = (phase + ms / 1000f * 30 * PI.toFloat() / (10 - 7 * low)) % (2 * PI.toFloat())
+            light = (1 + sin(phase)) / 2
+        } else {
+            light = 0f
+        }
+        return light != before
+    }
+
+    fun clear() {
+        phase = 0f
+        light = 0f
+    }
+}
 
 /**
  * Shadow of the Colossus: the land around the player on the game's own map, his health, grip and weapon, the
@@ -23,6 +126,32 @@ internal class ColossusGauges : GameGauges() {
     override val mapColumns: Int get() = 4
 
     override fun draws(pictures: Pictures): Set<Item> = setOf(Item.Health, Item.Stamina, Item.Weapon, Item.Foe)
+
+    // ---- What the page keeps ----
+
+    internal val ring = ChargeRing()
+
+    internal val gripPulse = LowPulse()
+    internal val healthPulse = LowPulse()
+
+    /** The time of the last reading, or -1 before that. */
+    private var last = -1L
+
+    override fun sample(v: GamePanelFrame, now: Long): Boolean {
+        val passed = if (last < 0) 0 else now - last
+        last = now
+        val ringing = ring.add(v[Field.ColossusCharge], now)
+        val slipping = gripPulse.pass(passed, v[Field.Stamina], v[Field.StaminaCap])
+        val dying = healthPulse.pass(passed, v[Field.Health], v[Field.Capacity])
+        return ringing || slipping || dying
+    }
+
+    override fun reset() {
+        last = -1
+        ring.clear()
+        gripPulse.clear()
+        healthPulse.clear()
+    }
 
     override fun Pen.ground() {
         canvas.drawColor(STONE)
@@ -133,11 +262,17 @@ internal class ColossusGauges : GameGauges() {
     /** Above 0 while anything is left, as on the game's own bar. */
     private fun percent(left: Int, most: Int): Int = (left * 100 + most - 1) / most
 
-    private fun Pen.gauge(x: Float, y: Float, w: Float, h: Float, value: Int, most: Int, color: Int) {
+    private fun Pen.gauge(x: Float, y: Float, w: Float, h: Float, value: Int, most: Int, color: Int, ground: Int = Pen.BLACK) {
         box(x, y, w, h, FADED, 6f)
-        box(x + 3, y + 3, w - 6, h - 6, Pen.BLACK, 4f)
+        box(x + 3, y + 3, w - 6, h - 6, ground, 4f)
         val filled = (w - 12) * value.coerceIn(0, max(1, most)) / max(1, most)
         if (filled > 0) box(x + 6, y + 6, filled, h - 12, color, 2f)
+    }
+
+    /** The colour that is [part] of the way from one to the other. */
+    private fun mixed(from: Int, to: Int, part: Float): Int {
+        fun channel(shift: Int) = (from shr shift and 255).let { it + ((to shr shift and 255) - it) * part }.toInt() shl shift
+        return 0xff shl 24 or channel(16) or channel(8) or channel(0)
     }
 
     // ---- The player ----
@@ -149,7 +284,7 @@ internal class ColossusGauges : GameGauges() {
         val y = pick(248f, if (v[Field.Foe] in 1..COLOSSI) 212f else 120f)
         label("HEALTH", x, y - 16, pick(30f, 38f), FADED, bold = true)
         label("${v[Field.Health]} / ${v[Field.Capacity]}", right, y - 16, pick(36f, 48f), PAPER, Pen.RIGHT, bold = true)
-        gauge(x, y, right - x, pick(52f, 64f), v[Field.Health], v[Field.Capacity], BLOOD)
+        gauge(x, y, right - x, pick(52f, 64f), v[Field.Health], v[Field.Capacity], BLOOD, mixed(Pen.BLACK, PALE, healthPulse.light))
 
         // The grip is a disc that shrinks, as in the game.
         val most = max(1, v[Field.StaminaCap])
@@ -160,8 +295,9 @@ internal class ColossusGauges : GameGauges() {
         val k = pick(1f, 1.1f)
         enlarged(k, gripX, middle) {
             disc(gripX, middle, 94f, PAPER)
-            disc(gripX, middle, 89f, NIGHT)
+            disc(gripX, middle, 89f, mixed(NIGHT, BRIGHT_NIGHT, gripPulse.light))
             if (grip > 0) disc(gripX, middle, 84f * grip / most, FLESH)
+            blow(v, gripX, middle)
         }
         val weaponX = pick(1070f, HIGH_RIGHT - 104)
         enlarged(k, weaponX, middle) {
@@ -179,6 +315,30 @@ internal class ColossusGauges : GameGauges() {
         val cut = if (high && name.length > 10) name.lastIndexOf(' ', 9) else -1
         if (cut > 0) label(name.take(cut), weaponX, names, size, FADED, Pen.CENTER, bold = true, width = 212f)
         label(name.drop(cut + 1), weaponX, names + if (cut > 0) 40f else 0f, size, FADED, Pen.CENTER, bold = true, width = pick(320f, 212f))
+    }
+
+    /** How strong a stab or an arrow would be, on the disc of the grip as in the game, and the flash of a stab that was just made. */
+    private fun Pen.blow(v: GamePanelFrame, x: Float, y: Float) {
+        val full = 84f / ChargeRing.FULL
+        if (ring.outer > ring.inner) shine(x, y, ring.inner * full, ring.outer * full, 0f, ring.light)
+        if (v[Field.ColossusStab] > 0) shine(x, y, 0f, v[Field.ColossusStab] * full, v[Field.ColossusFlash] / 1000f, 0f)
+        if (ring.halo > 0) shine(x, y, 94f, 118f, ring.halo, 0f)
+    }
+
+    /**
+     * White light between two circles, as bright at the inner one as [near] says and at the outer one as [far] says, from 0 to 1. One of
+     * them is dark, and halfway there is more than half of the light, as the game's adds up with what is below it.
+     */
+    private fun Pen.shine(x: Float, y: Float, inner: Float, outer: Float, near: Float, far: Float) {
+        fun white(light: Float) = (light * 255).toInt() shl 24 or 0xffffff
+        val from = inner.coerceIn(0f, outer)
+        stroke(Pen.INK, outer - from)
+        // No two of the places may be the same.
+        val start = (from / outer).coerceIn(.001f, .999f)
+        val colors = intArrayOf(white(near), white(near), white(.65f * max(near, far)), white(far))
+        paint.shader = RadialGradient(x, y, outer, colors, floatArrayOf(0f, start, (start + 1) / 2, 1f), Shader.TileMode.CLAMP)
+        canvas.drawCircle(x, y, (from + outer) / 2, paint)
+        paint.shader = null
     }
 
     private fun Pen.beaten(v: GamePanelFrame) {
@@ -215,11 +375,13 @@ internal class ColossusGauges : GameGauges() {
         const val STONE = 0xff24241f.toInt()
         const val LAND = 0xff5d5a52.toInt()
         const val NIGHT = 0xff3a434c.toInt()
+        const val BRIGHT_NIGHT = 0xff7f95ab.toInt()
+        const val PALE = 0xff7d8c90.toInt()
         const val PAPER = 0xffe9e2d2.toInt()
         const val FADED = 0xffa9a292.toInt()
         const val SUN = 0xfff3a63b.toInt()
         const val BLOOD = 0xffb0483f.toInt()
-        const val FLESH = 0xffd39aa8.toInt()
+        const val FLESH = 0xffb58f9f.toInt()
         const val WOUND = 0xff8fc4c0.toInt()
         const val HORSE = 0xff2f2a2a.toInt()
 

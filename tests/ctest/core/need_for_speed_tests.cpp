@@ -1026,6 +1026,66 @@ namespace MostWantedTest
 	}
 } // namespace MostWantedTest
 
+TEST(GamePanels, MostWantedBlackChecksItsOwnDisplay)
+{
+	using namespace MostWantedTest;
+	constexpr Game black = Game::MostWantedBlack;
+	for (GuestMemory mem : {Driving(), InARaceOf(1), InAChase()})
+	{
+		Frame expected = mem.Read(WANTED);
+		ASSERT_EQ(expected[Valid], 1);
+		ExpectInvalid(mem, black, "standard disc");
+		mem.Put<u32>(FIRST + 4, 0x4fc620);
+		mem.Put<u32>(HUD + 0x14, 0x4e1ad0);
+		for (const auto& [place, gauge] : GAUGE)
+			mem.Put(GaugeAt(place) + 0x24, gauge.first + 0x10);
+		ExpectInvalid(mem, WANTED, "Black Edition");
+		expected[Id] = static_cast<s32>(black);
+		EXPECT_EQ(mem.Read(black), expected);
+		ExpectTheReaderDoesNotNotice(black, mem.Bytes());
+		EXPECT_EQ(Sample(black, mem.Bytes(), true), Frame{});
+		EXPECT_FALSE(OwnDisplay().Update(black, mem.Bytes(), ~0u, true));
+		ExpectRejected<u32>(mem, black, OWNER + 0xfc, 0xffffffff, "bad display pointer");
+		ExpectRejected<u32>(mem, black, HUD + 0x14, 0x4e1ac0, "standard HUD");
+		mem.Put<u32>(GaugeAt(0x2e4) + 0x24, 0x4e1908);
+		ExpectInvalid(mem, black, "standard speed gauge");
+		EXPECT_FALSE(OwnDisplay().Update(black, mem.Bytes(), ~0u, false));
+	}
+}
+
+TEST(GamePanels, MostWantedBlackReadsTheDragDial)
+{
+	using namespace MostWantedTest;
+	constexpr Game black = Game::MostWantedBlack;
+	constexpr u32 dial = 0x8f8000;
+	GuestMemory mem = InARaceOf(2);
+	mem.Put<u32>(FIRST + 4, 0x4fc620);
+	mem.Put<u32>(HUD + 0x14, 0x4e1ad0);
+	for (const auto& [place, gauge] : GAUGE)
+		mem.Put(GaugeAt(place) + 0x24, gauge.first + 0x10);
+	for (const u32 place : {0x2e8, 0x2f4, 0x2fc, 0x324, 0x328, 0x344})
+		mem.Put<u32>(HUD + place, 0);
+	mem.Put(HUD + 0x2ec, dial);
+	mem.Put<u64>(dial + 0x10, 2);
+	mem.Put<u32>(dial + 0x24, 0x4e0f90);
+	mem.Put(dial + 0x64, 5124.0f);
+	mem.Put(dial + 0x68, 6500.0f);
+	mem.Put(dial + 0x6c, 7500.0f);
+	mem.Put<u32>(dial + 0x70, 3);
+	const Frame f = mem.Read(black);
+	ASSERT_EQ(f[Valid], 1);
+	EXPECT_EQ(f[Revs], 5124);
+	EXPECT_EQ(f[Gear], 2);
+	EXPECT_EQ(f[Shown], SHOWS_RANK | SHOWS_CLOCK);
+	EXPECT_EQ(f[Scene], 0);
+	EXPECT_EQ(f[Board], 0);
+	EXPECT_EQ(f[Chase], 0);
+	ExpectTheReaderDoesNotNotice(black, mem.Bytes());
+	ExpectRejected<u32>(mem, black, dial + 0x24, 0x4e0f80, "standard drag dial");
+	EXPECT_TRUE(OwnDisplay().Update(black, mem.Bytes(), ~0u, false));
+	EXPECT_EQ(mem.Bytes()[dial + 0x10], 2);
+}
+
 TEST(GamePanels, MostWantedReadsTheCar)
 {
 	using namespace MostWantedTest;
