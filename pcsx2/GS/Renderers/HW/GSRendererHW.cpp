@@ -159,8 +159,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	if (old_config.HWDownloadMode == GSHardwareDownloadMode::Asynchronous &&
 		GSConfig.HWDownloadMode != GSHardwareDownloadMode::Asynchronous)
 	{
-		// Nothing will ever retire these once the mode is off.
-		g_texture_cache->DiscardPendingDownloads();
+		g_texture_cache->DiscardLateReads();
 	}
 
 	GSRenderer::UpdateSettings(old_config);
@@ -211,9 +210,7 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 	if (GSTextureCache::IsHashMemoVerify()) [[unlikely]]
 		g_texture_cache->VerifyWriteStamps(m_mem);
 
-	// Retire whatever the GPU finished since the last frame. Runs unconditionally: after the
-	// mode is switched off there can still be a tail of queued downloads to drain.
-	g_texture_cache->ProcessPendingDownloads();
+	g_texture_cache->PublishLateReads();
 
 	if (GSConfig.LoadTextureReplacements || GSConfig.TextureUpscale != GSTextureUpscaleMode::Off)
 		GSTextureReplacements::ProcessAsyncLoadedTextures();
@@ -649,6 +646,7 @@ GSRendererHW::LineRunResult GSRendererHW::LinesToRuleQuads(bool aa1)
 		.fog = PRIM->FGE != 0,
 		.abe = PRIM->ABE != 0,
 		.aa1 = aa1,
+		.depth_base = m_draw_depth_base,
 	};
 
 	// Growing the vertex buffer moves the lines, so the input is re-pointed after it.
@@ -2998,7 +2996,7 @@ bool GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
 	{
 		const bool recursive_copy = (BITBLTBUF.SBP == BITBLTBUF.DBP) && (m_env.TRXDIR.XDIR == 2);
 		return g_texture_cache->InvalidateLocalMem(m_mem.GetOffset(BITBLTBUF.SBP, BITBLTBUF.SBW, BITBLTBUF.SPSM), r,
-			recursive_copy, m_force_synchronous_local_readback);
+			recursive_copy);
 	}
 	return true;
 }
@@ -3037,11 +3035,7 @@ void GSRendererHW::Move()
 		return;
 	}
 
-	// The CPU fallback below consumes the source out of local memory immediately, so it cannot
-	// work off a frame-old asynchronous snapshot. Only this uncommon fallback forces the read.
-	m_force_synchronous_local_readback = true;
 	GSRenderer::Move();
-	m_force_synchronous_local_readback = false;
 }
 
 u16 GSRendererHW::Interpolate_UV(float alpha, int t0, int t1)
@@ -4280,7 +4274,7 @@ bool GSRendererHW::TryDeferScratchCopy(bool no_rt, bool no_ds, bool& out_scratch
 				// A readback leaves out a target with uploads waiting.
 				if (!ot->Update())
 					return false;
-				g_texture_cache->Read(ot, ot->m_drawn_since_read, true);
+				g_texture_cache->Read(ot, ot->m_drawn_since_read);
 			}
 			if (m_date_chain_rt == ot->GetTexture())
 				m_date_chain_rt = nullptr;
@@ -13423,6 +13417,85 @@ __fi void GSRendererHW::CorrectATEAlphaRange()
 	}
 }
 
+u32 GSRendererHW::ChooseDepthBase(GSTextureCache::Target* ds, const GSTextureCache::Source* src)
+{
+	if (!g_gs_device->Features().depth_base)
+		return 0;
+
+	// The device gives the draw a copy without the base. Too many of those in a frame would cost more than the base is
+	// worth.
+	if (src && src->m_from_target && m_conf.tex && m_conf.tex->GetDepthBase() != 0) [[unlikely]]
+		g_texture_cache->DepthWindowAt(src->m_from_target->m_TEX0.TBP0).Sampled();
+
+	// Depth kept in a colour texture (ROV) never has one.
+	GSTexture* const tex = m_conf.ds;
+	if (!ds || !tex || !tex->IsDepthStencil())
+		return 0;
+
+	const bool uses_depth =
+		m_cached_ctx.TEST.ZTE && (m_cached_ctx.TEST.ZTST >= ZTST_GEQUAL || !m_cached_ctx.ZBUF.ZMSK);
+	GSDepthWindow& window = g_texture_cache->DepthWindowAt(ds->m_TEX0.TBP0);
+	if (!uses_depth || m_cached_ctx.ZBUF.PSM != PSMZ32 || tex == m_conf.tex)
+	{
+		if (tex->GetDepthBase() != 0 && (uses_depth || tex == m_conf.tex))
+		{
+			g_gs_device->RemoveDepthBase(tex);
+			window.GiveUp();
+		}
+		return 0;
+	}
+
+	// The vertex trace keeps depth as a float32, rounded to nearest: at most 128 off, and only above 2^24.
+	const float min_z = m_vt.m_min.p.z;
+	const float max_z = m_vt.m_max.p.z;
+	const u32 hi = (max_z >= 0x1p32f) ? 0xFFFFFFFFu : static_cast<u32>(max_z);
+	u32 lo = (min_z >= 0x1p32f) ? 0xFFFFFFFFu : static_cast<u32>(min_z);
+	if (lo > GSDepthWindow::EXACT)
+		lo -= 128;
+
+	// Depth 0 is stored as 0 under any base.
+	if (hi == 0)
+		return 0;
+
+	if (tex->GetState() == GSTexture::State::Cleared && tex->GetClearDepth() == 0.0f)
+	{
+		window.Clear();
+		const u32 base = window.Base();
+		tex->SetDepthBase((lo > base) ? base : 0);
+	}
+	else if (tex->GetDepthBase() != 0 && lo <= tex->GetDepthBase()) [[unlikely]]
+	{
+		GL_INS("HW: draw at depth %08X is below the depth base %08X", lo, tex->GetDepthBase());
+		g_gs_device->RemoveDepthBase(tex);
+		window.GiveUp();
+	}
+	window.Add(lo, hi);
+	return tex->GetDepthBase();
+}
+
+void GSRendererHW::SubtractDepthBase()
+{
+	// A line-rule quad's vertices were written with the base already taken off (GSLineRuns::ConvertQuads).
+	if (m_conf.vs.expand == GSHWDrawConfig::VSExpand::LineRule)
+		return;
+
+	// Into a copy: the game's vertices may start the next draw's strip or fan. Vertices no primitive uses may lie below the
+	// base. They wrap, and stay unused.
+	const GSVertex* const src = m_conf.verts;
+	if (src != m_draw_vertex.buff)
+		EnsureDrawStaging(m_conf.nverts, 0);
+	GSVertex* const dst = m_draw_vertex.buff;
+	const GSVector4i base(0, static_cast<int>(m_draw_depth_base), 0, 0);
+	for (u32 i = 0; i < m_conf.nverts; i++)
+	{
+		const GSVector4i colour(src[i].m[0]);
+		const GSVector4i position(src[i].m[1]);
+		GSVector4i::store<true>(&dst[i].m[0], colour);
+		GSVector4i::store<true>(&dst[i].m[1], position.sub32(base));
+	}
+	m_conf.verts = dst;
+}
+
 __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm)
 {
 #ifdef ENABLE_OGL_DEBUG
@@ -13479,6 +13552,8 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 
 	m_conf.scissor = (date_options.enabled && !date_options.barrier) ? m_conf.drawarea : scissor;
 
+	m_draw_depth_base = ChooseDepthBase(ds, tex);
+
 	HandleFlatShadedVertices();
 
 	if (!SetupIA(rtscale, vs_scale_x, vs_scale_y, m_channel_shuffle_width != 0, no_rt))
@@ -13488,6 +13563,9 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 		GL_INS("HW: Draw %u lights no pixel; not submitted.", static_cast<u32>(s_n));
 		return;
 	}
+
+	if (m_draw_depth_base != 0) [[unlikely]]
+		SubtractDepthBase();
 
 	if (m_conf.ds && m_conf.ps.IsFeedbackLoopDepth() && !g_gs_device->Features().depth_feedback && !m_conf.ps.HasDepthROV())
 	{
@@ -15160,6 +15238,9 @@ void GSRendererHW::EndHLEHardwareDraw(bool force_copy_on_hazard /* = false */)
 
 	GL_PUSH("HW: HLE hardware draw in %d,%d => %d,%d", config.drawarea.left, config.drawarea.top, config.drawarea.right,
 		config.drawarea.bottom);
+
+	// These draws bring their own vertices, with plain depths.
+	g_gs_device->RemoveDepthBase(config.ds);
 
 	GSTexture* copy = nullptr;
 	if (config.tex && (config.tex == config.rt || config.tex == config.ds))

@@ -240,6 +240,13 @@ private:
 
 	void DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm);
 
+	/// The base the draw's depths have to be given relative to (GSTexture::GetDepthBase), once the draw's textures are
+	/// final. Gives a freshly cleared depth buffer its base, and takes away one the draw would go below.
+	u32 ChooseDepthBase(GSTextureCache::Target* ds, const GSTextureCache::Source* src);
+	/// Takes m_draw_depth_base off the depths of the vertices SetupIA() handed to the device.
+	void SubtractDepthBase();
+	u32 m_draw_depth_base = 0;
+
 	void ResetStates();
 
 	/// What Draw() knows about a draw that its after-draw upkeep reads.
@@ -593,9 +600,6 @@ private:
 	u32 m_split_clear_color = 0;
 
 	bool m_userhacks_tcoffset = false;
-	// Set around the software Move() fallback: its source readback must not be deferred by
-	// GSHardwareDownloadMode::Asynchronous, because the blit consumes local memory right away.
-	bool m_force_synchronous_local_readback = false;
 	float m_userhacks_tcoffset_x = 0.0f;
 	float m_userhacks_tcoffset_y = 0.0f;
 
@@ -862,6 +866,8 @@ public:
 	GSTexture* GetFeedbackOutput(float& scale) override;
 	void InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) override;
 	bool InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) override;
+	bool BeginLateRead(bool wait) override { return g_texture_cache->BeginLateRead(wait); }
+	void EndLateRead(GSLateReads::Read&& read) override { g_texture_cache->EndLateRead(std::move(read)); }
 	void Move() override;
 	void Draw() override;
 

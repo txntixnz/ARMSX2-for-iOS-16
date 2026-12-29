@@ -10,6 +10,7 @@
 #include "Counters.h"
 #include "GS.h"
 #include "GS/GSFieldShow.h"
+#include "GS/GSLateReads.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSState.h"
 #include "GS/Renderers/Common/GSRenderer.h"
@@ -142,9 +143,9 @@ TEST_F(VsyncPacket, APostedCallPassesItBy)
 	EXPECT_EQ(ShownBuffers().first, 0x80u);
 }
 
-// In the asynchronous mode the EE does not wait for the GS thread. It reads a copy of GS memory, never the memory that the
-// GS thread writes meanwhile.
-TEST_F(VsyncPacket, AnAsynchronousDownloadReadsTheCopyOfGsMemory)
+// In the asynchronous mode the EE takes a copy that the GS thread made, never the memory that the GS thread writes
+// meanwhile. Without a copy it waits for the GS thread to make one.
+TEST_F(VsyncPacket, AnAsynchronousDownloadIsMadeByTheGsThread)
 {
 	const auto saved = EmuConfig.GS;
 	const vifStruct saved_vif = vif1;
@@ -164,20 +165,68 @@ TEST_F(VsyncPacket, AnAsynchronousDownloadReadsTheCopyOfGsMemory)
 				MTGS::ApplySettings();
 			}
 		}
-		// No upload and no download, so the copy keeps its zeros.
-		MTGS::RunOnGSThread([]() { std::memset(g_gs_renderer->m_mem.m_vm8, 0x55, 0x2000); });
-		MTGS::WaitGS(false);
-
 		vif1.BITBLTBUF._u64 = 1ull << 16; // SBP 0, SBW 1, PSMCT32
 		vif1.TRXPOS._u64 = 0;
 		vif1.TRXREG._u64 = 8 | (2ull << 32); // 8 x 2 pixels
+		vif1.GSLastDownloadSize = 4;
+		// The EE has not waited for this when it reads. A reset that the game asked for forgets the copies.
+		MTGS::RunOnGSThread([]() {
+			g_gs_renderer->m_env.BITBLTBUF.U64 = 1ull << 16;
+			g_gs_renderer->m_env.TRXPOS.U64 = 0;
+			g_gs_renderer->m_env.TRXREG.U64 = 8 | (2ull << 32);
+			g_gs_renderer->m_env.TRXDIR.XDIR = 1;
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			GSLateReads::Clear();
+			std::memset(g_gs_renderer->m_mem.m_vm8, 0x55, 0x2000);
+		});
 		alignas(16) u32 pixels[16];
 		std::memset(pixels, 0xAA, sizeof(pixels));
 		MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pixels), 4);
-		MTGS::WaitGS(false);
 		for (const u32 pixel : pixels)
-			EXPECT_EQ(pixel, 0u);
+			EXPECT_EQ(pixel, 0x55555555u);
 	}
+	vif1 = saved_vif;
+	EmuConfig.GS = saved;
+}
+
+// With a copy the EE goes on at once, however far behind the GS thread is, also when it takes the read in pieces. And a
+// read of less than a quadword has nothing for it.
+TEST_F(VsyncPacket, AnAsynchronousDownloadWithACopyWaitsForNobody)
+{
+	const auto saved = EmuConfig.GS;
+	const vifStruct saved_vif = vif1;
+	EmuConfig.GS.HWDownloadMode = GSHardwareDownloadMode::Asynchronous;
+	MTGS::ApplySettings();
+	vif1.BITBLTBUF._u64 = 1ull << 16; // SBP 0, SBW 1, PSMCT32
+	vif1.TRXPOS._u64 = 0;
+	vif1.TRXREG._u64 = 4 | (4ull << 32); // 4 x 4 pixels
+	std::atomic<bool> go{false};
+	bool waited = false;
+	MTGS::RunOnGSThread([&]() {
+		GSLateReads::Read copy = {{vif1.BITBLTBUF._u64}, {vif1.TRXPOS._u64}, {vif1.TRXREG._u64}};
+		copy.field = g_FrameCount - 1;
+		copy.drawn = true;
+		copy.bytes.assign(64, 0x33);
+		GSLateReads::Publish(std::move(copy));
+	});
+	MTGS::WaitGS(false);
+	MTGS::RunOnGSThread([&]() {
+		for (int i = 0; i < 100 && !go.load(); i++)
+			Settle();
+		waited = !go.load();
+	});
+	alignas(16) u32 pixels[16] = {};
+	vif1.GSLastDownloadSize = 0;
+	MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pixels), 0);
+	vif1.GSLastDownloadSize = 4;
+	MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pixels), 1);
+	vif1.GSLastDownloadSize = 3;
+	MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pixels + 4), 3);
+	go = true;
+	for (const u32 pixel : pixels)
+		EXPECT_EQ(pixel, 0x33333333u);
+	MTGS::WaitGS(false);
+	EXPECT_FALSE(waited);
 	vif1 = saved_vif;
 	EmuConfig.GS = saved;
 }

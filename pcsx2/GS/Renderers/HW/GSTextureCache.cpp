@@ -19,6 +19,7 @@
 #include "common/SmallString.h"
 
 #include <algorithm>
+#include <utility>
 #include <atomic>
 
 #include "fmt/format.h"
@@ -338,9 +339,7 @@ void GSTextureCache::ReadbackAll()
 	{
 		for (auto t : m_dst[type])
 		{
-			// Callers (CSR reset, savestate freeze, renderer swap) consume local memory
-			// straight after this, so these reads can never be deferred to a later frame.
-			Read(t, t->m_drawn_since_read, true);
+			Read(t, t->m_drawn_since_read);
 		}
 	}
 }
@@ -349,7 +348,7 @@ void GSTextureCache::RemoveAll(bool sources, bool targets, bool hash_cache)
 {
 	InvalidateTemporaryZ();
 	if (targets)
-		DiscardPendingDownloads();
+		DiscardLateReads();
 
 	if (sources || targets)
 	{
@@ -1718,10 +1717,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 							{
 								if (!t->UnscaleRTAlpha())
 									return nullptr;
-
-								// The CPU conversion below consumes local memory immediately, so
-								// this one cannot be deferred to a later frame.
-								Read(t, t->m_drawn_since_read, true);
+								Read(t, t->m_drawn_since_read);
 
 								t->m_drawn_since_read = GSVector4i::zero();
 							}
@@ -4925,142 +4921,76 @@ bool GSTextureCache::PrepareDownloadTexture(u32 width, u32 height, GSTexture::Fo
 	return true;
 }
 
-void GSTextureCache::ApplyPendingDownload(PendingDownload& download)
+bool GSTextureCache::BeginLateRead(bool wait)
 {
-	// An EE upload or a local->local move issued after this GPU copy is authoritative for
-	// those pages. Don't let the delayed result roll them back to an older frame.
-	if (!g_gs_renderer->AreAsyncReadbackPagesCurrent(
-			download.page_generations, download.tex0, download.target_rect))
+	// A read that has come this far behind the GPU gets no copy, so before long the EE waits for one.
+	if (!wait && m_late_reads.size() >= MAX_LATE_READS)
+		return false;
+
+	m_target_read = false;
+	m_late_read_open = !wait;
+	if (m_late_read_open)
+		m_late_reads.emplace_back().frame = static_cast<u64>(g_perfmon.GetFrame());
+	return true;
+}
+
+void GSTextureCache::EndLateRead(GSLateReads::Read&& read)
+{
+	read.drawn = m_target_read;
+	if (m_late_read_open)
+		m_late_reads.back().read = std::move(read);
+	else
+		GSLateReads::Publish(std::move(read));
+	m_late_read_open = false;
+}
+
+void GSTextureCache::PublishLateReads()
+{
+	const u64 frame = static_cast<u64>(g_perfmon.GetFrame());
+	for (; !m_late_reads.empty(); m_late_reads.pop_front())
 	{
-		return;
-	}
-
-	if (!download.texture->Map(download.read_rect))
-		return;
-
-	const GIFRegTEX0& TEX0 = download.tex0;
-	const u8* bits = download.texture->GetMapPointer();
-	const u32 pitch = download.texture->GetMapPitch();
-
-	// Mirrors the synchronous write-back in Read(), including our CPU RGB5A1 pack.
-	std::vector<u16> packed;
-	if (download.cpu_convert_rgb5a1)
-	{
-		const u32 w = static_cast<u32>(download.read_rect.z);
-		const u32 h = static_cast<u32>(download.read_rect.w);
-		packed.resize(static_cast<size_t>(w) * h);
-		for (u32 y = 0; y < h; y++)
+		LateRead& late = m_late_reads.front();
+		GSLateReads::Read& read = late.read;
+		// If the frame counter was reset, this is a very large number, and nothing is waited for.
+		const u64 age = frame - late.frame;
+		for (LateDownload& d : late.downloads)
 		{
-			const u32* src_px = reinterpret_cast<const u32*>(bits + y * pitch);
-			u16* dst_px = &packed[static_cast<size_t>(y) * w];
-			for (u32 x = 0; x < w; x++)
+			if (d.texture->Poll())
+				continue;
+			if (age < MAX_LATE_READ_FRAMES)
+				return;
+			d.texture->Flush();
+		}
+
+		if (!late.downloads.empty())
+		{
+			// The targets' pixels over the bytes of local memory, in a memory where nothing else counts.
+			if (!m_late_read_mem)
+				m_late_read_mem = std::make_unique<GSLocalMemory>();
+			read.WriteTo(*m_late_read_mem);
+			for (LateDownload& d : late.downloads)
 			{
-				const u32 c = src_px[x];
-				dst_px[x] = static_cast<u16>(
-					((c >> 3) & 0x001Fu) | ((c >> 6) & 0x03E0u) | ((c >> 9) & 0x7C00u) | ((c >> 16) & 0x8000u));
+				if (d.texture->Map(d.drc))
+				{
+					WriteReadPixels(*m_late_read_mem, d.TEX0, d.r, d.drc, d.write_mask, d.cpu_convert_rgb5a1,
+						const_cast<u8*>(d.texture->GetMapPointer()), d.texture->GetMapPitch());
+					d.texture->Unmap();
+				}
+				m_late_download_pool.push_back(std::move(d.texture));
 			}
+			read.ReadFrom(*m_late_read_mem);
 		}
-	}
-
-	// Publish the complete result atomically into the EE-facing shadow. This is a CPU-only
-	// lock around the swizzle/copy and never turns into a GPU wait.
-	{
-		GSLocalMemory& local_mem = g_gs_renderer->GetAsyncReadbackMemory();
-		const std::lock_guard lock(g_gs_renderer->GetAsyncReadbackMutex());
-		const GSOffset off = local_mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM);
-		switch (TEX0.PSM)
-		{
-			case PSMCT32:
-			case PSMZ32:
-			case PSMCT24:
-			case PSMZ24:
-				local_mem.WritePixel32(const_cast<u8*>(bits), pitch, off, download.target_rect, download.write_mask);
-				break;
-			case PSMCT16:
-			case PSMCT16S:
-			case PSMZ16:
-			case PSMZ16S:
-				if (download.cpu_convert_rgb5a1)
-				{
-					local_mem.WritePixel16(reinterpret_cast<u8*>(packed.data()),
-						static_cast<u32>(download.read_rect.z) * sizeof(u16), off, download.target_rect);
-				}
-				else
-				{
-					local_mem.WritePixel16(const_cast<u8*>(bits), pitch, off, download.target_rect);
-				}
-				break;
-			default:
-				Console.Error("TC: Unknown PSM %u on asynchronous readback", TEX0.PSM);
-				break;
-		}
-
-		g_gs_renderer->MarkAsyncReadbackPagesWrittenLocked(TEX0, download.target_rect);
-	}
-
-	download.texture->Unmap();
-}
-
-void GSTextureCache::ProcessPendingDownloads()
-{
-	if (m_pending_downloads.empty())
-		return;
-
-	// Publish only on VSync. If several snapshots of the same range completed during one
-	// frame, skip the intermediate versions and expose only the newest one.
-	const u64 current_frame = static_cast<u64>(g_perfmon.GetFrame());
-	// While the queue is saturated Read() is dropping every new snapshot, so retire at least
-	// the head unconditionally. Without this, a backend with no real Poll() (or a frame
-	// counter that got reset under us) could wedge the pipeline permanently.
-	const bool force_head = m_pending_downloads.size() >= MAX_PENDING_DOWNLOADS;
-	size_t ready_count = 0;
-	for (PendingDownload& download : m_pending_downloads)
-	{
-		const bool force = force_head && ready_count == 0;
-		const u64 age = current_frame >= download.queued_frame ? current_frame - download.queued_frame : 0;
-		const bool visibility_query = download.target_rect.width() == 1 && download.target_rect.height() == 1;
-		if (visibility_query && age < VISIBILITY_QUERY_LATENCY_FRAMES && !force)
-			break;
-
-		if (!download.texture->Poll())
-		{
-			if (age < MAX_PENDING_DOWNLOAD_FRAMES && !force)
-				break;
-
-			// Backend can't test completion (or the GPU is badly behind): retire it here on
-			// the GS thread rather than stalling the pipeline forever.
-			download.texture->Flush();
-		}
-		ready_count++;
-	}
-
-	while (ready_count > 0)
-	{
-		PendingDownload& download = m_pending_downloads.front();
-		const bool has_newer_snapshot = std::any_of(
-			std::next(m_pending_downloads.begin()),
-			std::next(m_pending_downloads.begin(), static_cast<ptrdiff_t>(ready_count)),
-			[&download](const PendingDownload& newer) {
-				return newer.tex0.U64 == download.tex0.U64 && newer.target_rect.eq(download.target_rect);
-			});
-
-		if (!has_newer_snapshot)
-			ApplyPendingDownload(download);
-
-		std::unique_ptr<GSDownloadTexture> completed_texture = std::move(download.texture);
-		m_pending_downloads.pop_front();
-		if (completed_texture && m_async_download_texture_pool.size() < MAX_PENDING_DOWNLOADS)
-			m_async_download_texture_pool.push_back(std::move(completed_texture));
-		ready_count--;
+		GSLateReads::Publish(std::move(read));
 	}
 }
 
-void GSTextureCache::DiscardPendingDownloads()
+void GSTextureCache::DiscardLateReads()
 {
-	m_pending_downloads.clear();
-	m_async_download_texture_pool.clear();
+	m_late_reads.clear();
+	m_late_download_pool.clear();
 	m_read_pool.clear();
 	m_read_stash = {};
+	GSLateReads::Clear();
 }
 
 void GSTextureCache::InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 write_psm, u32 write_bw, u32 fb_mask, bool ignore_exact)
@@ -5640,7 +5570,7 @@ void GSTextureCache::InvalidateVideoMemFull(const GSOffset& off, const GSVector4
 // Called each time you want to read from the GS memory.
 // full_flush is set when it's a Local->Local stransfer and both src and destination are the same.
 bool GSTextureCache::InvalidateLocalMem(
-	const GSOffset& off, const GSVector4i& r, bool full_flush, bool force_synchronous)
+	const GSOffset& off, const GSVector4i& r, bool full_flush)
 {
 	const u32 bp = off.bp();
 	const u32 psm = off.psm();
@@ -5666,6 +5596,28 @@ bool GSTextureCache::InvalidateLocalMem(
 		const auto& tex = t->m_TEX0;
 		return bp == tex.TBP0 || (bp > tex.TBP0 && (bp - tex.TBP0) % GS_BLOCKS_PER_PAGE == 0 &&
 			tex.TBW == bw && tex.PSM == psm && read_start >= bp && read_end >= bp && read_end <= t->EndBlock());
+	};
+
+	// Whether a rectangle of the target lies under this read. Where the read's place in the target cannot be told, any does.
+	const auto is_here = [&](Target* t, const GSVector4i& rect) {
+		const GIFRegTEX0& tex = t->m_TEX0;
+		if (GSLocalMemory::m_psm[psm].depth != GSLocalMemory::m_psm[tex.PSM].depth ||
+			!CanTranslate(bp, bw, psm, r, tex.TBP0, tex.PSM, tex.TBW))
+			return true;
+		return !TranslateAlignedRectByPage(t, bp, psm, bw, r, true).rintersect(rect).rempty();
+	};
+
+	// Another read of this field has brought the target's pixels here into local memory, and nothing was uploaded since.
+	const auto has_its_pixels = [&](Target* t) {
+		return t->m_read_frame == g_perfmon.GetFrame() && t->m_drawn_since_read.rempty() && t->m_dirty.empty() &&
+			is_here(t, t->m_read_rect);
+	};
+
+	// A read may fetch all that was drawn in the target. What was drawn elsewhere does not make this place a drawn one.
+	const auto read_target = [&](Target* t, const GSVector4i& rect) {
+		const bool drawn = std::exchange(m_target_read, false);
+		Read(t, rect);
+		m_target_read = drawn || (m_target_read && is_here(t, rect));
 	};
 
 	// Every target read this request makes shares one GPU round trip.
@@ -5701,6 +5653,7 @@ bool GSTextureCache::InvalidateLocalMem(
 					continue;
 
 				t->readbacks_since_draw++;
+				m_target_read |= has_its_pixels(t);
 
 				GSVector2i page_size = GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs;
 				const bool can_translate = CanTranslate(bp, bw, psm, r, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW);
@@ -5795,9 +5748,12 @@ bool GSTextureCache::InvalidateLocalMem(
 					else
 						SetBurstFirstRead(t, t->m_first_read_rect, true);
 
-					Read(t, draw_rect, force_synchronous);
+					read_target(t, draw_rect);
 
-					if (draw_rect.rintersect(t->m_drawn_since_read).eq(t->m_drawn_since_read))
+					// The pixels of a late read do not come into local memory: for it the target is as unread as before.
+					if (m_late_read_open)
+						t->readbacks_since_draw--;
+					else if (draw_rect.rintersect(t->m_drawn_since_read).eq(t->m_drawn_since_read))
 						t->m_drawn_since_read = GSVector4i::zero();
 
 					if (t->readbacks_since_draw == 1)
@@ -5850,6 +5806,7 @@ bool GSTextureCache::InvalidateLocalMem(
 			}
 
 			t->readbacks_since_draw++;
+			m_target_read |= has_its_pixels(t);
 
 			GSVector2i page_size = GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs;
 			const bool can_translate = CanTranslate(bp, bw, psm, r, t->m_TEX0.TBP0, t->m_TEX0.PSM, t->m_TEX0.TBW);
@@ -5981,11 +5938,15 @@ bool GSTextureCache::InvalidateLocalMem(
 				else
 					SetBurstFirstRead(t, t->m_first_read_rect, true);
 
-				Read(t, targetr, force_synchronous);
+				read_target(t, targetr);
 
 				// Try to cut down how much we read next, if we can.
 				// Fatal Frame reads in vertical strips, SOCOM 2 does horizontal, so we can handle that below.
-				if (t->m_drawn_since_read.rintersect(targetr).eq(t->m_drawn_since_read))
+				if (m_late_read_open)
+				{
+					t->readbacks_since_draw--; // as above
+				}
+				else if (t->m_drawn_since_read.rintersect(targetr).eq(t->m_drawn_since_read))
 				{
 					t->m_drawn_since_read = GSVector4i::zero();
 				}
@@ -6654,7 +6615,7 @@ void GSTextureCache::MaterialiseHold(size_t i)
 		dl->Flush();
 		if (dl->Map(drc))
 		{
-			WriteReadPixels(TEX0, r, drc, 0x00FFFFFFu, false, const_cast<u8*>(dl->GetMapPointer()), dl->GetMapPitch());
+			WriteReadPixels(g_gs_renderer->m_mem, TEX0, r, drc, 0x00FFFFFFu, false, const_cast<u8*>(dl->GetMapPointer()), dl->GetMapPitch());
 			dl->Unmap();
 		}
 	}
@@ -8739,11 +8700,11 @@ std::shared_ptr<GSTextureCache::Palette> GSTextureCache::LookupPaletteObject(con
 	return m_palette_map.LookupPalette(clut, pal, need_gs_texture);
 }
 
-void GSTextureCache::Read(Target* t, const GSVector4i& r, bool force_synchronous)
+void GSTextureCache::Read(Target* t, const GSVector4i& r)
 {
 	const bool batched = m_read_batch_depth > 0;
 	ReadOp op;
-	if (IssueRead(t, r, force_synchronous, batched, op) != ReadIssue::Pending)
+	if (IssueRead(t, r, batched, op) != ReadIssue::Pending)
 		return;
 	if (batched)
 		m_read_batch.push_back(std::move(op));
@@ -8751,7 +8712,7 @@ void GSTextureCache::Read(Target* t, const GSVector4i& r, bool force_synchronous
 		CompleteRead(op);
 }
 
-GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i& r, bool force_synchronous, bool pooled, ReadOp& op)
+GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i& r, bool pooled, ReadOp& op)
 {
 	// The read writes local memory, after any held words under it.
 	MaterialiseHeldPages(t->m_TEX0.TBP0, t->m_TEX0.TBW, t->m_TEX0.PSM, r);
@@ -8840,40 +8801,31 @@ GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i&
 	const bool direct_read =
 		(t->m_type == RenderTarget && t->m_scale == 1.0f && ps_shader == ShaderConvert::COPY) || cpu_convert_rgb5a1;
 
-	// GSHardwareDownloadMode::Asynchronous: issue the copy into a throwaway staging texture
-	// and retire it at a later VSync, so nothing here ever waits on a fence.
-	const bool asynchronous = !force_synchronous &&
-		GSConfig.HWDownloadMode == GSHardwareDownloadMode::Asynchronous &&
-		g_gs_renderer->IsAsyncReadbackReady();
-
-	// The same pixels already downloaded, in the round trip of the read before this one.
-	if (!asynchronous && ServeReadFromStash(t, r, write_mask))
-		return ReadIssue::None;
-
-	std::unique_ptr<GSDownloadTexture> asynchronous_dltex;
-	if (asynchronous)
+	// The same pixels already downloaded, in the round trip of the read before this one, or by the other pass of
+	// InvalidateLocalMem() for the same late read.
+	const auto same_pixels = [&](const LateDownload& d) { return d.TEX0.U64 == TEX0.U64 && d.r.eq(r) && d.write_mask == write_mask; };
+	if (m_late_read_open ? std::ranges::any_of(m_late_reads.back().downloads, same_pixels) : ServeReadFromStash(t, r, write_mask))
 	{
-		if (m_pending_downloads.size() >= MAX_PENDING_DOWNLOADS)
-		{
-			// Keep the already-issued copies alive until their fences complete: dropping an
-			// incoming snapshot is safer than destroying an in-flight staging allocation, and
-			// it must never degrade back into a blocking readback when the GPU falls behind.
-			return ReadIssue::None;
-		}
+		m_target_read = true;
+		return ReadIssue::None;
+	}
 
+	std::unique_ptr<GSDownloadTexture> late_dltex;
+	if (m_late_read_open)
+	{
 		// Only recycle a staging texture of the same format — PrepareDownloadTexture() sizes
 		// but does not re-format, so a mismatched buffer would be read with the wrong pitch.
-		for (auto it = m_async_download_texture_pool.begin(); it != m_async_download_texture_pool.end(); ++it)
+		for (auto it = m_late_download_pool.begin(); it != m_late_download_pool.end(); ++it)
 		{
 			if ((*it)->GetFormat() != fmt)
 				continue;
 
-			asynchronous_dltex = std::move(*it);
-			m_async_download_texture_pool.erase(it);
+			late_dltex = std::move(*it);
+			m_late_download_pool.erase(it);
 			break;
 		}
 
-		dltex = &asynchronous_dltex;
+		dltex = &late_dltex;
 	}
 	else if (pooled)
 	{
@@ -8893,6 +8845,7 @@ GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i&
 
 	if (!PrepareDownloadTexture(drc.z, drc.w, fmt, dltex))
 		return ReadIssue::None;
+	m_target_read = true;
 
 	g_gs_device->FlushBeforeReadback();
 
@@ -8918,14 +8871,14 @@ GSTextureCache::ReadIssue GSTextureCache::IssueRead(Target* t, const GSVector4i&
 		}
 	}
 
-	if (asynchronous)
+	if (m_late_read_open)
 	{
-		m_pending_downloads.push_back({std::move(asynchronous_dltex), TEX0, drc, r, write_mask,
-			static_cast<u64>(g_perfmon.GetFrame()), cpu_convert_rgb5a1,
-			g_gs_renderer->CaptureAsyncReadbackPageGenerations()});
+		m_late_reads.back().downloads.push_back({std::move(late_dltex), TEX0, r, drc, write_mask, cpu_convert_rgb5a1});
 		return ReadIssue::None;
 	}
 
+	t->m_read_rect = t->m_read_frame == g_perfmon.GetFrame() ? t->m_read_rect.runion(r) : r;
+	t->m_read_frame = g_perfmon.GetFrame();
 	op.t = t;
 	op.TEX0 = TEX0;
 	op.r = r;
@@ -8960,7 +8913,7 @@ void GSTextureCache::CompleteRead(ReadOp& op)
 		}
 		else
 		{
-			WriteReadPixels(op.TEX0, op.r, op.drc, op.write_mask, op.cpu_convert_rgb5a1, bits, pitch);
+			WriteReadPixels(g_gs_renderer->m_mem, op.TEX0, op.r, op.drc, op.write_mask, op.cpu_convert_rgb5a1, bits, pitch);
 		}
 		dl->Unmap();
 	}
@@ -8974,8 +8927,8 @@ void GSTextureCache::CompleteRead(ReadOp& op)
 		m_read_pool.push_back(std::move(op.owned));
 }
 
-void GSTextureCache::WriteReadPixels(const GIFRegTEX0& TEX0, const GSVector4i& r, const GSVector4i& drc, u32 write_mask,
-	bool cpu_convert_rgb5a1, u8* bits, u32 pitch)
+void GSTextureCache::WriteReadPixels(GSLocalMemory& local_mem, const GIFRegTEX0& TEX0, const GSVector4i& r, const GSVector4i& drc,
+	u32 write_mask, bool cpu_convert_rgb5a1, u8* bits, u32 pitch)
 {
 	std::vector<u16> packed;
 	if (cpu_convert_rgb5a1)
@@ -8999,46 +8952,33 @@ void GSTextureCache::WriteReadPixels(const GIFRegTEX0& TEX0, const GSVector4i& r
 		}
 	}
 
-	const auto write_download = [&](GSLocalMemory& local_mem) {
-		const GSOffset off = local_mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM);
-		switch (TEX0.PSM)
-		{
-			case PSMCT32:
-			case PSMZ32:
-			case PSMCT24:
-			case PSMZ24:
-				local_mem.WritePixel32(bits, pitch, off, r, write_mask);
-				break;
-			case PSMCT16:
-			case PSMCT16S:
-			case PSMZ16:
-			case PSMZ16S:
-				if (cpu_convert_rgb5a1)
-				{
-					local_mem.WritePixel16(reinterpret_cast<u8*>(packed.data()),
-						static_cast<u32>(drc.z) * sizeof(u16), off, r);
-				}
-				else
-				{
-					local_mem.WritePixel16(bits, pitch, off, r);
-				}
-				break;
-
-			default:
-				Console.Error("Unknown PSM %u on Read", TEX0.PSM);
-				break;
-		}
-	};
-
-	write_download(g_gs_renderer->m_mem);
-
-	// A forced-synchronous read under Asynchronous mode is authoritative too: publish it and
-	// bump the page generations so an older in-flight download can't overwrite it later.
-	if (GSConfig.HWDownloadMode == GSHardwareDownloadMode::Asynchronous && g_gs_renderer->IsAsyncReadbackReady())
+	const GSOffset off = local_mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM);
+	switch (TEX0.PSM)
 	{
-		const std::lock_guard lock(g_gs_renderer->GetAsyncReadbackMutex());
-		write_download(g_gs_renderer->GetAsyncReadbackMemory());
-		g_gs_renderer->MarkAsyncReadbackPagesWrittenLocked(TEX0, r);
+		case PSMCT32:
+		case PSMZ32:
+		case PSMCT24:
+		case PSMZ24:
+			local_mem.WritePixel32(bits, pitch, off, r, write_mask);
+			break;
+		case PSMCT16:
+		case PSMCT16S:
+		case PSMZ16:
+		case PSMZ16S:
+			if (cpu_convert_rgb5a1)
+			{
+				local_mem.WritePixel16(reinterpret_cast<u8*>(packed.data()),
+					static_cast<u32>(drc.z) * sizeof(u16), off, r);
+			}
+			else
+			{
+				local_mem.WritePixel16(bits, pitch, off, r);
+			}
+			break;
+
+		default:
+			Console.Error("Unknown PSM %u on Read", TEX0.PSM);
+			break;
 	}
 }
 
@@ -9095,7 +9035,7 @@ void GSTextureCache::StashRead(Target* t)
 	m_read_stash.valid = false;
 	m_read_stash.t = nullptr;
 
-	if (GSConfig.HWDownloadMode == GSHardwareDownloadMode::Asynchronous || m_read_batch_depth == 0 ||
+	if (m_late_read_open || m_read_batch_depth == 0 ||
 		!IsBurstFirstRead(t, t->m_first_read_rect) || t->m_drawn_since_read.rempty())
 	{
 		return;
@@ -9103,7 +9043,7 @@ void GSTextureCache::StashRead(Target* t)
 
 	const GSVector4i r = t->m_drawn_since_read;
 	ReadOp op;
-	if (IssueRead(t, r, false, true, op) != ReadIssue::Pending)
+	if (IssueRead(t, r, true, op) != ReadIssue::Pending)
 		return;
 
 	op.stash = true;
@@ -9139,10 +9079,13 @@ bool GSTextureCache::ServeReadFromStash(Target* t, const GSVector4i& r, u32 writ
 		return false;
 	}
 
+	// Older targets that this read has brought in lie below these pixels.
+	FlushReadBatch();
+
 	// The read the stash was made for: the same target, format and conversion, so IssueRead made the
 	// same cpu_convert_rgb5a1 decision for it.
 	const GSVector4i drc(0, 0, r.width(), r.height());
-	WriteReadPixels(t->m_TEX0, r, drc, write_mask, st.cpu_convert_rgb5a1, st.bytes.data(), st.pitch);
+	WriteReadPixels(g_gs_renderer->m_mem, t->m_TEX0, r, drc, write_mask, st.cpu_convert_rgb5a1, st.bytes.data(), st.pitch);
 	st.used = true;
 	m_read_stash_stats.served++;
 	return true;

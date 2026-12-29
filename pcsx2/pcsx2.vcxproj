@@ -586,6 +586,7 @@
     <ClCompile Include="GS\Renderers\SW\GSSetupPrimCodeGenerator.all.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="GS\GSLateReads.cpp" />
     <ClCompile Include="GS\GSState.cpp" />
     <ClCompile Include="GS\GSTables.cpp" />
     <ClCompile Include="GS\Renderers\Common\GSTexture.cpp" />
@@ -773,6 +774,25 @@
     <ClCompile Include="GamePanels\Jak.cpp" />
     <ClCompile Include="GamePanels\JakX.cpp" />
     <ClCompile Include="GamePanels\Katamari.cpp" />
+    <ClCompile Include="GamePanels\Ultraman.cpp" />
+    <ClCompile Include="GamePanels\Fifa.cpp" />
+    <ClCompile Include="GamePanels\WarriorWithin.cpp" />
+    <ClCompile Include="GamePanels\TekkenFour.cpp" />
+    <ClCompile Include="GamePanels\HotPursuit.cpp" />
+    <ClCompile Include="GamePanels\JustCause.cpp" />
+    <ClCompile Include="GamePanels\GuitarHero.cpp" />
+    <ClCompile Include="GamePanels\KungFuPanda.cpp" />
+    <ClCompile Include="GamePanels\FatalFrame.cpp" />
+    <ClCompile Include="GamePanels\SmackDown.cpp" />
+    <ClCompile Include="GamePanels\Budokai.cpp" />
+    <ClCompile Include="GamePanels\BurnoutRevenge.cpp" />
+    <ClCompile Include="GamePanels\Nascar.cpp" />
+    <ClCompile Include="GamePanels\Bully.cpp" />
+    <ClCompile Include="GamePanels\Dokapon.cpp" />
+    <ClCompile Include="GamePanels\WrathOfCortex.cpp" />
+    <ClCompile Include="GamePanels\PaRappa.cpp" />
+    <ClCompile Include="GamePanels\TekkenTag.cpp" />
+    <ClCompile Include="GamePanels\Tenkaichi.cpp" />
     <ClCompile Include="GamePanels\Sly3.cpp" />
     <ClCompile Include="GamePanels\SlyCooper.cpp" />
     <ClCompile Include="GamePanels\UltimateAlliance.cpp" />
@@ -1253,6 +1273,7 @@
       <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
     </ClInclude>
     <ClInclude Include="GS\GSSpriteCover.h" />
+    <ClInclude Include="GS\GSLateReads.h" />
     <ClInclude Include="GS\GSState.h" />
     <ClInclude Include="GS\GSTables.h" />
     <ClInclude Include="GS\Renderers\Common\GSTexture.h" />
@@ -1280,6 +1301,7 @@
     <ClInclude Include="GS\Renderers\HW\GSDepthCoverage.h" />
     <ClInclude Include="GS\Renderers\HW\GSDrawAlphaMask.h" />
     <ClInclude Include="GS\Renderers\HW\GSBurstMemo.h" />
+    <ClInclude Include="GS\Renderers\HW\GSDepthWindow.h" />
     <ClInclude Include="GS\Renderers\HW\GSDrawRow.h" />
     <ClInclude Include="GS\Renderers\HW\GSDepthFormatMove.h" />
     <ClInclude Include="GS\Renderers\HW\GSDrawLog.h" />

@@ -99,6 +99,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_alpha_known_rects_tests.cpp
 	gs_alpha_known_rects_draw_tests.cpp
 	gs_depth_coverage_tests.cpp
+	gs_depth_window_tests.cpp
 	gs_zfloor_tests.cpp
 	gs_draw_alpha_mask_tests.cpp
 	gs_fast_stencil_shadow_tests.cpp
@@ -129,6 +130,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_ktx_tests.cpp
 	gs_texture_cache_grid_tests.cpp
 	gs_texture_cache_move_tests.cpp
+	gs_late_read_tests.cpp
 	gs_read_stash_tests.cpp
 	gs_depth_format_move_tests.cpp
 	gs_frame_depth_same_address_tests.cpp
