@@ -21,6 +21,7 @@
 
 static u32 s_interpolators_made;
 static u32 s_interpolator_stops; ///< times it was told that pictures will be missing
+static u32 s_warmup_pictures;
 
 namespace Vulkan
 {
@@ -35,6 +36,11 @@ namespace Vulkan
 	size_t FrameGen::WantedGenerations(size_t capacity)
 	{
 		s_interpolator_stops += capacity == 0;
+		if (capacity && s_warmup_pictures)
+		{
+			s_warmup_pictures--;
+			return 0;
+		}
 		return capacity;
 	}
 	size_t FrameGen::GeneratedFrameCount() const { return LSFG_MAX_GENERATIONS; }
@@ -832,6 +838,22 @@ TEST_P(VkHeldPicture, NoneIsGeneratedForAWhileWhenTheGpuIsBehind)
 	EXPECT_EQ(rest(), 30u);
 }
 
+TEST_P(VkHeldPicture, AChangedTargetRetriesDuringARest)
+{
+	ASSERT_NO_FATAL_FAILURE(OpenGame());
+	for (const u16 target : {60, 0})
+	{
+		for (int i = 0; i < 3; i++)
+			Next(false);
+		ASSERT_FALSE(GSLsfg::IsGenerating());
+		Next(true);
+		EXPECT_FALSE(GSLsfg::IsGenerating());
+		GSConfig.LsfgTargetRate = target;
+		Next(true);
+		EXPECT_TRUE(GSLsfg::IsGenerating());
+	}
+}
+
 // A shader chain, or anything else that submits the picture's draws before its present, makes the held present wait there.
 TEST_P(VkHeldPicture, ThePictureIsLateWhenItsDrawsAreSubmittedBeforeItsPresent)
 {
@@ -1170,45 +1192,292 @@ TEST_F(VkFrameGeneration, DrawsEveryGeneratedPictureTurned)
 	EXPECT_EQ(state.freed_sets_bound, 0u);
 }
 
-// The pictures are asked for a few refreshes ahead of now, so the period has to be the screen's present one.
-TEST_F(VkFrameGeneration, ReadsTheRefreshPeriodAgainWhenTheScreensRateChanges)
+namespace GSLsfg
 {
-	ASSERT_NO_FATAL_FAILURE(OpenOnWindow(true));
-	// The device asks for this extension only on Android.
-	const_cast<GSDeviceVK::OptionalExtensions&>(GSDeviceVK::GetInstance()->GetOptionalExtensions()).vk_google_display_timing = true;
+	u64 test_time_ns;
+}
 
-	// Presents until the first picture of a present has a time, which takes presents that come regularly, and gives how
-	// far ahead that time was before that present and after it.
-	const auto ahead = [this]() -> std::pair<s64, s64> {
-		const auto now = [] {
-			return std::chrono::duration_cast<std::chrono::nanoseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count();
-		};
-		for (int i = 0; i < 100; i++)
+namespace
+{
+	// Time moves only at a submit or a simulated wait. A failed fence poll and the
+	// next submit can be separated by a blocking present or image acquisition.
+	class VkTimedPicture : public VkHeldPicture
+	{
+	protected:
+		void SetUp() override
 		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
-			const size_t first = state.presents.size();
-			const s64 before = now();
-			Present();
-			const s64 after = now();
-			if (first < state.presents.size() && state.presents[first].time)
-			{
-				const s64 time = static_cast<s64>(state.presents[first].time->desiredPresentTime);
-				return {time - before, time - after};
-			}
+			VkHeldPicture::SetUp();
+			GSLsfg::test_time_ns = 1'000'000'000;
+			ASSERT_NO_FATAL_FAILURE(OpenGame());
+			const_cast<GSDeviceVK::OptionalExtensions&>(GSDeviceVK::GetInstance()->GetOptionalExtensions()).vk_google_display_timing = true;
 		}
-		ADD_FAILURE() << "No picture had a time.";
-		return {};
+
+		void TearDown() override
+		{
+			state.on_present = {};
+			GSLsfg::test_time_ns = 0;
+			s_warmup_pictures = 0;
+			GSConfig.LsfgTargetRate = 0;
+			VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 0.0f);
+			PerformanceMetrics::Clear();
+			VkHeldPicture::TearDown();
+		}
+
+		void RunAtFullSpeed()
+		{
+			VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
+			PerformanceMetrics::Clear();
+			const auto start = Common::Timer::GetCurrentValue();
+			const u64 ticks = GetCPUTicks();
+			for (int i = 0; i < 120; i++)
+			{
+				const double t = i / static_cast<double>(VMManager::GetFrameRate());
+				PerformanceMetrics::OnFieldPassed(ticks + static_cast<u64>(t * GetTickFrequency()));
+				PerformanceMetrics::Update(i % 2 == 0, false, start + Common::Timer::ConvertSecondsToValue(t));
+			}
+			ASSERT_NEAR(PerformanceMetrics::GetSpeed(), 100.0, 1.0);
+		}
 	};
+	INSTANTIATE_TEST_SUITE_P(, VkTimedPicture, ::testing::Values(2u, 3u, 4u),
+		[](const auto& info) { return "x" + std::to_string(info.param); });
+} // namespace
 
-	EXPECT_GE(ahead().first, static_cast<s64>(3 * state.refresh_ns));
-	ahead();
-	EXPECT_EQ(state.refresh_reads, 1u);
+TEST_P(VkTimedPicture, ChecksTheAgeWhenItPollsTheFence)
+{
+	RunAtFullSpeed();
+	for (int i = 0; i < 4; i++)
+	{
+		GSLsfg::test_time_ns += 40'000'000;
+		Next(true);
+	}
+	for (int i = 0; i < 8; i++)
+	{
+		GSLsfg::test_time_ns += 30'000'000;
+		bool waited = false;
+		state.on_present = [&] {
+			if (!std::exchange(waited, true))
+				GSLsfg::test_time_ns += 10'000'000;
+		};
+		Next(false);
+		state.on_present = {};
+		ASSERT_TRUE(GSLsfg::IsGenerating());
+	}
+	for (int i = 0; i < 3; i++)
+	{
+		GSLsfg::test_time_ns += 40'000'000;
+		Next(false);
+	}
+	EXPECT_FALSE(GSLsfg::IsGenerating());
+}
 
-	state.refresh_ns /= 2;
-	PanelSync::display_changes.fetch_add(1, std::memory_order_relaxed);
-	EXPECT_LE(ahead().second, static_cast<s64>(3 * state.refresh_ns));
+TEST_P(VkTimedPicture, KeepsTheGridAcrossATransientRefreshReadFailure)
+{
+	for (int i = 0; i < 30; i++)
+	{
+		GSLsfg::test_time_ns += 40'000'000;
+		if (i == 25)
+			state.refresh_ns = 0;
+		Next(true);
+		if (i > 0)
+			EXPECT_TRUE(state.presents.back().time);
+	}
 	EXPECT_EQ(state.refresh_reads, 2u);
+}
+
+TEST_P(VkTimedPicture, LeavesRoomForTheNextPictureAndKeepsTimesInOrder)
+{
+	// The chain has exactly enough images for one group. At a lower display
+	// rate a long lead would hold the previous group into the next one.
+	for (int i = 0; i < 10; i++)
+	{
+		GSLsfg::test_time_ns += i == 5 ? 5'000'000 : 20'000'000 * GetParam();
+		Next(true);
+		const auto& time = state.presents.back().time;
+		if (i == 0)
+			continue;
+		ASSERT_TRUE(time);
+		if (i > 1)
+		{
+			const auto& real = state.presents[state.presents.size() - 2].time;
+			ASSERT_TRUE(real);
+			EXPECT_GT(time->desiredPresentTime, real->desiredPresentTime);
+		}
+		if (i < 5)
+			EXPECT_LE(time->desiredPresentTime - GSLsfg::test_time_ns, 40'000'000 + state.refresh_ns);
+	}
+}
+
+TEST_P(VkTimedPicture, AnEarlyPollDoesNotHideALaterMiss)
+{
+	RunAtFullSpeed();
+	for (int i = 0; i < 4; i++)
+	{
+		GSLsfg::test_time_ns += 40'000'000;
+		Next(true);
+	}
+	for (int i = 0; i < 3; i++)
+	{
+		GSLsfg::test_time_ns += 20'000'000;
+		GSLsfg::NoteGpuBehind();
+		GSLsfg::test_time_ns += 20'000'000;
+		GSLsfg::NoteGpuBehind();
+		Next(true);
+	}
+	EXPECT_FALSE(GSLsfg::IsGenerating());
+}
+
+TEST_P(VkTimedPicture, PicksUpARefreshChangeAfterAnEarlyDisplayNotification)
+{
+	state.refresh_ns = 10'000'000;
+	PanelSync::display_changes.fetch_add(1, std::memory_order_relaxed);
+	for (int i = 0; i < 16; i++)
+	{
+		GSLsfg::test_time_ns += 84'000'000;
+		Next(true);
+		if (i == 1)
+			state.refresh_ns /= 2;
+	}
+	ASSERT_TRUE(state.presents.back().time);
+	EXPECT_EQ(state.presents.back().time->desiredPresentTime, GSLsfg::test_time_ns + 3 * state.refresh_ns);
+	EXPECT_EQ(state.refresh_reads, 2u);
+}
+
+TEST_P(VkTimedPicture, ReadsTheRefreshPeriodAgainWhenTheScreensRateChanges)
+{
+	// A long enough interval for the full three refreshes of initial lead.
+	state.refresh_ns = 10'000'000;
+	for (int i = 0; i < 2; i++)
+	{
+		for (int j = 0; j < 2; j++)
+		{
+			GSLsfg::test_time_ns += 22'000'000 * GetParam();
+			Next(true);
+		}
+		ASSERT_TRUE(state.presents.back().time);
+		EXPECT_EQ(state.presents.back().time->desiredPresentTime, GSLsfg::test_time_ns + 3 * state.refresh_ns);
+		EXPECT_EQ(state.refresh_reads, i + 1u);
+		state.refresh_ns /= 2;
+		PanelSync::display_changes.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+TEST_P(VkTimedPicture, LeavesTimeForScanoutWhenTheCompositorReportsLatePictures)
+{
+	const auto get_past = vkGetPastPresentationTimingGOOGLE;
+	vkGetPastPresentationTimingGOOGLE = [](VkDevice, VkSwapchainKHR, u32* count, VkPastPresentationTimingGOOGLE* past) {
+		for (u32 i = 0; i < *count; i++)
+			past[i] = {i, 1, 2 * state.refresh_ns, 0, 0};
+		return VK_SUCCESS;
+	};
+	// Repeated windows of late reports must not grow the queue without bound.
+	for (int i = 0; i < 50; i++)
+	{
+		GSLsfg::test_time_ns += 20'000'000 * GetParam();
+		Next(true);
+	}
+	vkGetPastPresentationTimingGOOGLE = get_past;
+	ASSERT_TRUE(state.presents.back().time);
+	const u64 lead = state.presents.back().time->desiredPresentTime - GSLsfg::test_time_ns;
+	EXPECT_GT(lead, 2 * state.refresh_ns);
+	EXPECT_LE(lead, 40'000'000 + state.refresh_ns);
+}
+
+TEST_P(VkTimedPicture, SkipsGenerationWhileGamePicturesFillTheDisplay)
+{
+	for (int i = 0; i < 8; i++)
+	{
+		GSLsfg::test_time_ns += 16'666'667;
+		const size_t presented = Next(true);
+		if (i > 3)
+		{
+			EXPECT_EQ(presented, 1u);
+			EXPECT_FALSE(GSLsfg::IsPresentHeld());
+			const auto& time = state.presents.back().time;
+			ASSERT_TRUE(time);
+			EXPECT_LE(time->desiredPresentTime - GSLsfg::test_time_ns, 2 * state.refresh_ns);
+		}
+	}
+	state.refresh_ns = 4'000'000;
+	PanelSync::display_changes.fetch_add(1, std::memory_order_relaxed);
+	for (int i = 0; i < 4; i++)
+	{
+		GSLsfg::test_time_ns += 16'666'667;
+		Next(true);
+	}
+	EXPECT_TRUE(GSLsfg::IsPresentHeld());
+	EXPECT_TRUE(state.presents.back().time);
+}
+
+TEST_P(VkTimedPicture, MeasuresTheGameDuringARestBeforeRetrying)
+{
+	RunAtFullSpeed();
+	GSConfig.LsfgTargetRate = 60;
+	const auto now = Common::Timer::GetCurrentValue() + Common::Timer::ConvertSecondsToValue(2.0);
+	const auto picture = [this, now](int fields, bool ready = true) {
+		for (int i = 0; i < fields; i++)
+			PerformanceMetrics::Update(i == 0, false, now);
+		GSLsfg::test_time_ns += fields * 16'666'667;
+		Next(ready);
+	};
+	for (int i = 0; i < 5; i++)
+		picture(2);
+	for (int i = 0; i < 3; i++)
+		picture(2, false);
+	ASSERT_FALSE(GSLsfg::IsGenerating());
+	for (int i = 0; i < 30; i++)
+		picture(2);
+	ASSERT_TRUE(GSLsfg::IsGenerating());
+	// The adaptive pacer can spend the whole retry warming up. Start
+	// judging the cost when the first interpolated picture goes out.
+	s_warmup_pictures = 35;
+	for (int i = 0; i < 36; i++)
+		picture(2);
+	ASSERT_TRUE(GSLsfg::IsPresentHeld());
+	// At the slower rate the GPU finishes before each poll, but the game
+	// now needs an extra field for three of every six pictures.
+	for (int i = 0; i < 6; i++)
+		picture(2 + i % 2);
+	ASSERT_FALSE(GSLsfg::IsGenerating());
+	// Switching targets interrupts this rest. Retry immediately and use
+	// the pictures already measured to check the new target.
+	for (int i = 0; i < 15; i++)
+		picture(2);
+	GSConfig.LsfgTargetRate = 0;
+	picture(2);
+	ASSERT_TRUE(GSLsfg::IsGenerating());
+	for (int i = 0; i < 6; i++)
+		picture(2 + i % 2);
+	ASSERT_FALSE(GSLsfg::IsGenerating());
+	// A real change of game rate persists without generation.
+	for (int i = 0; i < 30; i++)
+		picture(3);
+	ASSERT_TRUE(GSLsfg::IsGenerating());
+	for (int i = 0; i < 12; i++)
+		picture(3);
+	EXPECT_TRUE(GSLsfg::IsGenerating());
+}
+
+TEST_P(VkTimedPicture, AWaitThatCostsGamePicturesCountsEvenAtFullSpeed)
+{
+	state.refresh_ns = 4'000'000;
+	RunAtFullSpeed();
+	const auto now = Common::Timer::GetCurrentValue() + Common::Timer::ConvertSecondsToValue(2.0);
+	const auto picture = [this, now](int fields, bool wait) {
+		for (int i = 0; i < fields; i++)
+			PerformanceMetrics::Update(i == 0, false, now);
+		GSLsfg::test_time_ns += fields * 16'666'667;
+		Draw(m_back);
+		if (wait)
+			GSDeviceVK::GetInstance()->ExecuteCommandBuffer(false);
+		FinishGpu();
+		ShowNext();
+	};
+	for (int i = 0; i < 6; i++)
+		picture(1, false);
+	for (int i = 0; i < 3; i++)
+		picture(2, true);
+	ASSERT_NEAR(PerformanceMetrics::GetSpeed(), 100.0, 1.0);
+	EXPECT_FALSE(GSLsfg::IsGenerating());
 }
 
 #ifdef PCSX2_RECOMPILER_TESTS

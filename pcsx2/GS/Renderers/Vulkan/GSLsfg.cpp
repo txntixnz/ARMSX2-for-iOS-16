@@ -341,6 +341,9 @@ namespace GSLsfg
 
 namespace GSLsfg
 {
+#ifdef ARMSX2_LSFG_TEST_CLOCK
+	extern u64 test_time_ns;
+#endif
 	namespace
 	{
 		// --- state ----------------------------------------------------------------------------
@@ -516,10 +519,22 @@ namespace GSLsfg
 		constexpr u32 SHORTEST_REST = 30, LONGEST_REST = 960;
 		constexpr u32 KEPT_UP = 240; ///< after this many pictures, the next rest is a short one again
 		bool s_gpu_behind = false; ///< for the picture that is presented next
+		bool s_waited = false;
+		struct GameCadence
+		{
+			u64 last_field = 0;
+			u64 last_unblocked_interval = 0;
+			u64 plain_fields = 0;
+			u32 plain_pictures = 0;
+			u64 fields_per_picture = 0;
+			u32 probe_left = 0;
+		};
+		GameCadence s_cadence;
 		u32 s_behind = 0; ///< one bit for each picture, the last one lowest
 		u32 s_pictures = 0; ///< since it last rested
 		u32 s_rest = 0; ///< how long it last rested
 		u32 s_rest_left = 0;
+		u32 s_applied_target_rate = 0;
 
 		// Pacing. Under FIFO the generated frames and the real one go out on consecutive refreshes,
 		// so where the panel refreshes more than twice per game frame (a 30 fps game on a 120 Hz
@@ -541,6 +556,7 @@ namespace GSLsfg
 		u64 s_pace_refresh_ns = 0;     // the panel's refresh period, 0 to read it at the next frame
 		u32 s_pace_display_changes = 0; // PanelSync::display_changes when it was read
 		u64 s_pace_lead_ns = 0;
+		u64 s_check_refresh_ns = 0;
 		static constexpr u32 kPaceWindow = 120;
 		u64 s_pace_margin[kPaceWindow];    // presentMargin of the window's frames
 		u32 s_pace_window_n = 0, s_pace_window_late = 0;
@@ -549,6 +565,10 @@ namespace GSLsfg
 
 		u64 MonotonicNs()
 		{
+#ifdef ARMSX2_LSFG_TEST_CLOCK
+			if (test_time_ns)
+				return test_time_ns;
+#endif
 			// The clock desiredPresentTime is in.
 			timespec ts;
 			clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -561,6 +581,7 @@ namespace GSLsfg
 			s_pace_period_ns = 0.0;
 			s_pace_real_ns = 0;
 			s_pace_refresh_ns = 0;
+			s_check_refresh_ns = 0;
 			s_pace_lead_ns = 0;
 			s_pace_window_n = s_pace_window_late = 0;
 			s_pace_late = s_pace_seen = 0;
@@ -568,9 +589,9 @@ namespace GSLsfg
 		}
 
 		/// Reads back when earlier timed presents reached the screen and moves lead to match.
-		void LearnLead(VkSwapchainKHR swap_chain, u64 now)
+		void LearnLead(VkSwapchainKHR swap_chain, u64 now, u64 max_lead)
 		{
-			static constexpr u64 kMaxLeadNs = 100'000'000;
+			s_pace_lead_ns = std::min(s_pace_lead_ns, max_lead);
 			VkPastPresentationTimingGOOGLE past[16];
 			u32 count = static_cast<u32>(std::size(past));
 			const VkResult res = vkGetPastPresentationTimingGOOGLE(s_vk_device, swap_chain, &count, past);
@@ -603,7 +624,7 @@ namespace GSLsfg
 					s_pace_lead_ns -= std::min<u64>(margin - s_pace_refresh_ns / 2, std::min<u64>(s_pace_lead_ns, 4'000'000));
 				else if (margin == 0)
 					s_pace_lead_ns -= std::min<u64>(s_pace_lead_ns, 500'000); // no margin reported: walk down until late
-				s_pace_lead_ns = std::clamp(s_pace_lead_ns, s_pace_refresh_ns, kMaxLeadNs);
+				s_pace_lead_ns = std::clamp(s_pace_lead_ns, s_pace_refresh_ns, max_lead);
 				s_pace_window_n = s_pace_window_late = 0;
 			}
 			if (now - s_pace_log_ns >= 10'000'000'000ull)
@@ -616,25 +637,39 @@ namespace GSLsfg
 			}
 		}
 
+		// Allow 3% jitter around the measured refresh period.
+		bool GameFillsDisplay()
+		{
+			return s_pace_period_ns > 0.0 && s_pace_period_ns <= 1.03 * s_pace_refresh_ns;
+		}
+
 		/// Desired display times for this frame's `count` presents, the last being the real frame.
-		/// False when the frame is not paced (the first frame, after a pause or a hitch).
-		bool PaceFrame(VkSwapchainKHR swap_chain, u32 count, u64* times)
+		/// False when the frame should go out as soon as it can.
+		bool PaceFrame(const VKSwapChain& chain, u32 count, u64* times)
 		{
 			const u64 now = MonotonicNs();
+			const VkSwapchainKHR swap_chain = chain.GetSwapChain();
 			// The screen went to another rate: its period is read again, and pacing starts anew with it.
 			const u32 display_changes = PanelSync::display_changes.load(std::memory_order_relaxed);
 			if (std::exchange(s_pace_display_changes, display_changes) != display_changes)
 				ResetPacing();
-			if (s_pace_refresh_ns == 0)
+			// Some Android mode changes arrive before the swapchain reports the
+			// new period. Recheck once a second in case that callback was early.
+			if (now >= s_check_refresh_ns)
 			{
 				VkRefreshCycleDurationGOOGLE refresh = {};
-				if (vkGetRefreshCycleDurationGOOGLE(s_vk_device, swap_chain, &refresh) != VK_SUCCESS ||
-					refresh.refreshDuration == 0)
-					return false;
-				s_pace_refresh_ns = refresh.refreshDuration;
-				s_pace_lead_ns = 3 * s_pace_refresh_ns;
+				if (vkGetRefreshCycleDurationGOOGLE(s_vk_device, swap_chain, &refresh) == VK_SUCCESS &&
+					refresh.refreshDuration != 0 && (s_pace_refresh_ns == 0 ||
+						refresh.refreshDuration > s_pace_refresh_ns + 500'000 || refresh.refreshDuration + 500'000 < s_pace_refresh_ns))
+				{
+					ResetPacing();
+					s_pace_refresh_ns = refresh.refreshDuration;
+					s_pace_lead_ns = 3 * s_pace_refresh_ns;
+				}
+				s_check_refresh_ns = now + 1'000'000'000;
 			}
-			LearnLead(swap_chain, now);
+			if (!s_pace_refresh_ns)
+				return false;
 
 			const u64 interval = s_pace_last_ns ? now - s_pace_last_ns : 0;
 			s_pace_last_ns = now;
@@ -649,14 +684,26 @@ namespace GSLsfg
 				static_cast<double>(interval);
 
 			const double step = s_pace_period_ns / count;
+			// The last generated image is two slots before the next submission.
+			// Allow one refresh for scanout and one slot per unused image. A
+			// longer lead can hold up the next group in the FIFO.
+			const u32 unused = chain.GetExtraAcquirableImages() + 1 - count;
+			const double refresh = static_cast<double>(s_pace_refresh_ns);
+			// At the panel rate single pictures still need regular timestamps.
+			// Leave one refresh for rendering and one for scanout.
+			const double room = count == 1 && GameFillsDisplay() ? 2 * refresh : (unused + 2) * step + refresh;
+			const u64 max_lead = std::max(s_pace_refresh_ns, static_cast<u64>(std::min(room, 100'000'000.0)));
+			LearnLead(swap_chain, now, max_lead);
+
 			const double aim = static_cast<double>(now + s_pace_lead_ns);
-			double first = s_pace_real_ns ? static_cast<double>(s_pace_real_ns) + step : 0.0;
-			// Already past, or a whole game frame ahead: start the grid again from now. A frame that
-			// is merely close keeps its time; if it misses, it slips one refresh and the grid holds.
-			if (first < static_cast<double>(now) || first > aim + s_pace_period_ns)
+			double first = static_cast<double>(s_pace_real_ns) + step;
+			if (first < static_cast<double>(now))
 				first = aim;
 			else
-				first += (aim - first) / 16.0; // follow the game's clock and lead slowly
+				first += (aim - first) / 16.0;
+			// A short interval or a change in count can put the new aim before
+			// the real picture already queued. Close the gap over several slots.
+			first = std::max(static_cast<double>(s_pace_real_ns) + step / 2, std::min(first, static_cast<double>(now + max_lead)));
 			for (u32 i = 0; i < count; i++)
 				times[i] = static_cast<u64>(first + step * i);
 			s_pace_real_ns = times[count - 1];
@@ -1249,23 +1296,106 @@ namespace GSLsfg
 
 	bool IsActive() { return s_active; }
 	bool IsGenerating() { return s_active && s_rest_left == 0; }
-	void NoteGpuBehind() { s_gpu_behind = true; }
+	static float FullSpeed()
+	{
+		return VMManager::GetTargetSpeed() * VMManager::GetFollowedRate() * 100.0f;
+	}
+
+	void NoteGpuBehind()
+	{
+		// Check here. Presenting the held picture and acquiring its replacement
+		// can block before StartsToRest sees this result. A later poll can still
+		// mark the same picture late.
+		const float speed = FullSpeed();
+		if (speed > 0.0f && PerformanceMetrics::GetSpeed() >= speed * 0.97f && s_pace_period_ns > 0.0)
+		{
+			const double age = static_cast<double>(MonotonicNs() - s_pace_last_ns);
+			// Leave the same half-refresh margin as the display pacer.
+			if (age + static_cast<double>(s_pace_refresh_ns) / 2 < s_pace_period_ns)
+				return;
+		}
+		s_gpu_behind = true;
+	}
 
 	void NoteWait()
 	{
-		// Zero without a speed limit.
-		const float full_speed = VMManager::GetTargetSpeed() * VMManager::GetFollowedRate() * 100.0f;
-		if (PerformanceMetrics::GetSpeed() < full_speed * 0.97f)
-			NoteGpuBehind();
+		s_waited |= s_presents.count > 1;
+		if (PerformanceMetrics::GetSpeed() < FullSpeed() * 0.97f)
+			s_gpu_behind = true;
+	}
+
+	// A game can skip pictures to keep running at full speed. Count guest
+	// fields between its pictures, including those seen during a rest.
+	static void NotePictureInterval(bool generated, bool waited)
+	{
+		GameCadence& c = s_cadence;
+		const u64 field = PerformanceMetrics::GetFrameNumber();
+		if (field < c.last_field)
+			c = {};
+		const u64 last = std::exchange(c.last_field, field);
+		if (!last || field == last)
+			return;
+		const u64 fields = field - last;
+		if (!waited)
+			c.last_unblocked_interval = fields;
+		else if (c.last_unblocked_interval && fields > c.last_unblocked_interval)
+			s_gpu_behind = true;
+
+		// Adaptive warmup can take longer than the probe. Measure the game
+		// until interpolation actually starts, even across a target change.
+		if (!generated)
+		{
+			c.plain_fields += fields;
+			c.plain_pictures++;
+			return;
+		}
+		if (c.plain_pictures >= std::bit_width(BEHIND_WINDOW))
+		{
+			c.fields_per_picture = (c.plain_fields + c.plain_pictures / 2) / c.plain_pictures;
+			c.probe_left = SHORTEST_REST;
+		}
+		c.plain_fields = c.plain_pictures = 0;
+		// The slower game can give the GPU time to finish before every poll.
+		if (c.probe_left)
+		{
+			c.probe_left--;
+			if (fields > c.fields_per_picture)
+				s_gpu_behind = true;
+		}
 	}
 
 	void NotePlainPresent(bool new_picture)
 	{
 		if (!s_active)
 			return;
-		if (new_picture && s_rest_left != 0 && --s_rest_left == 0)
-			s_resting.store(false, std::memory_order_relaxed);
+		if (new_picture && s_rest_left != 0)
+		{
+			NotePictureInterval(false, false);
+			if (--s_rest_left == 0)
+				s_resting.store(false, std::memory_order_relaxed);
+		}
 		NoteFramesDisplayed(1, 0);
+	}
+
+	static void ResetGpuBackoff()
+	{
+		s_gpu_behind = false;
+		s_waited = false;
+		s_behind = s_pictures = s_rest = s_rest_left = 0;
+		s_resting.store(false, std::memory_order_relaxed);
+	}
+
+	static void UpdatePacingTarget()
+	{
+		const u32 target = GSConfig.LsfgTargetRate;
+		if (target == s_applied_target_rate)
+			return;
+
+		// The target can change while generation is suspended. Check it before
+		// IsGenerating() gates the next picture. Keep the display clock, held
+		// presents and Vulkan synchronization intact.
+		s_applied_target_rate = target;
+		ResetGpuBackoff();
 	}
 
 	void Shutdown()
@@ -1300,9 +1430,8 @@ namespace GSLsfg
 		s_peak_game = {};
 		s_captured = false;
 		s_presents = {};
-		s_gpu_behind = false;
-		s_behind = s_pictures = s_rest = s_rest_left = 0;
-		s_resting.store(false, std::memory_order_relaxed);
+		s_cadence = {};
+		ResetGpuBackoff();
 
 		s_display_fps.store(0.0f, std::memory_order_relaxed);
 		s_fps_window_start = 0;
@@ -1331,7 +1460,8 @@ namespace GSLsfg
 			format == s_format && multiplier == s_multiplier &&
 			GSConfig.LsfgFp16 == s_fp16_requested && flow_scale_percent == s_flow_scale_percent)
 		{
-			return true; // idempotent; nothing changed
+			UpdatePacingTarget();
+			return true;
 		}
 
 		Shutdown();
@@ -1413,6 +1543,7 @@ namespace GSLsfg
 
 		s_frame_index = 0;
 		s_active = true;
+		s_applied_target_rate = GSConfig.LsfgTargetRate;
 		s_init_failed.store(false, std::memory_order_relaxed);
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
@@ -1610,11 +1741,14 @@ namespace GSLsfg
 	/// Whether the generated pictures are left out from here on, because the GPU is behind.
 	static bool StartsToRest()
 	{
+		NotePictureInterval(s_pictures && s_presents.count > 1, std::exchange(s_waited, false));
 		s_behind = (s_behind << 1) | (std::exchange(s_gpu_behind, false) ? 1u : 0u);
 		s_pictures++;
 		if (std::popcount(s_behind & BEHIND_WINDOW) < BEHIND_LIMIT)
 			return false;
 		s_rest = s_rest_left = s_pictures < KEPT_UP ? std::clamp(s_rest * 2, SHORTEST_REST, LONGEST_REST) : SHORTEST_REST;
+		Console.WriteLn("LSFG: GPU busy, suspending generation for %u pictures (%.1f fps, %.1f%% speed).",
+			s_rest, PerformanceMetrics::GetInternalFPS(), PerformanceMetrics::GetSpeed());
 		s_behind = s_pictures = 0;
 		s_resting.store(true, std::memory_order_relaxed);
 		// It has not seen the pictures in between when it goes on, so it must not make one from the last it saw.
@@ -1762,8 +1896,9 @@ namespace GSLsfg
 		const size_t acquire_budget = swap_chain->GetExtraAcquirableImages();
 		const size_t per_frame_images = std::max<u32>(s_multiplier, 2u) - 1u;
 		static constexpr u64 kGeneratedAcquireTimeoutNs = 50ull * 1000 * 1000;
+		// Even a fixed multiplier cannot add a visible picture when the game fills the display.
 		const size_t wanted = s_frame_gen->WantedGenerations(
-			std::min<size_t>(s_multiplier - 1u, acquire_budget));
+			GameFillsDisplay() ? 0 : std::min<size_t>(s_multiplier - 1u, acquire_budget));
 		const size_t available = s_frame_gen->GeneratedFrameCount();
 		const size_t generations = std::min(wanted, available);
 
@@ -2020,7 +2155,7 @@ namespace GSLsfg
 		p.next = 0;
 		p.timed = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing &&
 			vkGetRefreshCycleDurationGOOGLE && vkGetPastPresentationTimingGOOGLE &&
-			PaceFrame(swap_chain->GetSwapChain(), signal_count, p.times.data());
+			PaceFrame(*swap_chain, signal_count, p.times.data());
 		PresentNext();
 		return true;
 	}
